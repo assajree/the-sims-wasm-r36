@@ -1,41 +1,71 @@
 ---
 name: r36h-wasm-aot-porting
 description: >-
-  Build and cross-compile Rust x86-to-WASM projects to native ARM64 AOT binaries
-  for R36H/R36S (RK3326, 1 GB RAM, playOS) using Docker (`rust:*-slim`) and Wasmtime.
-  Use when compiling Rust in Docker, choosing between wasm2c and Wasmtime AOT for
-  large game WASM modules, shrinking `.cwasm` ELF sections, or isolating a custom
-  native host crate alongside an upstream Cargo workspace.
+  Build, cross-compile, and deploy Rust x86-to-WASM projects as native ARM64 AOT
+  binaries for R36H/R36S (RK3326, 1 GB RAM, playOS Kernel 4.4.189) using Docker
+  (`rust:*-slim`) and Wasmtime 51. Use when compiling Rust in Docker, matching
+  Wasmtime AOT runtime-only features without Cranelift, configuring zero-sysroot
+  SDL2/GLES2 KMSDRM + ALSA launchers, sharing linear memory across guest threads,
+  or smoke-testing builds on R36H over SSH.
 ---
 
 # R36H WASM-to-ARM64 AOT Porting Runbook
 
-## 1. Docker `rust:*-slim` Invocation (PATH Preservation)
-- **Never** use `bash -lc` inside `rust:*-slim` containers: login shells source `/etc/profile` and strip `/usr/local/cargo/bin`, failing with `exit 127: cargo: command not found`.
-- Always invoke with `bash -c` and explicitly prepend `/usr/local/cargo/bin` to `PATH`:
+## 1. Docker `rust:*-slim` Invocation & Persistent Cache
+- **Never** use `bash -lc` inside `rust:*-slim` (resets `PATH`, causing `cargo: command not found`). Always use `bash -c` with `export PATH="/usr/local/cargo/bin:$PATH"`.
+- **Never** point `CARGO_HOME` away from `/usr/local/cargo` or `rustup` proxies fail (`rustup is not installed at ...`). Persist caches cleanly via a Docker volume (`-v <vol>:/cargo-cache`):
   ```bash
-  docker run --rm -v "$PWD:/work" -w /work rust:1.88-slim bash -c '
-    set -euo pipefail
-    export PATH="/usr/local/cargo/bin:$PATH"
-    cargo build --locked --release
-  '
+  export PATH="/usr/local/cargo/bin:$PATH"
+  export RUSTUP_HOME=/cargo-cache/rustup
+  export CARGO_TARGET_DIR=/cargo-cache/target
+  mkdir -p /cargo-cache/registry /cargo-cache/git
+  rm -rf /usr/local/cargo/registry /usr/local/cargo/git
+  ln -s /cargo-cache/registry /usr/local/cargo/registry
+  ln -s /cargo-cache/git /usr/local/cargo/git
   ```
+- Base ARM64 cross-compile Docker images on Debian 12 Bookworm (`rust:1.88-slim`, glibc 2.36 <= playOS Debian 13 Trixie glibc 2.41) with `gcc-aarch64-linux-gnu` + `libc6-dev-arm64-cross` + `binutils-aarch64-linux-gnu`.
 
-## 2. Large Game WASM → ARM64: Use Wasmtime AOT (Avoid `wasm2c`)
-- **Avoid `wasm2c`** on statically translated PC game binaries (`>10 MiB` / `>10k` functions): `wasm2c` expands into `>675 MiB` of C source and stalls cross-compilation.
-- **Use Wasmtime AOT cross-compilation** instead:
-  1. Validate strict WASM compliance first: `wasm-validate guest.wasm`.
-  2. Cross-compile to an `mmap`-loadable ARM64 ELF `.cwasm`:
-     ```bash
-     wasmtime compile --target aarch64-unknown-linux-gnu -O opt-level=2 guest.wasm -o guest.aarch64.cwasm
-     ```
-  3. Inspect ELF section breakdown via `readelf -SW guest.aarch64.cwasm`. For 1 GB RAM targets (R36H / RK3326), pass `-C address-map=n` in release AOT builds to drop ~20+ MiB of `.wasmtime.addrmap` metadata.
-  4. In the target ARM64 Rust host (`Cargo.toml`), compile `wasmtime` **runtime-only** (no Cranelift JIT in the handheld binary) and **pin the exact same major version** as the `wasmtime compile` CLI (e.g., `51`):
+## 2. Large Game WASM -> ARM64 AOT (Wasmtime 51 Feature Parity)
+- **Avoid `wasm2c`** on statically translated PC game binaries (`>10 MiB` / `>10k` functions): it explodes into `>675 MiB` of C source.
+- **Cross-compile via Wasmtime AOT**:
+  1. Validate: `wasm-validate guest.wasm`.
+  2. Compile: `wasmtime compile --target aarch64-unknown-linux-gnu -O opt-level=2 guest.wasm -o guest.aarch64.cwasm` (add `-C address-map=n` in release builds to shed ~23 MiB of `.wasmtime.addrmap`).
+  3. Verify ARMv8.0-A Cortex-A35 safety via `readelf -x .wasmtime.engine guest.aarch64.cwasm` (`has_lse=0`, `use_bti=0`, `has_pauth=0`).
+  4. **Critical `Cargo.toml` feature parity (no Cranelift!)**: Default `wasmtime 51 compile` CLI embeds GC (`gc-copying`), `threads`, `component-model-async` (`concurrency_support`), and `stack-switching` in `.wasmtime.engine`. Using only `["runtime", "std"]` fails `Module::deserialize_file`. Pin the exact major version with all runtime-side features while excluding `cranelift`:
      ```toml
-     wasmtime = { version = "51", default-features = false, features = ["runtime", "std"] }
+     [features]
+     default = []
+     jit = ["wasmtime/cranelift"]
+
+     [dependencies]
+     wasmtime = { version = "51", default-features = false, features = [
+         "runtime", "std", "gc", "gc-copying", "gc-drc", "gc-null",
+         "threads", "async", "component-model", "component-model-async",
+         "stack-switching",
+     ] }
      ```
-  5. Keep an optional `jit = ["wasmtime/cranelift"]` feature strictly for fast `x86_64` PC/WSL development builds.
+  5. Audit the stripped ARM64 output (`--no-default-features --target aarch64-unknown-linux-gnu`): verify `ELF64 AArch64`, max `GLIBC <= 2.36`, and `0` `cranelift` symbols (`strings bin | grep -ic cranelift_codegen`).
 
 ## 3. Standalone Host Crate Inside an Upstream Cargo Workspace
-- To keep `git pull upstream main` conflict-free, do **not** edit the upstream root `Cargo.toml` or `Cargo.lock`.
-- Place an empty `[workspace]` table at the top of `crates/<custom-host>/Cargo.toml` and reference upstream crates by relative path (`../runtime`, `../compiler`).
+- Never edit upstream root `Cargo.toml` / `Cargo.lock` / `.gitignore`.
+- Put an empty `[workspace]` table at the top of `crates/<host>/Cargo.toml` and reference upstream crates via relative paths (`../runtime`, `../compiler`).
+
+## 4. Zero-Sysroot SDL2/GLES2 KMSDRM + playOS Launcher
+- Dynamically load `libSDL2-2.0.so.0` via `libc::dlopen` and GLES 2.0 entry points via `SDL_GL_GetProcAddress`. This removes all `libsdl2-dev:arm64` cross-sysroot dependencies (`NEEDED` stays `[libgcc_s.so.1, libm.so.6, libc.so.6]`) and lets one binary run both headless PNG tests and live KMSDRM.
+- Required `playOS` RK3326 / Mali-G31 launcher env vars:
+  ```bash
+  export SDL_VIDEODRIVER=kmsdrm
+  export SDL_AUDIODRIVER=alsa
+  export SDL_VIDEO_GL_DRIVER=libGLESv2.so
+  export SDL_VIDEO_EGL_DRIVER=libEGL.so
+  export SDL_VIDEO_KMSDRM_REQUIRE_DRM_MASTER=0
+  ```
+- Boost RK3326 CPU/Mali/DMC governors to `performance` with a `trap restore_clocks EXIT` cleanup handler, and drop caches (`echo 3 | sudo tee /proc/sys/vm/drop_caches`) before `mmap`-loading `.cwasm`.
+
+## 5. Multi-Thread Guest Memory & Background Loader Pacing
+- To run multi-threaded translated x86 guests without JSPI or ARM64 weak-memory races, back every thread `Store`'s `Memory` with ONE shared `mmap(PROT_NONE, 4 GiB + 64 MiB)` + page-granular `mprotect` via `wasmtime::MemoryCreator` / `LinearMemory` (fits cleanly in Kernel 4.4.189 39-bit VA = 512 GiB), serialized by a cooperative turn lock.
+- Throttle framebuffer clones/publishes to `60 Hz` (`16ms`) and give background worker threads longer cooperative slices (`16ms` vs `2ms` main thread) so loading-screen animations do not starve asset-loading worker threads.
+
+## 6. R36H 2-Stage Deployment & Non-Interactive SSH
+- **2-stage deploy**: Push only the native binary + `.cwasm` + compact metadata + PE executables first and run a 5s headless smoke test on R36H (`Module::deserialize_file` + entry) *before* transferring multi-GB game data. For 10,000+ small files, prefer SD card reader or uncompressed `tar` over raw LAN TCP instead of `rsync` over SSH.
+- **Without `sshpass`**: Use a temporary `0700` `SSH_ASKPASS` script with `SSH_ASKPASS_REQUIRE=force` and **`setsid -w`** (`-w` is mandatory so `setsid` waits for exit and captures stdout).
