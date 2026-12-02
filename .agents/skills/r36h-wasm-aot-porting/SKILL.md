@@ -69,3 +69,10 @@ description: >-
 ## 6. R36H 2-Stage Deployment & Non-Interactive SSH
 - **2-stage deploy**: Push only the native binary + `.cwasm` + compact metadata + PE executables first and run a 5s headless smoke test on R36H (`Module::deserialize_file` + entry) *before* transferring multi-GB game data. For 10,000+ small files, prefer SD card reader or uncompressed `tar` over raw LAN TCP instead of `rsync` over SSH.
 - **Without `sshpass`**: Use a temporary `0700` `SSH_ASKPASS` script with `SSH_ASKPASS_REQUIRE=force` and **`setsid -w`** (`-w` is mandatory so `setsid` waits for exit and captures stdout).
+
+## 7. Hardware-Composited Win32 `.cur` Overlay on KMSDRM
+- **Root cause**: Win32 DirectDraw games (e.g., *The Sims 1*) rely on OS cursors (`LoadCursorFromFileA` -> `SetCursor` -> `ShowCursor`) and never draw the cursor into the framebuffer, leaving it invisible under KMSDRM (`SDL_ShowCursor(0)`).
+- **Zero-upstream interception**: Intercept `user32.dll!LoadCursorFromFileA` in the native host dispatcher to decode `.cur` sprites (`1bpp` XOR+AND / `4/8/32bpp`) and return unique `HCURSOR` handles, while tracking `SetCursor` and `ShowCursor` (`visible && ever_set && active != 0`) so loading screens stay cursor-free and Neighborhood/gameplay cursors appear automatically.
+- **60 FPS Screen-Pixel 1:1 GLES2 overlay**:
+  - Skip redundant `glTexSubImage2D` uploads when `frame.seq == last_uploaded_seq` and use non-blocking `try_take_frame()` in the VSync loop so analog cursor movement stays at 60 FPS even when the guest renders at 5–7 FPS.
+  - Render the cursor at **Screen-Pixel 1:1** (`sprite_px * scale` snapped with `.round()` on the `640×480` screen, `GL_NEAREST`, alpha-blended via `GL_SRC_ALPHA / GL_ONE_MINUS_SRC_ALPHA`, mapped through `uv_rect`) so edges stay razor-sharp in both `0.8×` fit and `1:1` zoom modes.

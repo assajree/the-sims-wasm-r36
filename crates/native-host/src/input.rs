@@ -230,6 +230,11 @@ impl SdlInputState {
         quit
     }
 
+    /// Current virtual cursor position in guest `800x600` coordinates.
+    pub fn cursor_pos(&self) -> (f32, f32) {
+        (self.cursor_x, self.cursor_y)
+    }
+
     /// Compute `[u0, v0, u1, v1]` crop rect (`[0,0,1,1]` in normal 0.8x mode,
     /// or `640x480` 1:1 crop centered around cursor when `zoom_1x1` is active).
     pub fn uv_rect(&self) -> [f32; 4] {

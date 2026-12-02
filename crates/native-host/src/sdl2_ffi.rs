@@ -287,7 +287,11 @@ pub const GL_COMPILE_STATUS: u32 = 0x8B81;
 pub const GL_LINK_STATUS: u32 = 0x8B82;
 pub const GL_ARRAY_BUFFER: u32 = 0x8892;
 pub const GL_STATIC_DRAW: u32 = 0x88E4;
+pub const GL_DYNAMIC_DRAW: u32 = 0x88E8;
 pub const GL_TEXTURE0: u32 = 0x84C0;
+pub const GL_BLEND: u32 = 0x0BE2;
+pub const GL_SRC_ALPHA: u32 = 0x0302;
+pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 pub const GL_RENDERER: u32 = 0x1F01;
 pub const GL_VERSION: u32 = 0x1F02;
 
@@ -295,6 +299,9 @@ pub struct Gles2 {
     pub viewport: unsafe extern "C" fn(i32, i32, i32, i32),
     pub clear_color: unsafe extern "C" fn(f32, f32, f32, f32),
     pub clear: unsafe extern "C" fn(u32),
+    pub enable: unsafe extern "C" fn(u32),
+    pub disable: unsafe extern "C" fn(u32),
+    pub blend_func: unsafe extern "C" fn(u32, u32),
     pub get_string: unsafe extern "C" fn(u32) -> *const u8,
     pub create_shader: unsafe extern "C" fn(u32) -> u32,
     pub shader_source: unsafe extern "C" fn(u32, i32, *const *const c_char, *const i32),
@@ -316,6 +323,7 @@ pub struct Gles2 {
     pub gen_buffers: unsafe extern "C" fn(i32, *mut u32),
     pub bind_buffer: unsafe extern "C" fn(u32, u32),
     pub buffer_data: unsafe extern "C" fn(u32, isize, *const c_void, u32),
+    pub buffer_sub_data: unsafe extern "C" fn(u32, isize, isize, *const c_void),
     pub delete_buffers: unsafe extern "C" fn(i32, *const u32),
     pub enable_vertex_attrib_array: unsafe extern "C" fn(u32),
     pub vertex_attrib_pointer: unsafe extern "C" fn(u32, i32, u32, u8, i32, *const c_void),
@@ -348,6 +356,9 @@ impl Gles2 {
                 viewport: load_gl(sdl, b"glViewport\0")?,
                 clear_color: load_gl(sdl, b"glClearColor\0")?,
                 clear: load_gl(sdl, b"glClear\0")?,
+                enable: load_gl(sdl, b"glEnable\0")?,
+                disable: load_gl(sdl, b"glDisable\0")?,
+                blend_func: load_gl(sdl, b"glBlendFunc\0")?,
                 get_string: load_gl(sdl, b"glGetString\0")?,
                 create_shader: load_gl(sdl, b"glCreateShader\0")?,
                 shader_source: load_gl(sdl, b"glShaderSource\0")?,
@@ -369,6 +380,7 @@ impl Gles2 {
                 gen_buffers: load_gl(sdl, b"glGenBuffers\0")?,
                 bind_buffer: load_gl(sdl, b"glBindBuffer\0")?,
                 buffer_data: load_gl(sdl, b"glBufferData\0")?,
+                buffer_sub_data: load_gl(sdl, b"glBufferSubData\0")?,
                 delete_buffers: load_gl(sdl, b"glDeleteBuffers\0")?,
                 enable_vertex_attrib_array: load_gl(sdl, b"glEnableVertexAttribArray\0")?,
                 vertex_attrib_pointer: load_gl(sdl, b"glVertexAttribPointer\0")?,

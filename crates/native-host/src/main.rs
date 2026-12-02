@@ -10,6 +10,7 @@
 //!   and drives headless PNG capture or SDL2 KMSDRM/GLES2 + SDL2/ALSA audio + Gamepad.
 
 mod audio;
+mod cursor;
 mod display;
 mod files;
 mod host_memory;
@@ -19,7 +20,8 @@ mod scheduler;
 mod sdl2_ffi;
 
 use crate::audio::{AudioRingBuffer, SdlAudioOutput};
-use crate::display::{run_headless_loop, FrameMailbox, SdlGlesDisplay};
+use crate::cursor::CursorState;
+use crate::display::{run_headless_loop, CursorOverlay, FrameMailbox, SdlGlesDisplay};
 use crate::files::{mount_game_dir, SaveStorage};
 use crate::host_memory::{current_rss_mib, HostMemory, SharedGuestMemory, SharedMemoryCreator};
 use crate::input::{InputQueue, SdlInputState};
@@ -85,6 +87,10 @@ struct Args {
     /// Texture scaling filter for GLES2 (`linear` or `nearest`).
     #[arg(long, default_value = "linear")]
     filter: String,
+
+    /// Cursor overlay screen-pixel scale (`1.0` = exact 1:1 32x32 physical px on 640x480).
+    #[arg(long, default_value_t = 1.0)]
+    cursor_scale: f32,
 
     /// Output audio sample rate in Hz (44100 or 48000).
     #[arg(long, default_value_t = 44100)]
@@ -251,6 +257,7 @@ fn main() -> Result<()> {
 
     let mailbox = FrameMailbox::new();
     let input_queue = InputQueue::new();
+    let cursor_state = CursorState::load_from_game_dir(&args.game_dir);
 
     // 6. Initialize display/audio mode (headless vs SDL2 KMSDRM/GLES2 + Audio).
     let headless_mode = args.headless_out.is_some();
@@ -297,6 +304,7 @@ fn main() -> Result<()> {
         storage,
         Arc::clone(&mailbox),
         Arc::clone(&input_queue),
+        Arc::clone(&cursor_state),
         audio_ring_opt,
     );
 
@@ -336,6 +344,7 @@ fn main() -> Result<()> {
             "[headless] completed: {frames} frames captured in {:.2?}",
             boot_t0.elapsed()
         );
+        println!("[cursor] headless state: {}", cursor_state.debug_summary());
     } else if let (Some(sdl), Some(disp)) = (sdl_opt.as_ref(), display_opt.as_mut()) {
         let linear = !args.filter.eq_ignore_ascii_case("nearest");
         let mut input_state = SdlInputState::new(Arc::clone(sdl), linear);
@@ -357,13 +366,32 @@ fn main() -> Result<()> {
             }
             disp.set_linear_filter(input_state.linear_filter);
 
-            let (frame_opt, finished) = mailbox.wait_frame(Duration::from_millis(16));
+            let (frame_opt, finished) = if last_frame.is_some() {
+                mailbox.try_take_frame()
+            } else {
+                mailbox.wait_frame(Duration::from_millis(16))
+            };
             if let Some(frame) = frame_opt {
                 last_frame = Some(frame);
                 fps_frames += 1;
             }
             if let Some(frame) = last_frame.as_ref() {
-                disp.present(frame, input_state.uv_rect());
+                let present_t0 = Instant::now();
+                let cursor_snap = cursor_state.active_sprite();
+                let (cx, cy) = input_state.cursor_pos();
+                let cursor_overlay = cursor_snap.as_ref().map(|(version, sprite)| CursorOverlay {
+                    version: *version,
+                    sprite: sprite.as_ref(),
+                    game_x: cx,
+                    game_y: cy,
+                    scale: args.cursor_scale,
+                });
+                disp.present(frame, input_state.uv_rect(), cursor_overlay);
+                // Guard against non-vsync drivers spinning above 60 Hz.
+                let elapsed = present_t0.elapsed();
+                if elapsed < Duration::from_millis(4) {
+                    thread::sleep(Duration::from_millis(16).saturating_sub(elapsed));
+                }
             }
 
             if fps_timer.elapsed() >= Duration::from_secs(5) {

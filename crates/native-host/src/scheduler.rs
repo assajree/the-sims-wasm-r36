@@ -9,6 +9,7 @@
 //!   on weak-memory-model ARM64 and keeping `Kernel`'s internal `Rc`s 100% race-free.
 
 use crate::audio::{AudioRingBuffer, AUDIO_BLOCK_FRAMES};
+use crate::cursor::CursorState;
 use crate::display::FrameMailbox;
 use crate::files::SaveStorage;
 use crate::host_memory::{HostMemory, SharedGuestMemory, INITIAL_PAGES, MAX_PAGES};
@@ -88,6 +89,7 @@ pub struct SharedHost {
     pub shared_mem: Arc<SharedGuestMemory>,
     pub mailbox: Arc<FrameMailbox>,
     pub input: Arc<InputQueue>,
+    pub cursor: Arc<CursorState>,
     pub audio_ring: Option<Arc<AudioRingBuffer>>,
     start_instant: Instant,
     aborted: AtomicBool,
@@ -114,6 +116,7 @@ impl SharedHost {
         storage: SaveStorage,
         mailbox: Arc<FrameMailbox>,
         input: Arc<InputQueue>,
+        cursor: Arc<CursorState>,
         audio_ring: Option<Arc<AudioRingBuffer>>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -124,6 +127,7 @@ impl SharedHost {
             shared_mem,
             mailbox,
             input,
+            cursor,
             audio_ring,
             start_instant: Instant::now(),
             aborted: AtomicBool::new(false),
@@ -789,21 +793,42 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
     // 4. Ordinary synchronous Win32 / DirectDraw / Direct3D / DirectSound / File / Registry call.
     let value = unsafe {
         let core = host.core_mut();
-        if let Some(kind) = api.wall_clock {
-            let wall = wall_time_ms(kind);
-            core.kernel
-                .set_wall_time(wall)
-                .map_err(|e| wasmtime::Error::msg(format!("{}: set_wall_time: {e}", binding.label)))?;
+        if api.dll == "user32.dll" && api.name == "LoadCursorFromFileA" {
+            let path = if args[0] != 0 {
+                core.process
+                    .read_c_string(args[0], 4096)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            host.cursor.load_cursor_from_file(&path)
+        } else {
+            if let Some(kind) = api.wall_clock {
+                let wall = wall_time_ms(kind);
+                core.kernel
+                    .set_wall_time(wall)
+                    .map_err(|e| wasmtime::Error::msg(format!("{}: set_wall_time: {e}", binding.label)))?;
+            }
+            if api.clock {
+                let now = host.monotonic_ms_locked();
+                core.kernel
+                    .set_monotonic_time(now)
+                    .map_err(|e| wasmtime::Error::msg(format!("{}: set_monotonic_time: {e}", binding.label)))?;
+            }
+            let out = core
+                .kernel
+                .call(&mut core.process, api.id, &args)
+                .map_err(|e| format_api_error(&binding, &args, return_addr, e))?;
+            if api.dll == "user32.dll" {
+                match api.name {
+                    "SetCursor" => host.cursor.set_cursor(args[0]),
+                    "ShowCursor" => host.cursor.set_show_count(out as i32),
+                    _ => {}
+                }
+            }
+            out
         }
-        if api.clock {
-            let now = host.monotonic_ms_locked();
-            core.kernel
-                .set_monotonic_time(now)
-                .map_err(|e| wasmtime::Error::msg(format!("{}: set_monotonic_time: {e}", binding.label)))?;
-        }
-        core.kernel
-            .call(&mut core.process, api.id, &args)
-            .map_err(|e| format_api_error(&binding, &args, return_addr, e))?
     };
 
     finish_call(caller, &host, tid, &mem, &binding, stack, return_addr, value)

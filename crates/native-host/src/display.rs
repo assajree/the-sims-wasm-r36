@@ -3,6 +3,7 @@
 //! - SDL2 KMSDRM + OpenGL ES 2.0 renderer scaling `800x600` RGB565/RGBA -> `640x480`
 //!   with `GL_LINEAR`/`GL_NEAREST` toggle and UV crop uniform ready for Phase 2 1:1 Zoom.
 
+use crate::cursor::CursorSprite;
 use crate::sdl2_ffi::*;
 use anyhow::{Context, Result};
 use sims_runtime::PackedFrame;
@@ -143,6 +144,13 @@ impl FrameMailbox {
         }
         (guard.0.take(), guard.2)
     }
+
+    /// Non-blocking poll for the latest guest frame so the 60 Hz VSync SDL loop
+    /// can redraw the cursor overlay smoothly without waiting an extra 16ms before swap.
+    pub fn try_take_frame(&self) -> (Option<HostFrame>, bool) {
+        let mut guard = self.state.lock().unwrap();
+        (guard.0.take(), guard.2)
+    }
 }
 
 pub fn save_frame_png(frame: &HostFrame, path: &Path) -> Result<()> {
@@ -270,21 +278,39 @@ void main() {\n\
     gl_FragColor = texture2D(u_tex, v_uv);\n\
 }\n";
 
-/// SDL2 + OpenGL ES 2.0 fullscreen/windowed display presenter (`800x600` -> `640x480`).
+/// SDL2 + OpenGL ES 2.0 fullscreen/windowed display presenter (`800x600` -> `640x480`)
+/// with hardware-composited 60 FPS `.cur` mouse cursor overlay.
 pub struct SdlGlesDisplay {
     sdl: Arc<SdlLib>,
     window: *mut SDL_Window,
     gl_ctx: SDL_GLContext,
     gl: Gles2,
     program: u32,
+    a_pos: i32,
+    a_uv: i32,
     vbo: u32,
+    cursor_vbo: u32,
     texture: u32,
+    cursor_tex: u32,
+    cursor_tex_version: u64,
     u_uv_rect: i32,
     tex_w: u32,
     tex_h: u32,
     tex_fmt: u32,
+    last_uploaded_seq: u64,
     linear_filter: bool,
     scratch: Vec<u8>,
+}
+
+/// Cursor overlay parameters passed on every 60 Hz presentation tick.
+pub struct CursorOverlay<'a> {
+    pub version: u64,
+    pub sprite: &'a CursorSprite,
+    /// Cursor position in guest `800x600` coordinates.
+    pub game_x: f32,
+    pub game_y: f32,
+    /// Screen-pixel scale multiplier (`1.0` = exact 1:1 physical `32x32` px on R36H `640x480`).
+    pub scale: f32,
 }
 
 impl SdlGlesDisplay {
@@ -351,7 +377,8 @@ impl SdlGlesDisplay {
             gl.string(GL_VERSION)
         );
 
-        let (program, vbo, texture, u_uv_rect) = init_gles_pipeline(&gl, linear_filter)?;
+        let (program, a_pos, a_uv, vbo, cursor_vbo, texture, cursor_tex, u_uv_rect) =
+            init_gles_pipeline(&gl, linear_filter)?;
 
         Ok(Self {
             sdl,
@@ -359,12 +386,18 @@ impl SdlGlesDisplay {
             gl_ctx,
             gl,
             program,
+            a_pos,
+            a_uv,
             vbo,
+            cursor_vbo,
             texture,
+            cursor_tex,
+            cursor_tex_version: 0,
             u_uv_rect,
             tex_w: 0,
             tex_h: 0,
             tex_fmt: 0,
+            last_uploaded_seq: 0,
             linear_filter,
             scratch: Vec::new(),
         })
@@ -391,75 +424,89 @@ impl SdlGlesDisplay {
         }
     }
 
-    /// Upload `frame` to GLES 2.0 texture (`RGB565` directly on GPU or `RGBA8`)
-    /// and draw fullscreen quad onto the target viewport (e.g., `640x480` on R36H).
-    /// `uv_rect` = `[u0, v0, u1, v1]` (`[0.0, 0.0, 1.0, 1.0]` for full screen,
-    /// or cropped sub-rect for Phase 2 1:1 Pixel Zoom Magnifier).
-    pub fn present(&mut self, frame: &HostFrame, uv_rect: [f32; 4]) {
+    /// Upload `frame` to GLES 2.0 texture (only when `frame.seq` advances) and draw the
+    /// fullscreen game quad + optional 60 FPS hardware-composited `.cur` cursor overlay.
+    pub fn present(
+        &mut self,
+        frame: &HostFrame,
+        uv_rect: [f32; 4],
+        cursor: Option<CursorOverlay<'_>>,
+    ) {
         let mut draw_w = 0;
         let mut draw_h = 0;
         unsafe {
             (self.sdl.gl_get_drawable_size)(self.window, &mut draw_w, &mut draw_h);
-            (self.gl.viewport)(0, 0, draw_w.max(1), draw_h.max(1));
+            draw_w = draw_w.max(1);
+            draw_h = draw_h.max(1);
+            (self.gl.viewport)(0, 0, draw_w, draw_h);
             (self.gl.active_texture)(GL_TEXTURE0);
             (self.gl.bind_texture)(GL_TEXTURE_2D, self.texture);
             (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
         }
 
-        let bpp = if frame.format == 16 { 2usize } else { 4usize };
-        let tight_pitch = frame.width as usize * bpp;
-        let upload_bytes: &[u8] = if frame.pitch as usize == tight_pitch {
-            &frame.pixels[..tight_pitch * frame.height as usize]
-        } else {
-            self.scratch.resize(tight_pitch * frame.height as usize, 0);
-            for y in 0..frame.height as usize {
-                let src_off = y * frame.pitch as usize;
-                let dst_off = y * tight_pitch;
-                self.scratch[dst_off..dst_off + tight_pitch]
-                    .copy_from_slice(&frame.pixels[src_off..src_off + tight_pitch]);
-            }
-            &self.scratch
-        };
+        if frame.seq != self.last_uploaded_seq {
+            let bpp = if frame.format == 16 { 2usize } else { 4usize };
+            let tight_pitch = frame.width as usize * bpp;
+            let upload_bytes: &[u8] = if frame.pitch as usize == tight_pitch {
+                &frame.pixels[..tight_pitch * frame.height as usize]
+            } else {
+                self.scratch.resize(tight_pitch * frame.height as usize, 0);
+                for y in 0..frame.height as usize {
+                    let src_off = y * frame.pitch as usize;
+                    let dst_off = y * tight_pitch;
+                    self.scratch[dst_off..dst_off + tight_pitch]
+                        .copy_from_slice(&frame.pixels[src_off..src_off + tight_pitch]);
+                }
+                &self.scratch
+            };
 
-        let (gl_fmt, gl_type) = if frame.format == 16 {
-            (GL_RGB, GL_UNSIGNED_SHORT_5_6_5)
-        } else {
-            (GL_RGBA, GL_UNSIGNED_BYTE)
-        };
+            let (gl_fmt, gl_type) = if frame.format == 16 {
+                (GL_RGB, GL_UNSIGNED_SHORT_5_6_5)
+            } else {
+                (GL_RGBA, GL_UNSIGNED_BYTE)
+            };
+
+            unsafe {
+                if frame.width != self.tex_w
+                    || frame.height != self.tex_h
+                    || frame.format != self.tex_fmt
+                {
+                    (self.gl.tex_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        gl_fmt as i32,
+                        frame.width as i32,
+                        frame.height as i32,
+                        0,
+                        gl_fmt,
+                        gl_type,
+                        upload_bytes.as_ptr() as *const c_void,
+                    );
+                    self.tex_w = frame.width;
+                    self.tex_h = frame.height;
+                    self.tex_fmt = frame.format;
+                } else {
+                    (self.gl.tex_sub_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        frame.width as i32,
+                        frame.height as i32,
+                        gl_fmt,
+                        gl_type,
+                        upload_bytes.as_ptr() as *const c_void,
+                    );
+                }
+            }
+            self.last_uploaded_seq = frame.seq;
+        }
+
+        let stride = (4 * std::mem::size_of::<f32>()) as i32;
+        let uv_offset = (2 * std::mem::size_of::<f32>()) as *const c_void;
 
         unsafe {
-            if frame.width != self.tex_w
-                || frame.height != self.tex_h
-                || frame.format != self.tex_fmt
-            {
-                (self.gl.tex_image_2d)(
-                    GL_TEXTURE_2D,
-                    0,
-                    gl_fmt as i32,
-                    frame.width as i32,
-                    frame.height as i32,
-                    0,
-                    gl_fmt,
-                    gl_type,
-                    upload_bytes.as_ptr() as *const c_void,
-                );
-                self.tex_w = frame.width;
-                self.tex_h = frame.height;
-                self.tex_fmt = frame.format;
-            } else {
-                (self.gl.tex_sub_image_2d)(
-                    GL_TEXTURE_2D,
-                    0,
-                    0,
-                    0,
-                    frame.width as i32,
-                    frame.height as i32,
-                    gl_fmt,
-                    gl_type,
-                    upload_bytes.as_ptr() as *const c_void,
-                );
-            }
-
+            (self.gl.disable)(GL_BLEND);
             (self.gl.use_program)(self.program);
             (self.gl.uniform_4f)(
                 self.u_uv_rect,
@@ -469,8 +516,105 @@ impl SdlGlesDisplay {
                 uv_rect[3],
             );
             (self.gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+            if self.a_pos >= 0 {
+                (self.gl.vertex_attrib_pointer)(self.a_pos as u32, 2, GL_FLOAT, 0, stride, std::ptr::null());
+            }
+            if self.a_uv >= 0 {
+                (self.gl.vertex_attrib_pointer)(self.a_uv as u32, 2, GL_FLOAT, 0, stride, uv_offset);
+            }
             (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+        }
+
+        if let Some(cur) = cursor {
+            self.draw_cursor_overlay(cur, uv_rect, draw_w, draw_h, frame.width, frame.height);
+        }
+
+        unsafe {
             (self.sdl.gl_swap_window)(self.window);
+        }
+    }
+
+    fn draw_cursor_overlay(
+        &mut self,
+        cur: CursorOverlay<'_>,
+        uv_rect: [f32; 4],
+        draw_w: i32,
+        draw_h: i32,
+        game_w: u32,
+        game_h: u32,
+    ) {
+        let gw = game_w.max(1) as f32;
+        let gh = game_h.max(1) as f32;
+        let dw = draw_w.max(1) as f32;
+        let dh = draw_h.max(1) as f32;
+
+        // Map game-space cursor coordinates through active uv_rect (normal 0.8x OR 1:1 Zoom)
+        // into exact physical screen pixels, snapped to integer pixels for razor-sharp 1:1 edges.
+        let u_span = (uv_rect[2] - uv_rect[0]).max(0.0001);
+        let v_span = (uv_rect[3] - uv_rect[1]).max(0.0001);
+        let sx = ((cur.game_x / gw) - uv_rect[0]) / u_span;
+        let sy = ((cur.game_y / gh) - uv_rect[1]) / v_span;
+
+        let scale = cur.scale.clamp(0.5, 4.0);
+        let px_x = (sx * dw).round();
+        let px_y = (sy * dh).round();
+        let x0 = px_x - (cur.sprite.hotspot_x as f32 * scale).round();
+        let y0 = px_y - (cur.sprite.hotspot_y as f32 * scale).round();
+        let x1 = x0 + (cur.sprite.width as f32 * scale).round();
+        let y1 = y0 + (cur.sprite.height as f32 * scale).round();
+
+        let ndc_x0 = (x0 / dw) * 2.0 - 1.0;
+        let ndc_x1 = (x1 / dw) * 2.0 - 1.0;
+        let ndc_y0 = 1.0 - (y0 / dh) * 2.0; // top
+        let ndc_y1 = 1.0 - (y1 / dh) * 2.0; // bottom
+
+        #[rustfmt::skip]
+        let verts: [f32; 16] = [
+            ndc_x0, ndc_y1, 0.0, 1.0,
+            ndc_x1, ndc_y1, 1.0, 1.0,
+            ndc_x0, ndc_y0, 0.0, 0.0,
+            ndc_x1, ndc_y0, 1.0, 0.0,
+        ];
+
+        let stride = (4 * std::mem::size_of::<f32>()) as i32;
+        let uv_offset = (2 * std::mem::size_of::<f32>()) as *const c_void;
+
+        unsafe {
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.cursor_tex);
+            if cur.version != self.cursor_tex_version {
+                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as i32,
+                    cur.sprite.width as i32,
+                    cur.sprite.height as i32,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    cur.sprite.rgba.as_ptr() as *const c_void,
+                );
+                self.cursor_tex_version = cur.version;
+            }
+
+            (self.gl.enable)(GL_BLEND);
+            (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (self.gl.uniform_4f)(self.u_uv_rect, 0.0, 0.0, 1.0, 1.0);
+            (self.gl.bind_buffer)(GL_ARRAY_BUFFER, self.cursor_vbo);
+            (self.gl.buffer_sub_data)(
+                GL_ARRAY_BUFFER,
+                0,
+                std::mem::size_of_val(&verts) as isize,
+                verts.as_ptr() as *const c_void,
+            );
+            if self.a_pos >= 0 {
+                (self.gl.vertex_attrib_pointer)(self.a_pos as u32, 2, GL_FLOAT, 0, stride, std::ptr::null());
+            }
+            if self.a_uv >= 0 {
+                (self.gl.vertex_attrib_pointer)(self.a_uv as u32, 2, GL_FLOAT, 0, stride, uv_offset);
+            }
+            (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (self.gl.disable)(GL_BLEND);
         }
     }
 }
@@ -479,7 +623,9 @@ impl Drop for SdlGlesDisplay {
     fn drop(&mut self) {
         unsafe {
             (self.gl.delete_textures)(1, &self.texture);
+            (self.gl.delete_textures)(1, &self.cursor_tex);
             (self.gl.delete_buffers)(1, &self.vbo);
+            (self.gl.delete_buffers)(1, &self.cursor_vbo);
             (self.gl.delete_program)(self.program);
             (self.sdl.gl_delete_context)(self.gl_ctx);
             (self.sdl.destroy_window)(self.window);
@@ -508,7 +654,10 @@ fn compile_shader(gl: &Gles2, kind: u32, src: &str) -> Result<u32> {
     }
 }
 
-fn init_gles_pipeline(gl: &Gles2, linear_filter: bool) -> Result<(u32, u32, u32, i32)> {
+fn init_gles_pipeline(
+    gl: &Gles2,
+    linear_filter: bool,
+) -> Result<(u32, i32, i32, u32, u32, u32, u32, i32)> {
     let vs = compile_shader(gl, GL_VERTEX_SHADER, VERTEX_SHADER_SRC)?;
     let fs = compile_shader(gl, GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC)?;
     unsafe {
@@ -555,6 +704,18 @@ fn init_gles_pipeline(gl: &Gles2, linear_filter: bool) -> Result<(u32, u32, u32,
             verts.as_ptr() as *const c_void,
             GL_STATIC_DRAW,
         );
+
+        let mut cursor_vbo = 0u32;
+        (gl.gen_buffers)(1, &mut cursor_vbo);
+        (gl.bind_buffer)(GL_ARRAY_BUFFER, cursor_vbo);
+        (gl.buffer_data)(
+            GL_ARRAY_BUFFER,
+            std::mem::size_of_val(&verts) as isize,
+            verts.as_ptr() as *const c_void,
+            GL_DYNAMIC_DRAW,
+        );
+
+        (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
         let stride = (4 * std::mem::size_of::<f32>()) as i32;
         if a_pos >= 0 {
             (gl.enable_vertex_attrib_array)(a_pos as u32);
@@ -580,9 +741,18 @@ fn init_gles_pipeline(gl: &Gles2, linear_filter: bool) -> Result<(u32, u32, u32,
         (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mode);
         (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        let mut cursor_tex = 0u32;
+        (gl.gen_textures)(1, &mut cursor_tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, cursor_tex);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
         (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
         (gl.clear)(GL_COLOR_BUFFER_BIT);
 
-        Ok((prog, vbo, tex, u_uv_rect))
+        Ok((prog, a_pos, a_uv, vbo, cursor_vbo, tex, cursor_tex, u_uv_rect))
     }
 }
