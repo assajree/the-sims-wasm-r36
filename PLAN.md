@@ -64,8 +64,8 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 * **Step 2 (`crates/runtime/src/kernel/locale.rs`)**: Allow locale `0x41e` (`Thai`) in `GetStringTypeA` / `GetACP` (`874`) / `GetLocaleInfoA` and classify Thai Unicode codepoints (`U+0E01..U+0E5B`).
 * **Step 3 (`crates/runtime/src/gdi/` & `user/text_measure.rs`)**:
   * Store font metrics (`height`, `weight`, `charset`) in `gdi::objects::Object::Font` from `CreateFontA`.
-  * Implement real Thai text shaping & rasterization in `DrawTextA` (and `ExtTextOutA` / `TextOutA` if called by `cTSDBFontThai`) using `cosmic-text` or `rustybuzz` + `swash`/`freetype` with **`NotoLoopedThai-Regular.ttf`** (bundled in `ports/sims1/fonts/`), blitting anti-aliased glyphs into the selected `DIBSection`.
-  * Add optional **font size boost** (e.g., `+1..2 px` or crisp hinting) tunable in `sims1.cfg` so Thai vowels & tone marks remain legible when `800×600` downscales to `640×480` on a 3.5" screen.
+  * Implement real Thai text shaping & rasterization in `DrawTextA` (and `ExtTextOutA` / `TextOutA` if called by `cTSDBFontThai`) using `cosmic-text` or `rustybuzz` + `swash`/`freetype` with **`NotoLoopedThai-Regular.ttf`** (bundled in `ports/sims/fonts/`), blitting anti-aliased glyphs into the selected `DIBSection`.
+  * Add optional **font size boost** (e.g., `+1..2 px` or crisp hinting) tunable in `sims.cfg` so Thai vowels & tone marks remain legible when `800×600` downscales to `640×480` on a 3.5" screen.
 
 **Phase 2 Definition of Done:**
 * Playable full household session on R36H using only gamepad (enter lot, move Sim, buy object, save, reload).
@@ -86,6 +86,6 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 
 ## Phase 4: playOS / PortMaster Packaging & Release Verification
 
-* Create `/roms/ports/TheSims.sh` launcher + `images/TheSims-thumb.png` (512×512).
-* Bundle `sims-r36h.aarch64`, `sims_guest.aarch64.cwasm`, `sims1.cfg`, `NotoLoopedThai-Regular.ttf` into `/roms/ports/sims1/` with clean user instructions for supplying their own `gamedata/` (excluding 1080p overrides automatically at runtime).
+* Create `/roms/ports/sims.sh` launcher + `images/sims-thumb.png` (512×512).
+* Bundle `sims-r36h.aarch64`, `sims_guest.aarch64.cwasm`, `sims.cfg`, `NotoLoopedThai-Regular.ttf` into `/roms/ports/sims/` with clean user instructions for supplying their own `gamedata/` (excluding 1080p overrides automatically at runtime).
 * Run full playOS E2E verification (launch from `playfe` → play → save → exit cleanly back to `playfe` within 0.1s, no orphan audio/input locks).

@@ -56,14 +56,14 @@ This document is the authoritative operational and development reference for AI 
 
 ```text
 /roms/ports/
-├── TheSims.sh                          <- Main launcher (chmod 755, Unix LF)
+├── sims.sh                             <- Main launcher (chmod 755, Unix LF)
 ├── images/
-│   └── TheSims-thumb.png               <- 512x512 Cover Art for playfe
-└── sims1/                              <- Port directory (auto-hidden via stem/ports rules)
+│   └── sims-thumb.png                  <- 512x512 Cover Art for playfe
+└── sims/                               <- Port directory (auto-hidden via stem/ports rules)
     ├── sims-r36h.aarch64               <- Native ARM64 Rust host (Wasmtime runtime-only + SDL2/GLES2/ALSA)
     ├── sims_guest.aarch64.cwasm        <- Precompiled AOT ARM64 guest binary (mmap-loaded)
     ├── sims_guest.json                 <- Linker & module metadata (or compact binary manifest)
-    ├── sims1.cfg                       <- User config (lang, zoom, cursor speed, audio)
+    ├── sims.cfg                        <- User config (lang, zoom, cursor speed, audio)
     ├── fonts/
     │   └── NotoLoopedThai-Regular.ttf  <- Thai TTF for Phase 2 GDI DrawTextA renderer
     ├── saves/                          <- Isolated writable overlay (UserData*, registry.json)

@@ -5,10 +5,10 @@
 set -u
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
-GAMEDIR="$SCRIPT_DIR/sims1"
+GAMEDIR="$SCRIPT_DIR/sims"
 DATA_DIR="$GAMEDIR/gamedata"
 SAVE_DIR="$GAMEDIR/saves"
-LOG_FILE="$GAMEDIR/sims1.log"
+LOG_FILE="$GAMEDIR/sims.log"
 
 mkdir -p "$SAVE_DIR"
 cd "$GAMEDIR" || exit 1
@@ -57,9 +57,9 @@ SIMS_FILTER="linear"
 SIMS_AUDIO_RATE="44100"
 SIMS_CURSOR_SCALE="1.0"
 SIMS_SPLASH_SECONDS="30"
-if [ -f "$GAMEDIR/sims1.cfg" ]; then
+if [ -f "$GAMEDIR/sims.cfg" ]; then
     # shellcheck disable=SC1091
-    source "$GAMEDIR/sims1.cfg"
+    source "$GAMEDIR/sims.cfg"
 fi
 
 echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"

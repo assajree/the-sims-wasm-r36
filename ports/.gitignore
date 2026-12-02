@@ -1,5 +1,5 @@
-sims1/gamedata/
-sims1/saves/
+sims/gamedata/
+sims/saves/
 *.wasm
 *.cwasm
 *.aarch64
