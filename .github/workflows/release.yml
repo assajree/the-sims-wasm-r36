@@ -1,0 +1,254 @@
+name: Release R36H Port
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-r36h-aarch64:
+    name: Build R36H ARM64 Host (sims-r36h.aarch64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM64 cross-toolchain & zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            binutils-aarch64-linux-gnu \
+            zip
+
+      - name: Setup Rust (stable + aarch64-unknown-linux-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache Cargo (aarch64)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/native-host
+          key: aarch64-runtime-only
+
+      - name: Cross-compile sims-r36h.aarch64 (runtime-only, no Cranelift)
+        working-directory: crates/native-host
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --no-default-features \
+            --target aarch64-unknown-linux-gnu \
+            --bin sims-native-host
+          aarch64-linux-gnu-strip target/aarch64-unknown-linux-gnu/release/sims-native-host
+
+      - name: Audit ARM64 binary (ELF64 AArch64, 0 Cranelift symbols)
+        working-directory: crates/native-host
+        run: |
+          BIN="target/aarch64-unknown-linux-gnu/release/sims-native-host"
+          file "$BIN"
+          ls -lh "$BIN"
+          CRANELIFT_COUNT="$(strings "$BIN" | grep -ic cranelift_codegen || true)"
+          echo "cranelift_codegen symbol count: $CRANELIFT_COUNT"
+          test "$CRANELIFT_COUNT" -eq 0
+
+      - name: Package sims-r36h zip
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          STAGE="release-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/images" "$STAGE/sims"
+
+          cp ports/sims.sh "$STAGE/sims.sh"
+          sed -i 's/\r$//' "$STAGE/sims.sh"
+          chmod 755 "$STAGE/sims.sh"
+
+          cp ports/images/sims-thumb.png "$STAGE/images/sims-thumb.png"
+          cp ports/sims/sims.cfg "$STAGE/sims/sims.cfg"
+          cp crates/native-host/target/aarch64-unknown-linux-gnu/release/sims-native-host \
+             "$STAGE/sims/sims-r36h.aarch64"
+          chmod 755 "$STAGE/sims/sims-r36h.aarch64"
+
+          cat > "$STAGE/README_INSTALL.txt" <<'EOF'
+          The Sims 1: The Complete Collection - R36H / R36S Native ARM64 Port
+          ===================================================================
+
+          1. Extract this archive into /roms/ports/ on your R36H/R36S SD card so you have:
+               /roms/ports/sims.sh
+               /roms/ports/images/sims-thumb.png
+               /roms/ports/sims/sims-r36h.aarch64
+               /roms/ports/sims/sims.cfg
+
+          2. On your PC (Windows or Linux), run the matching sims-builder binary from this
+             Release against your own legal copy of The Sims: Complete Collection (v1.9.1.0):
+               Windows: Drag & drop your "The Sims" folder onto sims-builder-win-x86_64.exe
+                        (or run: sims-builder-win-x86_64.exe "C:\Path\To\The Sims" .\out)
+               Linux:   ./sims-builder-linux-x86_64 "/path/to/The Sims" ./out
+
+          3. Copy the 3 generated files into /roms/ports/sims/:
+               - sims_guest.aarch64.cwasm
+               - sims_guest.meta.json
+               - sims_guest.blocks.bin
+
+          4. Copy your original The Sims: Complete Collection game files into:
+               /roms/ports/sims/gamedata/
+             (Sims.exe, gimex.dll, ijl10.dll, GameData/, UIGraphics/, Music/, SoundData/,
+              ExpansionPack*/, UserData*/)
+
+          5. Launch "sims" from playfe!
+             First launch cold-boots (~3-4 min) and automatically saves a Warm-Start Snapshot.
+             Subsequent launches boot in ~4.5 seconds (with optional 30s Nostalgic Splash;
+             press Start to skip anytime, or edit SIMS_SPLASH_SECONDS in sims.cfg).
+          EOF
+
+          mkdir -p out-r36h
+          (cd "$STAGE" && zip -r "../out-r36h/sims-r36h-${TAG}.zip" .)
+          ls -lh out-r36h/
+
+      - name: Upload R36H zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r36h-zip
+          path: out-r36h/*.zip
+
+  build-builder-linux:
+    name: Build Guest Builder (Linux x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo (linux-x86_64)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/native-host
+          key: linux-x86_64-builder
+
+      - name: Build sims-builder-linux-x86_64
+        working-directory: crates/native-host
+        run: |
+          cargo build --release --features jit --bin compile_guest
+          strip target/release/compile_guest
+          mkdir -p ../../out-linux
+          cp target/release/compile_guest ../../out-linux/sims-builder-linux-x86_64
+          chmod 755 ../../out-linux/sims-builder-linux-x86_64
+          ls -lh ../../out-linux/sims-builder-linux-x86_64
+
+      - name: Upload Linux builder artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: builder-linux
+          path: out-linux/sims-builder-linux-x86_64
+
+  build-builder-windows:
+    name: Build Guest Builder (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo (windows-x86_64)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/native-host
+          key: windows-x86_64-builder
+
+      - name: Build sims-builder-win-x86_64.exe
+        working-directory: crates/native-host
+        shell: pwsh
+        run: |
+          cargo build --release --features jit --bin compile_guest
+          New-Item -ItemType Directory -Force -Path ../../out-win | Out-Null
+          Copy-Item target/release/compile_guest.exe ../../out-win/sims-builder-win-x86_64.exe
+          Get-Item ../../out-win/sims-builder-win-x86_64.exe
+
+      - name: Upload Windows builder artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: builder-windows
+          path: out-win/sims-builder-win-x86_64.exe
+
+  publish-release:
+    name: Publish GitHub Pre-release
+    needs: [build-r36h-aarch64, build-builder-linux, build-builder-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-raw
+
+      - name: Prepare release assets & SHA256SUMS
+        run: |
+          mkdir -p dist
+          cp dist-raw/r36h-zip/*.zip dist/
+          cp dist-raw/builder-linux/sims-builder-linux-x86_64 dist/
+          cp dist-raw/builder-windows/sims-builder-win-x86_64.exe dist/
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create and publish GitHub Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          cat > release_notes.md <<EOF
+          # The Sims 1: Complete Collection — R36H / R36S Native ARM64 Port (${TAG})
+
+          **Phase 1 MVP Pre-release** — Native ARM64 AOT port for RK3326 handheld consoles (**R36H / R36S** running **playOS**), built on top of [NickStarlight/the-sims-wasm](https://github.com/NickStarlight/the-sims-wasm) (WTFPL).
+
+          ## What's Included
+          * **\`sims-r36h-${TAG}.zip\`** — Ready-to-extract \`/roms/ports/\` package (\`sims.sh\`, \`images/sims-thumb.png\`, \`sims/sims-r36h.aarch64\`, \`sims/sims.cfg\`, \`README_INSTALL.txt\`).
+          * **\`sims-builder-win-x86_64.exe\`** — One-command Windows tool (supports drag & drop!) to compile your own legal *The Sims: Complete Collection (v1.9.1.0)* into \`sims_guest.aarch64.cwasm\`, \`sims_guest.meta.json\`, and \`sims_guest.blocks.bin\`.
+          * **\`sims-builder-linux-x86_64\`** — Same one-command builder for Linux x86_64.
+          * **\`SHA256SUMS.txt\`** — Checksums for all release assets.
+
+          > **Legal Notice:** No EA game binaries, DLLs, assets, or precompiled \`.cwasm\` files are distributed in this release. You must supply your own legal copy of *The Sims 1: The Complete Collection (v1.9.1.0)* and compile it locally using \`sims-builder\`.
+
+          ## Highlights (Verified on Physical R36H)
+          * **~4.5 s Warm-Start Boot** (down from ~235 s cold boot, ~299 MiB RSS, 0 MB swap) with automatic post-save snapshot refresh (zero cold boot even after saving a house).
+          * **Configurable Nostalgic Splash** (\`SIMS_SPLASH_SECONDS=30\` in \`sims.cfg\`, press \`Start\` to skip anytime).
+          * **60 FPS Hardware-Composited \`.cur\` Cursor Overlay** on Mali-G31 GLES2 KMSDRM with \`Y\` 1:1 Pixel Zoom toggle.
+          * **Zero-Sysroot Native Host** (\`5.4 MiB\`, Wasmtime 51 runtime-only, zero Cranelift symbols).
+
+          ## Quick Start
+          1. Extract \`sims-r36h-${TAG}.zip\` into \`/roms/ports/\` on your R36H/R36S SD card.
+          2. Run \`sims-builder\` on your PC against your *The Sims: Complete Collection* folder:
+             * **Windows:** Drag & drop your \`The Sims\` folder onto \`sims-builder-win-x86_64.exe\`
+             * **Linux:** \`./sims-builder-linux-x86_64 "/path/to/The Sims" ./out\`
+          3. Copy the 3 generated files (\`sims_guest.aarch64.cwasm\`, \`sims_guest.meta.json\`, \`sims_guest.blocks.bin\`) into \`/roms/ports/sims/\`.
+          4. Copy your original game data into \`/roms/ports/sims/gamedata/\` and launch **sims** from \`playfe\`.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --prerelease --notes-file release_notes.md
+          else
+            gh release create "$TAG" dist/* \
+              --prerelease \
+              --title "The Sims 1 R36H/R36S Native ARM64 Port ${TAG} (Phase 1 MVP)" \
+              --notes-file release_notes.md
+          fi

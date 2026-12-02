@@ -58,6 +58,15 @@ You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This 
 
 > *The Sims: Legacy Collection* (Steam) and SafeDisc-encrypted executables are not supported.
 
+### Quick Start (Using GitHub Releases — No Docker or Rust Required)
+1. Download `sims-r36h-v*.zip` and your PC's builder (`sims-builder-win-x86_64.exe` for Windows or `sims-builder-linux-x86_64` for Linux) from **[Releases](https://github.com/assajree/the-sims-wasm-r36/releases)**.
+2. Extract `sims-r36h-v*.zip` into `/roms/ports/` on your R36H/R36S SD card.
+3. Compile your local copy of *The Sims: Complete Collection* into the 3 ARM64 AOT artifacts:
+   * **Windows**: Drag & drop your `The Sims` folder onto `sims-builder-win-x86_64.exe` (or run `sims-builder-win-x86_64.exe "C:\Path\To\The Sims" .\out`).
+   * **Linux**: `./sims-builder-linux-x86_64 "/path/to/The Sims" ./out`
+4. Copy the 3 generated files (`sims_guest.aarch64.cwasm`, `sims_guest.meta.json`, `sims_guest.blocks.bin`) into `/roms/ports/sims/`.
+5. Copy your original game data into `/roms/ports/sims/gamedata/` and launch **sims** from `playfe`.
+
 ### Directory Layout on SD Card (`/roms/ports/`)
 
 ```text
