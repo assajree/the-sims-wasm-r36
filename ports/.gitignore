@@ -1,0 +1,6 @@
+sims1/gamedata/
+sims1/saves/
+*.wasm
+*.cwasm
+*.aarch64
+sims_guest.json

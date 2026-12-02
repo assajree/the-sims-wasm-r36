@@ -1,0 +1,588 @@
+//! Display presenter:
+//! - Headless PNG capture for fast x86_64 verification (`--headless-out`).
+//! - SDL2 KMSDRM + OpenGL ES 2.0 renderer scaling `800x600` RGB565/RGBA -> `640x480`
+//!   with `GL_LINEAR`/`GL_NEAREST` toggle and UV crop uniform ready for Phase 2 1:1 Zoom.
+
+use crate::sdl2_ffi::*;
+use anyhow::{Context, Result};
+use sims_runtime::PackedFrame;
+use std::ffi::{c_void, CString};
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Owned, Send-safe snapshot of a completed DirectDraw frame (`format` = 16 RGB565 or 32 RGBA8).
+pub struct HostFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub format: u32,
+    pub pixels: Vec<u8>,
+    pub seq: u64,
+}
+
+impl HostFrame {
+    pub fn from_packed(frame: PackedFrame, seq: u64) -> Self {
+        Self {
+            width: frame.width,
+            height: frame.height,
+            pitch: frame.pitch,
+            format: frame.format,
+            pixels: (*frame.pixels).clone(),
+            seq,
+        }
+    }
+
+    /// Convert to tightly-packed RGBA8 for PNG output.
+    pub fn to_rgba8(&self) -> Vec<u8> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let pitch = self.pitch as usize;
+        if self.format == 32 && pitch == w * 4 && self.pixels.len() >= w * h * 4 {
+            return self.pixels[..w * h * 4].to_vec();
+        }
+        let mut rgba = vec![0u8; w * h * 4];
+        if self.format == 16 {
+            for y in 0..h {
+                let row_in = &self.pixels[y * pitch..y * pitch + w * 2];
+                let row_out = &mut rgba[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    let c = u16::from_le_bytes([row_in[x * 2], row_in[x * 2 + 1]]);
+                    let r = ((c >> 11) & 31) as u32;
+                    let g = ((c >> 5) & 63) as u32;
+                    let b = (c & 31) as u32;
+                    let o = x * 4;
+                    row_out[o] = ((r * 255) / 31) as u8;
+                    row_out[o + 1] = ((g * 255) / 63) as u8;
+                    row_out[o + 2] = ((b * 255) / 31) as u8;
+                    row_out[o + 3] = 255;
+                }
+            }
+        } else {
+            for y in 0..h {
+                let src = &self.pixels[y * pitch..y * pitch + w * 4];
+                rgba[y * w * 4..(y + 1) * w * 4].copy_from_slice(src);
+            }
+        }
+        rgba
+    }
+
+    /// Fast hash + non-black pixel ratio for headless boot progress detection.
+    pub fn fingerprint(&self) -> (u64, f32) {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut non_zero = 0u64;
+        let mut sampled = 0u64;
+        let step = (self.pixels.len() / 4096).max(4) & !1;
+        let mut i = 0;
+        while i + 1 < self.pixels.len() {
+            let word = u16::from_le_bytes([self.pixels[i], self.pixels[i + 1]]);
+            hash ^= u64::from(word);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            if word != 0 {
+                non_zero += 1;
+            }
+            sampled += 1;
+            i += step;
+        }
+        let ratio = if sampled == 0 {
+            0.0
+        } else {
+            non_zero as f32 / sampled as f32
+        };
+        (hash, ratio)
+    }
+}
+
+/// Latest-frame mailbox connecting the guest thread to the main display/capture loop.
+pub struct FrameMailbox {
+    state: Mutex<(Option<HostFrame>, u64, bool, Option<Instant>)>,
+    notify: Condvar,
+}
+
+impl FrameMailbox {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((None, 0, false, None)),
+            notify: Condvar::new(),
+        })
+    }
+
+    /// Returns `true` if enough time (~16ms) has elapsed to warrant copying a new framebuffer.
+    /// Avoids cloning 960 KiB frames 600+ times/sec during unthrottled loading screens.
+    pub fn should_accept_frame(&self) -> bool {
+        let guard = self.state.lock().unwrap();
+        match guard.3 {
+            None => true,
+            Some(last) => last.elapsed() >= Duration::from_millis(16),
+        }
+    }
+
+    pub fn publish(&self, packed: PackedFrame) -> u64 {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 += 1;
+        let seq = guard.1;
+        guard.0 = Some(HostFrame::from_packed(packed, seq));
+        guard.3 = Some(Instant::now());
+        self.notify.notify_all();
+        seq
+    }
+
+    pub fn mark_finished(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.2 = true;
+        self.notify.notify_all();
+    }
+
+    pub fn wait_frame(&self, timeout: Duration) -> (Option<HostFrame>, bool) {
+        let mut guard = self.state.lock().unwrap();
+        if guard.0.is_none() && !guard.2 {
+            let (g, _) = self.notify.wait_timeout(guard, timeout).unwrap();
+            guard = g;
+        }
+        (guard.0.take(), guard.2)
+    }
+}
+
+pub fn save_frame_png(frame: &HostFrame, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
+    let w = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, frame.width, frame.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    let rgba = frame.to_rgba8();
+    writer.write_image_data(&rgba)?;
+    Ok(())
+}
+
+/// Headless capture driver: saves milestone frames (`frame_XXXX.png`) + latest
+/// `out_neighborhood.png` into `out_dir` until timeout or target frame count.
+pub fn run_headless_loop(
+    mailbox: &FrameMailbox,
+    audio_ring: Option<&crate::audio::AudioRingBuffer>,
+    out_dir: &Path,
+    max_seconds: u64,
+    max_frames: u64,
+    abort: &dyn Fn(),
+) -> Result<u64> {
+    fs::create_dir_all(out_dir)?;
+    let start = Instant::now();
+    let mut last_hash = 0u64;
+    let mut last_save = Instant::now() - Duration::from_secs(10);
+    let mut distinct_saved = 0u64;
+    let mut total_frames = 0u64;
+    let mut total_audio_samples = 0usize;
+    let mut max_audio_peak = 0.0f32;
+    let mut last_frame: Option<HostFrame> = None;
+
+    loop {
+        if let Some(ring) = audio_ring {
+            let (n, peak) = ring.drain_headless();
+            total_audio_samples += n;
+            if peak > max_audio_peak {
+                max_audio_peak = peak;
+            }
+        }
+
+        let elapsed = start.elapsed().as_secs();
+        if elapsed >= max_seconds {
+            println!(
+                "[headless] reached time limit ({max_seconds}s); total_frames={total_frames}, distinct={distinct_saved}, audio_samples={total_audio_samples}, audio_peak={max_audio_peak:.4}"
+            );
+            abort();
+            break;
+        }
+
+        let (frame_opt, finished) = mailbox.wait_frame(Duration::from_millis(50));
+        if let Some(frame) = frame_opt {
+            total_frames += 1;
+            let (hash, non_black) = frame.fingerprint();
+            if hash != last_hash && non_black > 0.01 && last_save.elapsed() >= Duration::from_secs(2) {
+                last_hash = hash;
+                last_save = Instant::now();
+                distinct_saved += 1;
+                let fname = format!("frame_{:04}_seq{:05}.png", distinct_saved, frame.seq);
+                let path = out_dir.join(&fname);
+                save_frame_png(&frame, &path)?;
+                let rss = crate::host_memory::current_rss_mib()
+                    .map(|v| format!("{v:.1} MiB"))
+                    .unwrap_or_else(|| "?".into());
+                println!(
+                    "[headless] t={:.2}s saved {} ({}x{} fmt={} non_black={:.1}% RSS={})",
+                    start.elapsed().as_secs_f64(),
+                    path.display(),
+                    frame.width,
+                    frame.height,
+                    frame.format,
+                    non_black * 100.0,
+                    rss
+                );
+            }
+            last_frame = Some(frame);
+            if max_frames > 0 && total_frames >= max_frames {
+                println!(
+                    "[headless] reached target frame count ({max_frames}); stopping cleanly"
+                );
+                abort();
+                break;
+            }
+        }
+        if finished {
+            break;
+        }
+    }
+
+    if let Some(final_frame) = last_frame {
+        let nbhd_path: PathBuf = out_dir.join("out_neighborhood.png");
+        save_frame_png(&final_frame, &nbhd_path)?;
+        println!(
+            "[headless] wrote final frame -> {} ({}x{}, fmt={})",
+            nbhd_path.display(),
+            final_frame.width,
+            final_frame.height,
+            final_frame.format
+        );
+    }
+
+    Ok(total_frames)
+}
+
+const VERTEX_SHADER_SRC: &str = "\
+attribute vec2 a_pos;\n\
+attribute vec2 a_uv;\n\
+uniform vec4 u_uv_rect;\n\
+varying vec2 v_uv;\n\
+void main() {\n\
+    v_uv = mix(u_uv_rect.xy, u_uv_rect.zw, a_uv);\n\
+    gl_Position = vec4(a_pos, 0.0, 1.0);\n\
+}\n";
+
+const FRAGMENT_SHADER_SRC: &str = "\
+precision mediump float;\n\
+uniform sampler2D u_tex;\n\
+varying vec2 v_uv;\n\
+void main() {\n\
+    gl_FragColor = texture2D(u_tex, v_uv);\n\
+}\n";
+
+/// SDL2 + OpenGL ES 2.0 fullscreen/windowed display presenter (`800x600` -> `640x480`).
+pub struct SdlGlesDisplay {
+    sdl: Arc<SdlLib>,
+    window: *mut SDL_Window,
+    gl_ctx: SDL_GLContext,
+    gl: Gles2,
+    program: u32,
+    vbo: u32,
+    texture: u32,
+    u_uv_rect: i32,
+    tex_w: u32,
+    tex_h: u32,
+    tex_fmt: u32,
+    linear_filter: bool,
+    scratch: Vec<u8>,
+}
+
+impl SdlGlesDisplay {
+    pub fn create(sdl: Arc<SdlLib>, linear_filter: bool) -> Result<Self> {
+        // Request OpenGL ES 2.0 context (compatible with ARM Mali-G31 MP2 KMSDRM & desktop Mesa).
+        unsafe {
+            (sdl.gl_set_attribute)(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+            (sdl.gl_set_attribute)(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+            (sdl.gl_set_attribute)(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+            (sdl.gl_set_attribute)(SDL_GL_DOUBLEBUFFER, 1);
+        }
+
+        let driver = unsafe {
+            let p = (sdl.get_current_video_driver)();
+            if p.is_null() {
+                "unknown".to_string()
+            } else {
+                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        let is_kms = driver.eq_ignore_ascii_case("kmsdrm");
+        let (init_w, init_h, flags) = if is_kms {
+            (640, 480, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP)
+        } else {
+            (
+                800,
+                600,
+                SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE,
+            )
+        };
+
+        let title = CString::new("The Sims 1 (R36H Native Host)")?;
+        let window = unsafe {
+            (sdl.create_window)(
+                title.as_ptr(),
+                SDL_WINDOWPOS_CENTERED,
+                SDL_WINDOWPOS_CENTERED,
+                init_w,
+                init_h,
+                flags,
+            )
+        };
+        if window.is_null() {
+            anyhow::bail!("SDL_CreateWindow failed ({driver}): {}", sdl.last_error());
+        }
+
+        let gl_ctx = unsafe { (sdl.gl_create_context)(window) };
+        if gl_ctx.is_null() {
+            unsafe {
+                (sdl.destroy_window)(window);
+            }
+            anyhow::bail!("SDL_GL_CreateContext(GLES2) failed: {}", sdl.last_error());
+        }
+
+        unsafe {
+            let _ = (sdl.gl_set_swap_interval)(1);
+            let _ = (sdl.show_cursor)(0);
+        }
+
+        let gl = Gles2::load(&sdl)?;
+        println!(
+            "[display] SDL2 driver={driver} GLES2 renderer='{}' version='{}'",
+            gl.string(GL_RENDERER),
+            gl.string(GL_VERSION)
+        );
+
+        let (program, vbo, texture, u_uv_rect) = init_gles_pipeline(&gl, linear_filter)?;
+
+        Ok(Self {
+            sdl,
+            window,
+            gl_ctx,
+            gl,
+            program,
+            vbo,
+            texture,
+            u_uv_rect,
+            tex_w: 0,
+            tex_h: 0,
+            tex_fmt: 0,
+            linear_filter,
+            scratch: Vec::new(),
+        })
+    }
+
+    pub fn window_size(&self) -> (i32, i32) {
+        let (mut w, mut h) = (640, 480);
+        unsafe {
+            (self.sdl.get_window_size)(self.window, &mut w, &mut h);
+        }
+        (w.max(1), h.max(1))
+    }
+
+    pub fn set_linear_filter(&mut self, linear: bool) {
+        if self.linear_filter == linear {
+            return;
+        }
+        self.linear_filter = linear;
+        let mode = if linear { GL_LINEAR } else { GL_NEAREST };
+        unsafe {
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.texture);
+            (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mode);
+            (self.gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mode);
+        }
+    }
+
+    /// Upload `frame` to GLES 2.0 texture (`RGB565` directly on GPU or `RGBA8`)
+    /// and draw fullscreen quad onto the target viewport (e.g., `640x480` on R36H).
+    /// `uv_rect` = `[u0, v0, u1, v1]` (`[0.0, 0.0, 1.0, 1.0]` for full screen,
+    /// or cropped sub-rect for Phase 2 1:1 Pixel Zoom Magnifier).
+    pub fn present(&mut self, frame: &HostFrame, uv_rect: [f32; 4]) {
+        let mut draw_w = 0;
+        let mut draw_h = 0;
+        unsafe {
+            (self.sdl.gl_get_drawable_size)(self.window, &mut draw_w, &mut draw_h);
+            (self.gl.viewport)(0, 0, draw_w.max(1), draw_h.max(1));
+            (self.gl.active_texture)(GL_TEXTURE0);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.texture);
+            (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+        }
+
+        let bpp = if frame.format == 16 { 2usize } else { 4usize };
+        let tight_pitch = frame.width as usize * bpp;
+        let upload_bytes: &[u8] = if frame.pitch as usize == tight_pitch {
+            &frame.pixels[..tight_pitch * frame.height as usize]
+        } else {
+            self.scratch.resize(tight_pitch * frame.height as usize, 0);
+            for y in 0..frame.height as usize {
+                let src_off = y * frame.pitch as usize;
+                let dst_off = y * tight_pitch;
+                self.scratch[dst_off..dst_off + tight_pitch]
+                    .copy_from_slice(&frame.pixels[src_off..src_off + tight_pitch]);
+            }
+            &self.scratch
+        };
+
+        let (gl_fmt, gl_type) = if frame.format == 16 {
+            (GL_RGB, GL_UNSIGNED_SHORT_5_6_5)
+        } else {
+            (GL_RGBA, GL_UNSIGNED_BYTE)
+        };
+
+        unsafe {
+            if frame.width != self.tex_w
+                || frame.height != self.tex_h
+                || frame.format != self.tex_fmt
+            {
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    gl_fmt as i32,
+                    frame.width as i32,
+                    frame.height as i32,
+                    0,
+                    gl_fmt,
+                    gl_type,
+                    upload_bytes.as_ptr() as *const c_void,
+                );
+                self.tex_w = frame.width;
+                self.tex_h = frame.height;
+                self.tex_fmt = frame.format;
+            } else {
+                (self.gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    frame.width as i32,
+                    frame.height as i32,
+                    gl_fmt,
+                    gl_type,
+                    upload_bytes.as_ptr() as *const c_void,
+                );
+            }
+
+            (self.gl.use_program)(self.program);
+            (self.gl.uniform_4f)(
+                self.u_uv_rect,
+                uv_rect[0],
+                uv_rect[1],
+                uv_rect[2],
+                uv_rect[3],
+            );
+            (self.gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+            (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (self.sdl.gl_swap_window)(self.window);
+        }
+    }
+}
+
+impl Drop for SdlGlesDisplay {
+    fn drop(&mut self) {
+        unsafe {
+            (self.gl.delete_textures)(1, &self.texture);
+            (self.gl.delete_buffers)(1, &self.vbo);
+            (self.gl.delete_program)(self.program);
+            (self.sdl.gl_delete_context)(self.gl_ctx);
+            (self.sdl.destroy_window)(self.window);
+        }
+    }
+}
+
+fn compile_shader(gl: &Gles2, kind: u32, src: &str) -> Result<u32> {
+    let cstr = CString::new(src)?;
+    let ptr = cstr.as_ptr();
+    unsafe {
+        let sh = (gl.create_shader)(kind);
+        (gl.shader_source)(sh, 1, &ptr, std::ptr::null());
+        (gl.compile_shader)(sh);
+        let mut ok = 0i32;
+        (gl.get_shader_iv)(sh, GL_COMPILE_STATUS, &mut ok);
+        if ok == 0 {
+            let mut buf = vec![0u8; 1024];
+            let mut len = 0i32;
+            (gl.get_shader_info_log)(sh, buf.len() as i32, &mut len, buf.as_mut_ptr() as *mut _);
+            (gl.delete_shader)(sh);
+            let msg = String::from_utf8_lossy(&buf[..len.max(0) as usize]);
+            anyhow::bail!("GLES2 shader compile failed: {msg}");
+        }
+        Ok(sh)
+    }
+}
+
+fn init_gles_pipeline(gl: &Gles2, linear_filter: bool) -> Result<(u32, u32, u32, i32)> {
+    let vs = compile_shader(gl, GL_VERTEX_SHADER, VERTEX_SHADER_SRC)?;
+    let fs = compile_shader(gl, GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC)?;
+    unsafe {
+        let prog = (gl.create_program)();
+        (gl.attach_shader)(prog, vs);
+        (gl.attach_shader)(prog, fs);
+        (gl.link_program)(prog);
+        (gl.delete_shader)(vs);
+        (gl.delete_shader)(fs);
+
+        let mut ok = 0i32;
+        (gl.get_program_iv)(prog, GL_LINK_STATUS, &mut ok);
+        if ok == 0 {
+            let mut buf = vec![0u8; 1024];
+            let mut len = 0i32;
+            (gl.get_program_info_log)(prog, buf.len() as i32, &mut len, buf.as_mut_ptr() as *mut _);
+            (gl.delete_program)(prog);
+            let msg = String::from_utf8_lossy(&buf[..len.max(0) as usize]);
+            anyhow::bail!("GLES2 program link failed: {msg}");
+        }
+
+        (gl.use_program)(prog);
+        let a_pos = (gl.get_attrib_location)(prog, b"a_pos\0".as_ptr() as *const _);
+        let a_uv = (gl.get_attrib_location)(prog, b"a_uv\0".as_ptr() as *const _);
+        let u_tex = (gl.get_uniform_location)(prog, b"u_tex\0".as_ptr() as *const _);
+        let u_uv_rect = (gl.get_uniform_location)(prog, b"u_uv_rect\0".as_ptr() as *const _);
+        (gl.uniform_1i)(u_tex, 0);
+
+        // Fullscreen quad with DirectDraw top-to-bottom UV orientation:
+        // top-left (-1, 1) -> (0, 0), bottom-right (1, -1) -> (1, 1).
+        #[rustfmt::skip]
+        let verts: [f32; 16] = [
+            -1.0, -1.0,  0.0, 1.0,
+             1.0, -1.0,  1.0, 1.0,
+            -1.0,  1.0,  0.0, 0.0,
+             1.0,  1.0,  1.0, 0.0,
+        ];
+        let mut vbo = 0u32;
+        (gl.gen_buffers)(1, &mut vbo);
+        (gl.bind_buffer)(GL_ARRAY_BUFFER, vbo);
+        (gl.buffer_data)(
+            GL_ARRAY_BUFFER,
+            std::mem::size_of_val(&verts) as isize,
+            verts.as_ptr() as *const c_void,
+            GL_STATIC_DRAW,
+        );
+        let stride = (4 * std::mem::size_of::<f32>()) as i32;
+        if a_pos >= 0 {
+            (gl.enable_vertex_attrib_array)(a_pos as u32);
+            (gl.vertex_attrib_pointer)(a_pos as u32, 2, GL_FLOAT, 0, stride, std::ptr::null());
+        }
+        if a_uv >= 0 {
+            (gl.enable_vertex_attrib_array)(a_uv as u32);
+            (gl.vertex_attrib_pointer)(
+                a_uv as u32,
+                2,
+                GL_FLOAT,
+                0,
+                stride,
+                (2 * std::mem::size_of::<f32>()) as *const c_void,
+            );
+        }
+
+        let mut tex = 0u32;
+        (gl.gen_textures)(1, &mut tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, tex);
+        let mode = if linear_filter { GL_LINEAR } else { GL_NEAREST };
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mode);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mode);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+        (gl.clear)(GL_COLOR_BUFFER_BIT);
+
+        Ok((prog, vbo, tex, u_uv_rect))
+    }
+}

@@ -1,0 +1,3 @@
+# Un-ignore workspace skill/doc markdown files despite upstream root .gitignore (`*.[mM][dD]`)
+!*.md
+!*.MD

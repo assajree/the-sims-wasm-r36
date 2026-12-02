@@ -1,0 +1,43 @@
+[workspace]
+
+[package]
+name = "sims-native-host"
+version = "0.1.0"
+edition = "2021"
+description = "Native Linux / R36H ARM64 host for The Sims 1 (Complete Collection) built on sims-runtime + Wasmtime"
+
+[features]
+# Default: AOT runtime-only (tiny binary, no Cranelift — ideal for R36H ARM64).
+default = []
+# Enable JIT compilation for fast x86_64 PC/WSL development without waiting for AOT.
+jit = ["wasmtime/cranelift"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23.1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sims-compiler = { path = "../compiler" }
+sims-runtime = { path = "../runtime" }
+# Pin Wasmtime major version to match `wasmtime compile` CLI used for build_cache/sims_guest.aarch64.cwasm (51.0.0).
+# Enable Wasmtime's default runtime-side features (matching `wasmtime compile` CLI) while strictly excluding Cranelift/wat/compiler crates.
+wasmtime = { version = "51", default-features = false, features = [
+    "runtime",
+    "std",
+    "gc",
+    "gc-copying",
+    "gc-drc",
+    "gc-null",
+    "threads",
+    "async",
+    "component-model",
+    "component-model-async",
+    "stack-switching",
+] }
+
+[profile.release]
+lto = "thin"
+opt-level = 3

@@ -1,0 +1,1235 @@
+//! Cooperative multi-thread runtime scheduler, Win32 API dispatcher,
+//! re-entrant callbacks (`WndProc`, `Enum*`, WinMM timers), and SEH handler.
+//!
+//! Architecture:
+//! - Guest threads run on OS threads (each with its own `wasmtime::Store` + 16 register
+//!   globals + `Table`, all sharing ONE `SharedGuestMemory` `mmap` via `MemoryCreator`).
+//! - A cooperative `TurnScheduler` ensures AT MOST ONE guest thread executes WASM or
+//!   accesses `sims_runtime::{Process, Kernel}` at a time, preserving x86 memory ordering
+//!   on weak-memory-model ARM64 and keeping `Kernel`'s internal `Rc`s 100% race-free.
+
+use crate::audio::{AudioRingBuffer, AUDIO_BLOCK_FRAMES};
+use crate::display::FrameMailbox;
+use crate::files::SaveStorage;
+use crate::host_memory::{HostMemory, SharedGuestMemory, INITIAL_PAGES, MAX_PAGES};
+use crate::input::{InputEvent, InputQueue};
+use crate::linker::{
+    attach_imports, initialization_order, Binding, PreparedImports, RuntimeMetadata,
+    MAIN_STACK_BASE, MAIN_TEB, REGISTER_NAMES, TRAMPOLINE_CAPACITY,
+};
+use anyhow::Result;
+use sims_compiler::ModuleMetadata;
+use sims_runtime::kernel::{ExceptionAction, ExecutionDescriptor, Kernel, ScheduleOutcome};
+use sims_runtime::{CallOutcome, Process};
+use std::cell::UnsafeCell;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use wasmtime::{
+    AsContextMut, Caller, Engine, Func, Global, GlobalType, Instance, Linker, Memory, MemoryType,
+    Module, Mutability, Ref, RefType, Store, StoreContextMut, Table, TableType, TypedFunc, Val,
+    ValType,
+};
+
+const SLICE_MS: u64 = 2;
+const WAIT_POLL_MS: u64 = 5;
+
+#[derive(Debug)]
+pub struct GuestThreadExit(pub u32);
+
+impl fmt::Display for GuestThreadExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Guest thread exited ({})", self.0)
+    }
+}
+
+impl std::error::Error for GuestThreadExit {}
+
+#[derive(Debug)]
+pub struct GuestAborted(pub String);
+
+impl fmt::Display for GuestAborted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Guest aborted: {}", self.0)
+    }
+}
+
+impl std::error::Error for GuestAborted {}
+
+/// Exclusive process/kernel bundle protected by the cooperative turn lock.
+/// Safety: Only the single OS thread holding `TurnScheduler`'s active turn
+/// ever accesses `RuntimeCore`, so `Kernel`/`Process` `Rc` refcounts are never
+/// accessed concurrently from two OS threads.
+pub struct RuntimeCore {
+    pub process: Process<HostMemory>,
+    pub kernel: Kernel,
+    pub storage: SaveStorage,
+    last_mono_ms: f64,
+    last_audio_mix_ms: f64,
+}
+
+struct TurnState {
+    active_thread: Option<u32>,
+    ready_queue: VecDeque<u32>,
+    completed_waits: HashMap<u32, u32>,
+    active_worker_count: usize,
+    abort_reason: Option<String>,
+}
+
+/// Shared host state accessible by all guest thread `Store`s.
+pub struct SharedHost {
+    pub engine: Engine,
+    pub module: Module,
+    pub metadata: RuntimeMetadata,
+    pub imports: PreparedImports,
+    pub shared_mem: Arc<SharedGuestMemory>,
+    pub mailbox: Arc<FrameMailbox>,
+    pub input: Arc<InputQueue>,
+    pub audio_ring: Option<Arc<AudioRingBuffer>>,
+    start_instant: Instant,
+    aborted: AtomicBool,
+    calls_count: AtomicU64,
+    yields_count: AtomicU64,
+    turn_lock: Mutex<TurnState>,
+    turn_cv: Condvar,
+    core: UnsafeCell<RuntimeCore>,
+}
+
+unsafe impl Send for SharedHost {}
+unsafe impl Sync for SharedHost {}
+
+impl SharedHost {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engine: Engine,
+        module: Module,
+        metadata: RuntimeMetadata,
+        imports: PreparedImports,
+        shared_mem: Arc<SharedGuestMemory>,
+        process: Process<HostMemory>,
+        kernel: Kernel,
+        storage: SaveStorage,
+        mailbox: Arc<FrameMailbox>,
+        input: Arc<InputQueue>,
+        audio_ring: Option<Arc<AudioRingBuffer>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            module,
+            metadata,
+            imports,
+            shared_mem,
+            mailbox,
+            input,
+            audio_ring,
+            start_instant: Instant::now(),
+            aborted: AtomicBool::new(false),
+            calls_count: AtomicU64::new(0),
+            yields_count: AtomicU64::new(0),
+            turn_lock: Mutex::new(TurnState {
+                active_thread: None,
+                ready_queue: VecDeque::new(),
+                completed_waits: HashMap::new(),
+                active_worker_count: 0,
+                abort_reason: None,
+            }),
+            turn_cv: Condvar::new(),
+            core: UnsafeCell::new(RuntimeCore {
+                process,
+                kernel,
+                storage,
+                last_mono_ms: 0.0,
+                last_audio_mix_ms: 0.0,
+            }),
+        })
+    }
+
+    pub fn request_abort(&self, reason: impl Into<String>) {
+        let msg = reason.into();
+        self.aborted.store(true, Ordering::Release);
+        let mut st = self.turn_lock.lock().unwrap();
+        if st.abort_reason.is_none() {
+            st.abort_reason = Some(msg);
+        }
+        self.turn_cv.notify_all();
+    }
+
+    #[inline]
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    pub fn check_abort(&self) -> wasmtime::Result<()> {
+        if self.is_aborted() {
+            let reason = self
+                .turn_lock
+                .lock()
+                .unwrap()
+                .abort_reason
+                .clone()
+                .unwrap_or_else(|| "shutdown".into());
+            return Err(wasmtime::Error::new(GuestAborted(reason)));
+        }
+        Ok(())
+    }
+
+    /// Acquire exclusive cooperative turn for `thread_id`.
+    pub fn acquire_turn(&self, thread_id: u32) -> wasmtime::Result<()> {
+        let mut st = self.turn_lock.lock().unwrap();
+        if st.active_thread == Some(thread_id) {
+            return Ok(());
+        }
+        if st.active_thread.is_none() && st.ready_queue.is_empty() {
+            st.active_thread = Some(thread_id);
+            return Ok(());
+        }
+        if !st.ready_queue.contains(&thread_id) {
+            st.ready_queue.push_back(thread_id);
+        }
+        loop {
+            if st.active_thread == Some(thread_id) {
+                return Ok(());
+            }
+            if st.active_thread.is_none() && st.ready_queue.front() == Some(&thread_id) {
+                st.ready_queue.pop_front();
+                st.active_thread = Some(thread_id);
+                return Ok(());
+            }
+            if self.is_aborted() {
+                st.ready_queue.retain(|&id| id != thread_id);
+                let reason = st
+                    .abort_reason
+                    .clone()
+                    .unwrap_or_else(|| "shutdown".into());
+                return Err(wasmtime::Error::new(GuestAborted(reason)));
+            }
+            st = self.turn_cv.wait(st).unwrap();
+        }
+    }
+
+    /// Release cooperative turn and hand off to next ready thread (if any).
+    pub fn release_turn(&self, thread_id: u32, requeue_self: bool) {
+        let mut st = self.turn_lock.lock().unwrap();
+        if st.active_thread == Some(thread_id) {
+            if requeue_self && !st.ready_queue.contains(&thread_id) {
+                st.ready_queue.push_back(thread_id);
+            }
+            st.active_thread = st.ready_queue.pop_front();
+            self.turn_cv.notify_all();
+        }
+    }
+
+    /// Safety: Caller MUST currently hold the cooperative turn (`active_thread == Some(tid)`).
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn core_mut(&self) -> &mut RuntimeCore {
+        &mut *self.core.get()
+    }
+
+    /// Strictly non-decreasing monotonic milliseconds since host start.
+    /// Caller must hold cooperative turn.
+    unsafe fn monotonic_ms_locked(&self) -> f64 {
+        let core = self.core_mut();
+        let raw = self.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let now = if raw < core.last_mono_ms {
+            core.last_mono_ms
+        } else {
+            core.last_mono_ms = raw;
+            raw
+        };
+        now
+    }
+
+    /// Perform periodic host housekeeping while holding the cooperative turn:
+    /// drain input events, pump audio mixer, advance wait deadlines, spawn new threads.
+    unsafe fn service_host_locked(self: &Arc<Self>, current_tid: u32) -> wasmtime::Result<()> {
+        let core = self.core_mut();
+
+        // 1. Drain mouse/keyboard/gamepad events into USER32 message queue.
+        for ev in self.input.drain_all() {
+            match ev {
+                InputEvent::Mouse { x, y, buttons } => {
+                    let _ = core.kernel.mouse_input(x, y, buttons);
+                }
+                InputEvent::Key { vk, down, repeat } => {
+                    let _ = core.kernel.key_input(vk, down, repeat);
+                }
+            }
+        }
+
+        // 2. Refill SDL2 audio ring buffer if needed.
+        if let Some(ring) = &self.audio_ring {
+            let now_ms = self.monotonic_ms_locked();
+            if ring.needs_refill() && (now_ms - core.last_audio_mix_ms >= 5.0 || core.last_audio_mix_ms == 0.0) {
+                core.last_audio_mix_ms = now_ms;
+                let mut mixed = 0;
+                while ring.needs_refill() && mixed < 2 {
+                    match core
+                        .kernel
+                        .mix_audio(AUDIO_BLOCK_FRAMES, f64::from(ring.sample_rate()), now_ms)
+                    {
+                        Ok(block) => {
+                            ring.push_block(&block);
+                            mixed += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("[audio] mix_audio warning: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Advance wait deadlines & collect completed waits.
+        let now_ms = self.monotonic_ms_locked();
+        let _ = core.kernel.advance_time(now_ms);
+        let ready = core.kernel.take_ready_waits();
+        if !ready.is_empty() {
+            let mut st = self.turn_lock.lock().unwrap();
+            for rw in ready {
+                st.completed_waits.insert(rw.token, rw.value);
+            }
+            self.turn_cv.notify_all();
+        }
+
+        // 4. Spawn any newly runnable guest worker threads (`CreateThread` / `ResumeThread`).
+        let runnable = core.kernel.take_runnable_threads();
+        if !runnable.is_empty() {
+            for desc in runnable {
+                self.spawn_guest_thread(desc);
+            }
+        }
+
+        // Keep selected thread consistent.
+        let _ = core.kernel.set_thread(current_tid);
+        Ok(())
+    }
+
+    fn spawn_guest_thread(self: &Arc<Self>, desc: ExecutionDescriptor) {
+        {
+            let mut st = self.turn_lock.lock().unwrap();
+            st.active_worker_count += 1;
+        }
+        let tid = desc.id;
+        let host = Arc::clone(self);
+        let name = format!("sims-guest-t{tid}");
+        let builder = thread::Builder::new().name(name).stack_size(8 * 1024 * 1024);
+        if let Err(e) = builder.spawn(move || {
+            let res = run_worker_thread(&host, desc.clone());
+            // Finish thread lifecycle under cooperative turn.
+            let exit_code = match &res {
+                Ok(code) => *code,
+                Err(err) => {
+                    if !host.is_aborted() {
+                        eprintln!("[thread {tid}] error: {err:?}");
+                        host.request_abort(format!("guest thread {tid} failed: {err}"));
+                    }
+                    0xc000_0005
+                }
+            };
+            if host.acquire_turn(tid).is_ok() {
+                unsafe {
+                    let core = host.core_mut();
+                    let _ = core.kernel.finish_thread(tid, exit_code);
+                    let _ = host.service_host_locked(tid);
+                }
+                host.release_turn(tid, false);
+            }
+            let mut st = host.turn_lock.lock().unwrap();
+            st.active_worker_count = st.active_worker_count.saturating_sub(1);
+            host.turn_cv.notify_all();
+        }) {
+            eprintln!("[threads] failed to spawn OS thread for guest tid={tid}: {e}");
+            let mut st = self.turn_lock.lock().unwrap();
+            st.active_worker_count = st.active_worker_count.saturating_sub(1);
+        }
+    }
+
+    /// Wait briefly for worker threads to unwind and compact/flush save storage.
+    pub fn shutdown_and_flush(&self) {
+        self.request_abort("shutdown");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut st = self.turn_lock.lock().unwrap();
+        while (st.active_worker_count > 0 || st.active_thread.is_some())
+            && Instant::now() < deadline
+        {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (g, _) = self.turn_cv.wait_timeout(st, rem).unwrap();
+            st = g;
+        }
+        st.active_thread = Some(0);
+        drop(st);
+        unsafe {
+            let core = self.core_mut();
+            if let Err(e) = core.storage.compact_if_large(&mut core.kernel) {
+                eprintln!("[storage] shutdown flush warning: {e}");
+            }
+        }
+        self.release_turn(0, false);
+    }
+}
+
+/// Per-thread Wasmtime `Store` state holding that thread's private register globals & entry points.
+struct ThreadStoreData {
+    host: Arc<SharedHost>,
+    thread_id: u32,
+    memory: Option<Memory>,
+    regs: Option<[Global; 16]>,
+    fpu_control: Option<Global>,
+    run_at: Option<TypedFunc<i32, ()>>,
+    slice_deadline: Instant,
+    last_call: String,
+}
+
+impl ThreadStoreData {
+    #[inline]
+    fn memory(&self) -> Memory {
+        self.memory.expect("thread memory initialized")
+    }
+
+    #[inline]
+    fn regs(&self) -> [Global; 16] {
+        self.regs.expect("thread registers initialized")
+    }
+}
+
+fn get_reg(regs: &[Global; 16], ctx: &mut StoreContextMut<'_, ThreadStoreData>, idx: usize) -> i32 {
+    match regs[idx].get(ctx) {
+        Val::I32(v) => v,
+        _ => 0,
+    }
+}
+
+fn snapshot_regs_i32(
+    regs: &[Global; 16],
+    ctx: &mut StoreContextMut<'_, ThreadStoreData>,
+) -> [i32; 16] {
+    let mut out = [0i32; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = get_reg(regs, ctx, i);
+    }
+    out
+}
+
+fn snapshot_regs_u32(
+    regs: &[Global; 16],
+    ctx: &mut StoreContextMut<'_, ThreadStoreData>,
+) -> [u32; 16] {
+    let mut out = [0u32; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = get_reg(regs, ctx, i) as u32;
+    }
+    out
+}
+
+struct ThreadExecution {
+    store: Store<ThreadStoreData>,
+    run: TypedFunc<i32, ()>,
+    run_at: TypedFunc<i32, ()>,
+}
+
+fn create_thread_execution(
+    host: &Arc<SharedHost>,
+    thread_id: u32,
+    teb: u32,
+    stack_base: u32,
+) -> Result<ThreadExecution> {
+    let mut store = Store::new(
+        &host.engine,
+        ThreadStoreData {
+            host: Arc::clone(host),
+            thread_id,
+            memory: None,
+            regs: None,
+            fpu_control: None,
+            run_at: None,
+            slice_deadline: Instant::now() + Duration::from_millis(SLICE_MS),
+            last_call: String::new(),
+        },
+    );
+
+    let mem_ty = MemoryType::new(INITIAL_PAGES, Some(MAX_PAGES))
+        .map_err(|e| anyhow::anyhow!("MemoryType::new: {e:?}"))?;
+    let memory = Memory::new(&mut store, mem_ty)
+        .map_err(|e| anyhow::anyhow!("Memory::new: {e:?}"))?;
+    host.shared_mem.sync_store_memory(store.as_context_mut(), &memory)?;
+
+    let table_len = host.metadata.tramp_base + TRAMPOLINE_CAPACITY;
+    let table_ty = TableType::new(RefType::FUNCREF, table_len, None)
+        .map_err(|e| anyhow::anyhow!("TableType::new: {e:?}"))?;
+    let table = Table::new(&mut store, table_ty, Ref::Func(None))
+        .map_err(|e| anyhow::anyhow!("Table::new({table_len}): {e:?}"))?;
+
+    let mut regs_vec = Vec::with_capacity(16);
+    for &name in &REGISTER_NAMES {
+        let init = match name {
+            "esp" => stack_base.wrapping_sub(16) as i32,
+            "fp_top" => 7,
+            "teb_base" => teb as i32,
+            _ => 0,
+        };
+        let g = Global::new(
+            &mut store,
+            GlobalType::new(ValType::I32, Mutability::Var),
+            Val::I32(init),
+        )
+        .map_err(|e| anyhow::anyhow!("Global::new({name}): {e:?}"))?;
+        regs_vec.push(g);
+    }
+    let regs: [Global; 16] = regs_vec.try_into().unwrap();
+
+    // Populate Store data before instantiation.
+    {
+        let data = store.data_mut();
+        data.memory = Some(memory);
+        data.regs = Some(regs);
+    }
+
+    let mut linker = Linker::<ThreadStoreData>::new(&host.engine);
+    linker
+        .define(&store, "env", "memory", memory)
+        .map_err(|e| anyhow::anyhow!("define memory: {e:?}"))?;
+    linker
+        .define(&store, "env", "table", table)
+        .map_err(|e| anyhow::anyhow!("define table: {e:?}"))?;
+    for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+        linker
+            .define(&store, "env", name, regs[i])
+            .map_err(|e| anyhow::anyhow!("define global {name}: {e:?}"))?;
+    }
+
+    let dispatch_fn = Func::wrap(
+        &mut store,
+        |mut caller: Caller<'_, ThreadStoreData>, slot: i32| -> wasmtime::Result<()> {
+            handle_dispatch(&mut caller, slot as u32)
+        },
+    );
+    let block_trace_fn = Func::wrap(
+        &mut store,
+        |mut caller: Caller<'_, ThreadStoreData>, _guest_va: i32| -> wasmtime::Result<()> {
+            handle_checkpoint(&mut caller)
+        },
+    );
+    linker
+        .define(&store, "env", "dispatch", dispatch_fn)
+        .map_err(|e| anyhow::anyhow!("define dispatch: {e:?}"))?;
+    linker
+        .define(&store, "env", "blockTrace", block_trace_fn)
+        .map_err(|e| anyhow::anyhow!("define blockTrace: {e:?}"))?;
+
+    let instance: Instance = linker
+        .instantiate(&mut store, &host.module)
+        .map_err(|e| anyhow::anyhow!("instantiate guest module: {e:?}"))?;
+
+    attach_imports(store.as_context_mut(), &table, &host.imports)?;
+
+    let run = instance
+        .get_typed_func::<i32, ()>(&mut store, "run")
+        .map_err(|e| anyhow::anyhow!("missing export `run`: {e:?}"))?;
+    let run_at = instance
+        .get_typed_func::<i32, ()>(&mut store, "runAt")
+        .map_err(|e| anyhow::anyhow!("missing export `runAt`: {e:?}"))?;
+    let fpu_control = instance.get_global(&mut store, "fpuControl");
+
+    {
+        let data = store.data_mut();
+        data.fpu_control = fpu_control;
+        data.run_at = Some(run_at.clone());
+    }
+
+    Ok(ThreadExecution { store, run, run_at })
+}
+
+/// Execute main guest thread (thread 1): initialize DLLs (`gimex.dll`, `ijl10.dll`)
+/// and invoke `Sims.exe` entry point (`run(metadata.entry)`).
+pub fn run_main_thread(host: &Arc<SharedHost>, images: &[ModuleMetadata]) -> Result<()> {
+    host.acquire_turn(1)
+        .map_err(|e| anyhow::anyhow!("acquire main turn: {e:?}"))?;
+
+    let mut exec = create_thread_execution(host, 1, MAIN_TEB, MAIN_STACK_BASE)?;
+
+    // 1. Initialize loaded DLLs in topological dependency order (`DllMain(base, DLL_PROCESS_ATTACH, 0)`).
+    for (name, base, entry) in initialization_order(images) {
+        println!("[boot] initializing {name} @ {entry:#010x} (base {base:#010x})...");
+        let ok = call_guest_on_store(
+            &mut exec.store,
+            exec.run_at.clone(),
+            entry,
+            &[base, 1, 0],
+        )
+        .map_err(|e| anyhow::anyhow!("DLL init {name} failed: {e:?}"))?;
+        if ok == 0 {
+            anyhow::bail!("DLL initialization returned FALSE for {name}");
+        }
+    }
+
+    println!(
+        "[boot] entering Sims.exe @ {:#010x} ({} functions, {} bindings)...",
+        host.metadata.entry,
+        host.metadata.func_count,
+        host.imports.bindings.len()
+    );
+
+    let main_mem = exec.store.data().memory();
+    host.shared_mem
+        .sync_store_memory(exec.store.as_context_mut(), &main_mem)?;
+
+    let entry = host.metadata.entry as i32;
+    let result = exec.run.call(&mut exec.store, entry);
+
+    host.release_turn(1, false);
+
+    match result {
+        Ok(()) => {
+            println!("[guest] main entry returned cleanly.");
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(exit) = err.downcast_ref::<GuestThreadExit>() {
+                println!("[guest] main thread exited cleanly with code {}", exit.0);
+                return Ok(());
+            }
+            if let Some(abort) = err.downcast_ref::<GuestAborted>() {
+                println!("[guest] stopped: {}", abort.0);
+                return Ok(());
+            }
+            let mut ctx = exec.store.as_context_mut();
+            let reg_handles = ctx.data().regs();
+            let trap_va = get_reg(&reg_handles, &mut ctx, 11) as u32;
+            let call_target = get_reg(&reg_handles, &mut ctx, 12) as u32;
+            let esp = get_reg(&reg_handles, &mut ctx, 4) as u32;
+            let last = ctx.data().last_call.clone();
+            Err(anyhow::anyhow!(
+                "guest execution failed: {err:?}; last={last}, trap_va={trap_va:#x}, target={call_target:#x}, esp={esp:#x}"
+            ))
+        }
+    }
+}
+
+fn run_worker_thread(host: &Arc<SharedHost>, desc: ExecutionDescriptor) -> Result<u32> {
+    host.acquire_turn(desc.id)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let mut exec = create_thread_execution(host, desc.id, desc.teb, desc.stack_base)?;
+    let res = call_guest_on_store(
+        &mut exec.store,
+        exec.run_at,
+        desc.entry,
+        &[desc.parameter],
+    );
+    host.release_turn(desc.id, false);
+    match res {
+        Ok(code) => Ok(code),
+        Err(err) => {
+            if let Some(exit) = err.downcast_ref::<GuestThreadExit>() {
+                Ok(exit.0)
+            } else if err.downcast_ref::<GuestAborted>().is_some() {
+                Ok(0)
+            } else {
+                Err(anyhow::anyhow!("{err:?}"))
+            }
+        }
+    }
+}
+
+/// Cooperative checkpoint invoked from translated guest code (`env.blockTrace`).
+fn handle_checkpoint(caller: &mut Caller<'_, ThreadStoreData>) -> wasmtime::Result<()> {
+    let now = Instant::now();
+    if now < caller.data().slice_deadline {
+        if caller.data().host.is_aborted() {
+            return caller.data().host.check_abort();
+        }
+        return Ok(());
+    }
+
+    let host = Arc::clone(&caller.data().host);
+    let tid = caller.data().thread_id;
+    let mem = caller.data().memory();
+    host.check_abort()?;
+
+    unsafe {
+        host.service_host_locked(tid)?;
+    }
+
+    // Yield turn if another guest thread is ready to run.
+    let should_yield = {
+        let st = host.turn_lock.lock().unwrap();
+        !st.ready_queue.is_empty()
+    };
+    if should_yield {
+        host.yields_count.fetch_add(1, Ordering::Relaxed);
+        host.release_turn(tid, true);
+        host.acquire_turn(tid)?;
+        host.check_abort()?;
+        host.shared_mem
+            .sync_store_memory(caller.as_context_mut(), &mem)
+            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        unsafe {
+            let _ = host.core_mut().kernel.set_thread(tid);
+        }
+    }
+
+    let slice_ms = if tid > 1 { 16 } else { SLICE_MS };
+    caller.data_mut().slice_deadline = Instant::now() + Duration::from_millis(slice_ms);
+    Ok(())
+}
+
+/// Main Win32 / CPU-helper trampoline dispatcher (`env.dispatch`).
+fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmtime::Result<()> {
+    let host = Arc::clone(&caller.data().host);
+    let tid = caller.data().thread_id;
+    let mem = caller.data().memory();
+    host.check_abort()?;
+
+    // Slots 1..=10: x87 FPU / RDTSC / CPUID helpers (`Process::cpu_helper`).
+    if (1..=10).contains(&slot) {
+        let mut ctx = caller.as_context_mut();
+        let regs_handles = ctx.data().regs();
+        let regs = snapshot_regs_i32(&regs_handles, &mut ctx);
+        let result = unsafe {
+            let now_ms = host.monotonic_ms_locked();
+            let core = host.core_mut();
+            let _ = core.kernel.set_thread(tid);
+            core.process
+                .cpu_helper(slot, regs, now_ms)
+                .map_err(|e| wasmtime::Error::msg(format!("cpu_helper({slot}): {e}")))?
+        };
+        for (i, &val) in result.iter().enumerate() {
+            let _ = regs_handles[i].set(&mut ctx, Val::I32(val));
+        }
+        return Ok(());
+    }
+
+    let binding_idx = slot.checked_sub(16).and_then(|i| host.imports.bindings.get(i as usize));
+    let Some(binding) = binding_idx.cloned() else {
+        let mut ctx = caller.as_context_mut();
+        let reg_handles = ctx.data().regs();
+        let target = get_reg(&reg_handles, &mut ctx, 12) as u32;
+        let trap = get_reg(&reg_handles, &mut ctx, 11) as u32;
+        let eax = get_reg(&reg_handles, &mut ctx, 0) as u32;
+        let esp = get_reg(&reg_handles, &mut ctx, 4) as u32;
+        return Err(wasmtime::Error::msg(format!(
+            "Unknown guest call slot={slot} target={target:#x} at {trap:#x} (eax={eax:#x}, esp={esp:#x})"
+        )));
+    };
+
+    let Some(api) = binding.api else {
+        let mut ctx = caller.as_context_mut();
+        let reg_handles = ctx.data().regs();
+        let esp = get_reg(&reg_handles, &mut ctx, 4) as u32;
+        let mut words = Vec::with_capacity(5);
+        for i in 0..5u32 {
+            if let Ok(w) = host.shared_mem.read_u32(esp.wrapping_add(i * 4)) {
+                words.push(format!("{w:#x}"));
+            }
+        }
+        return Err(wasmtime::Error::msg(format!(
+            "Unimplemented import: {}; return/stack={}",
+            binding.label,
+            words.join(",")
+        )));
+    };
+
+    caller.data_mut().last_call = binding.label.clone();
+
+    // Pump due WinMM media timers before media-flagged APIs (`PeekMessageA`, `GetMessageA`, `mmio*`).
+    if api.media {
+        pump_media_timers(caller, &host, tid)?;
+    }
+
+    // Read guest stack frame: `[esp] = return_addr`, `[esp+4 + i*4] = arg[i]`.
+    let stack = {
+        let mut ctx = caller.as_context_mut();
+        let reg_handles = ctx.data().regs();
+        get_reg(&reg_handles, &mut ctx, 4) as u32
+    };
+    let return_addr = host
+        .shared_mem
+        .read_u32(stack)
+        .map_err(|e| wasmtime::Error::msg(format!("read return addr @ {stack:#x}: {e}")))?;
+
+    let mut args = Vec::with_capacity(api.arity as usize + usize::from(api.variadic));
+    for i in 0..api.arity {
+        let v = host
+            .shared_mem
+            .read_u32(stack.wrapping_add(4 + i * 4))
+            .map_err(|e| wasmtime::Error::msg(format!("read arg[{i}] @ {stack:#x}: {e}")))?;
+        args.push(v);
+    }
+    if api.variadic {
+        args.push(stack.wrapping_add(4 + api.arity * 4));
+    }
+
+    unsafe {
+        let core = host.core_mut();
+        core.kernel
+            .set_thread(tid)
+            .map_err(|e| wasmtime::Error::msg(format!("set_thread({tid}): {e}")))?;
+    }
+
+    // 1. Exception APIs (`RaiseException`, `RtlUnwind`).
+    if api.exception {
+        return dispatch_exception(caller, &host, tid, api.id, &args);
+    }
+
+    // 2. Scheduled blocking/yielding APIs (`Sleep`, `WaitFor*`, `EnterCriticalSection`, `ExitThread`).
+    if api.schedule {
+        let value = dispatch_scheduled(caller, &host, tid, api.id, &args, &binding, return_addr)?;
+        return finish_call(caller, &host, tid, &mem, &binding, stack, return_addr, value);
+    }
+
+    // 3. Re-entrant callback APIs (`CreateWindowExA`, `DispatchMessageA`, `SendMessageA`, `_initterm`, `Enum*`, ...).
+    if api.callback {
+        let value = dispatch_callback(caller, &host, tid, api.id, &args, &binding, return_addr)?;
+        return finish_call(caller, &host, tid, &mem, &binding, stack, return_addr, value);
+    }
+
+    // 4. Ordinary synchronous Win32 / DirectDraw / Direct3D / DirectSound / File / Registry call.
+    let value = unsafe {
+        let core = host.core_mut();
+        if let Some(kind) = api.wall_clock {
+            let wall = wall_time_ms(kind);
+            core.kernel
+                .set_wall_time(wall)
+                .map_err(|e| wasmtime::Error::msg(format!("{}: set_wall_time: {e}", binding.label)))?;
+        }
+        if api.clock {
+            let now = host.monotonic_ms_locked();
+            core.kernel
+                .set_monotonic_time(now)
+                .map_err(|e| wasmtime::Error::msg(format!("{}: set_monotonic_time: {e}", binding.label)))?;
+        }
+        core.kernel
+            .call(&mut core.process, api.id, &args)
+            .map_err(|e| format_api_error(&binding, &args, return_addr, e))?
+    };
+
+    finish_call(caller, &host, tid, &mem, &binding, stack, return_addr, value)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_call(
+    caller: &mut Caller<'_, ThreadStoreData>,
+    host: &Arc<SharedHost>,
+    tid: u32,
+    mem: &Memory,
+    binding: &Binding,
+    stack: u32,
+    return_addr: u32,
+    value: u32,
+) -> wasmtime::Result<()> {
+    let api = binding.api.unwrap();
+
+    unsafe {
+        let core = host.core_mut();
+        let _ = core.kernel.set_thread(tid);
+
+        if api.storage {
+            if let Err(e) = core.storage.flush_files(&mut core.kernel) {
+                eprintln!("[storage] flush_files error on {}: {e}", binding.label);
+            }
+        }
+        if api.dll == "advapi32.dll" {
+            if let Err(e) = core.storage.flush_registry(&mut core.kernel) {
+                eprintln!("[storage] flush_registry error on {}: {e}", binding.label);
+            }
+        }
+        if api.dll == "ddraw.dll" && host.mailbox.should_accept_frame() {
+            if let Some(frame) = core.kernel.take_packed_frame() {
+                host.mailbox.publish(frame);
+                // When background worker threads are active (e.g. Sims 1 loading screen
+                // reading .far archives on a worker thread), yield immediately after
+                // presenting a frame so the loader thread gets CPU priority.
+                let has_ready_bg = {
+                    let st = host.turn_lock.lock().unwrap();
+                    tid == 1 && !st.ready_queue.is_empty()
+                };
+                if has_ready_bg {
+                    host.yields_count.fetch_add(1, Ordering::Relaxed);
+                    host.release_turn(tid, true);
+                    host.acquire_turn(tid)?;
+                    let _ = core.kernel.set_thread(tid);
+                }
+            }
+        }
+        if api.wake {
+            host.service_host_locked(tid)?;
+        }
+    }
+
+    // Sync Wasmtime `Store` memory view if the Win32 call grew linear memory (`VirtualAlloc`/`HeapAlloc`).
+    host.shared_mem
+        .sync_store_memory(caller.as_context_mut(), mem)
+        .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+
+    // Publish EAX, actual_return, and adjusted ESP (matching `web/runtime/dispatch.js:finish`).
+    let mut ctx = caller.as_context_mut();
+    let regs = ctx.data().regs();
+    let _ = regs[0].set(&mut ctx, Val::I32(value as i32)); // eax
+    let _ = regs[14].set(&mut ctx, Val::I32(return_addr as i32)); // actual_return
+    let new_esp = stack.wrapping_add(4 + api.stack_args * 4);
+    let _ = regs[4].set(&mut ctx, Val::I32(new_esp as i32)); // esp
+
+    let calls = host.calls_count.fetch_add(1, Ordering::Relaxed) + 1;
+    if calls <= 20 || calls % 250_000 == 0 {
+        let yields = host.yields_count.load(Ordering::Relaxed);
+        let rss = crate::host_memory::current_rss_mib()
+            .map(|v| format!("{v:.1} MiB"))
+            .unwrap_or_else(|| "?".into());
+        println!(
+            "[guest] calls={calls} last={} yields={yields} RSS={rss}",
+            binding.label
+        );
+    }
+
+    Ok(())
+}
+
+fn dispatch_scheduled(
+    caller: &mut Caller<'_, ThreadStoreData>,
+    host: &Arc<SharedHost>,
+    tid: u32,
+    api_id: u32,
+    args: &[u32],
+    binding: &Binding,
+    return_addr: u32,
+) -> wasmtime::Result<u32> {
+    let outcome = unsafe {
+        let now_ms = host.monotonic_ms_locked();
+        let core = host.core_mut();
+        core.kernel
+            .schedule_call(&mut core.process, api_id, args, now_ms)
+            .map_err(|e| format_api_error(binding, args, return_addr, e))?
+    };
+
+    match outcome {
+        ScheduleOutcome::Return { value } => Ok(value),
+        ScheduleOutcome::Exit { code } => Err(wasmtime::Error::new(GuestThreadExit(code))),
+        ScheduleOutcome::Wait { token, deadline_ms } => {
+            loop {
+                host.check_abort()?;
+                unsafe {
+                    host.service_host_locked(tid)?;
+                }
+
+                // Check if our wait token has already completed.
+                {
+                    let mut st = host.turn_lock.lock().unwrap();
+                    if let Some(val) = st.completed_waits.remove(&token) {
+                        return Ok(val);
+                    }
+                    // Release turn while sleeping so other threads can run.
+                    if st.active_thread == Some(tid) {
+                        st.active_thread = st.ready_queue.pop_front();
+                        host.turn_cv.notify_all();
+                    }
+
+                    let wait_dur = match deadline_ms {
+                        Some(dl) => {
+                            let now = host.start_instant.elapsed().as_secs_f64() * 1000.0;
+                            let rem = (dl - now).max(0.0);
+                            Duration::from_secs_f64((rem / 1000.0).min(WAIT_POLL_MS as f64 / 1000.0))
+                        }
+                        None => Duration::from_millis(WAIT_POLL_MS),
+                    };
+
+                    if !wait_dur.is_zero() {
+                        let _ = host.turn_cv.wait_timeout(st, wait_dur).unwrap();
+                    }
+                }
+
+                // Re-acquire turn to re-check wait completion & advance timers.
+                if let Err(abort_err) = host.acquire_turn(tid) {
+                    if host.acquire_turn(tid).is_ok() {
+                        unsafe {
+                            host.core_mut().kernel.cancel_wait(token);
+                        }
+                        host.release_turn(tid, false);
+                    }
+                    return Err(abort_err);
+                }
+
+                let mem = caller.data().memory();
+                host.shared_mem
+                    .sync_store_memory(caller.as_context_mut(), &mem)
+                    .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+            }
+        }
+    }
+}
+
+fn dispatch_callback(
+    caller: &mut Caller<'_, ThreadStoreData>,
+    host: &Arc<SharedHost>,
+    tid: u32,
+    api_id: u32,
+    args: &[u32],
+    binding: &Binding,
+    return_addr: u32,
+) -> wasmtime::Result<u32> {
+    let mut outcome = unsafe {
+        let core = host.core_mut();
+        core.kernel
+            .begin_call(&mut core.process, api_id, args)
+            .map_err(|e| format_api_error(binding, args, return_addr, e))?
+    };
+
+    loop {
+        match outcome {
+            CallOutcome::Return { value } => return Ok(value),
+            CallOutcome::Callback {
+                address,
+                args: cb_args,
+                token,
+            } => match call_guest_on_caller(caller, address, &cb_args) {
+                Ok(cb_result) => {
+                    outcome = unsafe {
+                        let core = host.core_mut();
+                        let _ = core.kernel.set_thread(tid);
+                        core.kernel
+                            .resume_call(&mut core.process, token, cb_result)
+                            .map_err(|e| format_api_error(binding, args, return_addr, e))?
+                    };
+                }
+                Err(err) => {
+                    unsafe {
+                        let core = host.core_mut();
+                        let _ = core.kernel.set_thread(tid);
+                        core.kernel.cancel_call(token);
+                    }
+                    return Err(err);
+                }
+            },
+        }
+    }
+}
+
+fn dispatch_exception(
+    caller: &mut Caller<'_, ThreadStoreData>,
+    host: &Arc<SharedHost>,
+    tid: u32,
+    api_id: u32,
+    args: &[u32],
+) -> wasmtime::Result<()> {
+    let regs_u32 = {
+        let mut ctx = caller.as_context_mut();
+        let reg_handles = ctx.data().regs();
+        snapshot_regs_u32(&reg_handles, &mut ctx)
+    };
+    let mut action = unsafe {
+        let core = host.core_mut();
+        core.kernel
+            .begin_exception(&mut core.process, api_id, args, &regs_u32)
+            .map_err(|e| wasmtime::Error::msg(format!("begin_exception: {e}")))?
+    };
+
+    let run_at = caller
+        .data()
+        .run_at
+        .clone()
+        .expect("runAt initialized before guest execution");
+    let mem = caller.data().memory();
+
+    loop {
+        match action {
+            ExceptionAction::Complete { registers } => {
+                let mut ctx = caller.as_context_mut();
+                let reg_handles = ctx.data().regs();
+                for (i, &val) in registers.iter().enumerate() {
+                    let _ = reg_handles[i].set(&mut ctx, Val::I32(val as i32));
+                }
+                return Ok(());
+            }
+            ExceptionAction::Invoke {
+                token,
+                address,
+                registers,
+            } => {
+                {
+                    let mut ctx = caller.as_context_mut();
+                    let reg_handles = ctx.data().regs();
+                    for (i, &val) in registers.iter().enumerate() {
+                        let _ = reg_handles[i].set(&mut ctx, Val::I32(val as i32));
+                    }
+                }
+                host.shared_mem
+                    .sync_store_memory(caller.as_context_mut(), &mem)
+                    .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+
+                match run_at.call(&mut *caller, address as i32) {
+                    Ok(()) => {
+                        let next_regs = {
+                            let mut ctx = caller.as_context_mut();
+                            let reg_handles = ctx.data().regs();
+                            snapshot_regs_u32(&reg_handles, &mut ctx)
+                        };
+                        action = unsafe {
+                            let core = host.core_mut();
+                            let _ = core.kernel.set_thread(tid);
+                            core.kernel
+                                .resume_exception(&mut core.process, token, &next_regs)
+                                .map_err(|e| wasmtime::Error::msg(format!("resume_exception: {e}")))?
+                        };
+                    }
+                    Err(err) => {
+                        unsafe {
+                            let core = host.core_mut();
+                            let _ = core.kernel.set_thread(tid);
+                            core.kernel.cancel_exception(token);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pump_media_timers(
+    caller: &mut Caller<'_, ThreadStoreData>,
+    host: &Arc<SharedHost>,
+    tid: u32,
+) -> wasmtime::Result<()> {
+    let now_ms = unsafe { host.monotonic_ms_locked() };
+    loop {
+        let cb_opt = unsafe {
+            let core = host.core_mut();
+            let _ = core.kernel.set_thread(tid);
+            core.kernel
+                .next_media_timer(now_ms)
+                .map_err(|e| wasmtime::Error::msg(format!("next_media_timer: {e}")))?
+        };
+        let Some(cb) = cb_opt else {
+            return Ok(());
+        };
+        let _ = call_guest_on_caller(caller, cb.address, &cb.args)?;
+    }
+}
+
+/// Re-entrantly invoke a guest stdcall function (`WndProc`, `Enum*`, WinMM timer)
+/// inside an active `Caller`, saving/restoring all 16 registers and `fpuControl`.
+fn call_guest_on_caller(
+    caller: &mut Caller<'_, ThreadStoreData>,
+    address: u32,
+    args: &[u32],
+) -> wasmtime::Result<u32> {
+    let run_at = caller
+        .data()
+        .run_at
+        .clone()
+        .expect("runAt initialized before callback");
+    call_guest_inner(caller.as_context_mut(), run_at, address, args)
+}
+
+fn call_guest_on_store(
+    store: &mut Store<ThreadStoreData>,
+    run_at: TypedFunc<i32, ()>,
+    address: u32,
+    args: &[u32],
+) -> wasmtime::Result<u32> {
+    call_guest_inner(store.as_context_mut(), run_at, address, args)
+}
+
+fn call_guest_inner(
+    mut ctx: StoreContextMut<'_, ThreadStoreData>,
+    run_at: TypedFunc<i32, ()>,
+    address: u32,
+    args: &[u32],
+) -> wasmtime::Result<u32> {
+    let host = Arc::clone(&ctx.data().host);
+    let mem = ctx.data().memory();
+    let reg_handles = ctx.data().regs();
+    let fpu_ctrl_handle = ctx.data().fpu_control;
+
+    let saved = snapshot_regs_i32(&reg_handles, &mut ctx);
+    let saved_fpu = fpu_ctrl_handle.map(|g| g.get(&mut ctx));
+    let original_stack = saved[4] as u32;
+    let new_stack = original_stack.wrapping_sub((args.len() as u32 + 1) * 4);
+
+    host.shared_mem
+        .write_u32(new_stack, 0)
+        .map_err(|e| wasmtime::Error::msg(format!("callback push ret @ {new_stack:#x}: {e}")))?;
+    for (i, &arg) in args.iter().enumerate() {
+        host.shared_mem
+            .write_u32(new_stack.wrapping_add((i as u32 + 1) * 4), arg)
+            .map_err(|e| wasmtime::Error::msg(format!("callback push arg[{i}]: {e}")))?;
+    }
+
+    let _ = reg_handles[4].set(&mut ctx, Val::I32(new_stack as i32)); // esp
+    let _ = reg_handles[13].set(&mut ctx, Val::I32(0)); // resume_next
+    let _ = reg_handles[14].set(&mut ctx, Val::I32(0)); // actual_return
+
+    host.shared_mem
+        .sync_store_memory(ctx.as_context_mut(), &mem)
+        .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+
+    let call_res = run_at.call(&mut ctx, address as i32);
+
+    let result = match call_res {
+        Ok(()) => {
+            let eax = match reg_handles[0].get(&mut ctx) {
+                Val::I32(v) => v as u32,
+                _ => 0,
+            };
+            let post_esp = match reg_handles[4].get(&mut ctx) {
+                Val::I32(v) => v as u32,
+                _ => 0,
+            };
+            if post_esp != original_stack {
+                Err(wasmtime::Error::msg(format!(
+                    "Guest callback {address:#x} returned with unbalanced stack (got {post_esp:#x}, expected {original_stack:#x})"
+                )))
+            } else {
+                Ok(eax)
+            }
+        }
+        Err(err) => Err(err),
+    };
+
+    // Always restore saved register frame and FPU control word.
+    for (i, &val) in saved.iter().enumerate() {
+        let _ = reg_handles[i].set(&mut ctx, Val::I32(val));
+    }
+    if let (Some(g), Some(val)) = (fpu_ctrl_handle, saved_fpu) {
+        let _ = g.set(&mut ctx, val);
+    }
+
+    result
+}
+
+fn format_api_error(
+    binding: &Binding,
+    args: &[u32],
+    return_addr: u32,
+    error: sims_runtime::Error,
+) -> wasmtime::Error {
+    let args_str = args
+        .iter()
+        .map(|v| format!("{v:#x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    wasmtime::Error::msg(format!(
+        "{}: {error}; args={args_str} (caller {return_addr:#x})",
+        binding.label
+    ))
+}
+
+fn wall_time_ms(kind: &str) -> f64 {
+    let utc_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.0;
+    if kind == "local" {
+        let now_secs = (utc_ms / 1000.0) as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::localtime_r(&now_secs, &mut tm);
+        }
+        utc_ms + (tm.tm_gmtoff as f64) * 1000.0
+    } else {
+        utc_ms
+    }
+}

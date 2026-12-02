@@ -1,0 +1,76 @@
+#!/bin/bash
+# playOS / PortMaster Launch Script for The Sims 1: Complete Collection (R36H Native ARM64)
+# Hardware: RK3326 (Cortex-A35, Mali-G31 MP2 GLES2, 640x480 IPS, 1 GB RAM)
+
+set -u
+
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+GAMEDIR="$SCRIPT_DIR/sims1"
+DATA_DIR="$GAMEDIR/gamedata"
+SAVE_DIR="$GAMEDIR/saves"
+LOG_FILE="$GAMEDIR/sims1.log"
+
+mkdir -p "$SAVE_DIR"
+cd "$GAMEDIR" || exit 1
+
+if [ ! -f "$DATA_DIR/Sims.exe" ] || [ ! -f "$DATA_DIR/UIGraphics/UIGraphics.far" ]; then
+    echo "Missing The Sims 1 Complete Collection assets in $DATA_DIR" | tee "$LOG_FILE"
+    echo "Copy Sims.exe, gimex.dll, ijl10.dll, GameData/, UIGraphics/, UserData*, ExpansionPack* into:" | tee -a "$LOG_FILE"
+    echo "  $DATA_DIR" | tee -a "$LOG_FILE"
+    sleep 4
+    exit 1
+fi
+
+# R36H / playOS Mali-G31 KMSDRM + GLES2 + ALSA bindings
+export SDL_VIDEODRIVER=kmsdrm
+export SDL_AUDIODRIVER=alsa
+export SDL_VIDEO_GL_DRIVER=libGLESv2.so
+export SDL_VIDEO_EGL_DRIVER=libEGL.so
+export SDL_VIDEO_KMSDRM_REQUIRE_DRM_MASTER=0
+
+# Boost RK3326 CPU / Mali GPU / DRAM clocks during gameplay and restore on exit
+SUDO="${ESUDO:-sudo}"
+CLOCK_STATE=""
+for gov in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor \
+           /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor \
+           /sys/class/devfreq/*/governor; do
+    [ -f "$gov" ] || continue
+    old="$(cat "$gov" 2>/dev/null || true)"
+    if [ -n "$old" ] && echo performance | $SUDO tee "$gov" >/dev/null 2>&1; then
+        CLOCK_STATE="$CLOCK_STATE $gov=$old"
+    fi
+done
+restore_clocks() {
+    for entry in $CLOCK_STATE; do
+        echo "${entry#*=}" | $SUDO tee "${entry%%=*}" >/dev/null 2>&1 || true
+    done
+}
+trap restore_clocks EXIT
+
+# Maximize free RAM before mmap-loading guest AOT binary
+sync
+echo 3 | $SUDO tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
+
+# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE)
+SIMS_LANG="USEnglish"
+SIMS_FILTER="linear"
+SIMS_AUDIO_RATE="44100"
+if [ -f "$GAMEDIR/sims1.cfg" ]; then
+    # shellcheck disable=SC1091
+    source "$GAMEDIR/sims1.cfg"
+fi
+
+echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"
+"$GAMEDIR/sims-r36h.aarch64" \
+    --game-dir "$DATA_DIR" \
+    --save-dir "$SAVE_DIR" \
+    --guest "$GAMEDIR/sims_guest.aarch64.cwasm" \
+    --metadata "$GAMEDIR/sims_guest.meta.json" \
+    --lang "$SIMS_LANG" \
+    --filter "$SIMS_FILTER" \
+    --audio-rate "$SIMS_AUDIO_RATE" \
+    >> "$LOG_FILE" 2>&1
+
+EXIT_CODE=$?
+echo "The Sims 1 exited with status $EXIT_CODE" >> "$LOG_FILE"
+exit $EXIT_CODE

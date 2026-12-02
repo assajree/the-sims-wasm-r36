@@ -1,0 +1,151 @@
+# KNOWLEDGE.md — The Sims 1 (Complete Collection) Reverse Engineering & Port Architecture
+
+This document preserves all verified static reverse-engineering evidence from `/mnt/d/Game/The Sims`, internal architecture analysis of [`NickStarlight/the-sims-wasm`](https://github.com/NickStarlight/the-sims-wasm), and empirical Phase 0 compilation benchmarks so subsequent sessions can immediately implement the native ARM64 host without repeating discovery.
+
+---
+
+## 1. Target Game Binary & Asset Inventory (Observed Facts)
+
+Source inspected: `/mnt/d/Game/The Sims` (total size: **`3,491.49 MiB`** / `3,661,095,586` bytes).
+
+### 1.1 Asset Footprint Breakdown
+* `.far`: `90` files, `2,258.50 MiB` (primary game archives — Expansion 1–7, `UIGraphics.far`, `GameData`)
+* `.mp3`: `141` files, `469.99 MiB` (background music)
+* `.iff`: `1,874` files, `457.80 MiB` (objects, SimAntics BHAV bytecode, `STR#` localization, lots, `Ranger*.iff`)
+* `.bmp`: `1,318` files, `86.59 MiB`
+* `.jpg`: `3,865` files, `29.75 MiB`
+* `.skn`: `515` files, `19.52 MiB` (3D character meshes)
+* `.xa`: `240` files, `15.55 MiB` (EA XA compressed voice/SFX)
+* `.avi`: `12` files, `7.35 MiB` (intro videos — skippable via `-skip_intro`)
+
+### 1.2 Core Native PE32 Binaries
+
+| File | Size (Bytes) | SHA-256 | Notes |
+| :--- | ---: | :--- | :--- |
+| `Sims.exe` | `3,043,328` | `6e598c22512a24659cbd0e533306abf3129733d67b1d120916b1b6b1581e29f2` | **Complete Collection v1.9.1.0** (`VS_FIXEDFILEINFO` @ `0x2e5e54`, build `Sep 25 2003, 14:23:46`). Unpacked No-DVD (identical to `No-DVD/Sims.exe`). **Exact SHA-256 match** with `crates/compiler/profiles/complete-collection.json`! |
+| `Sims Backup.exe` | `3,043,328` | `684fae6abdc8f424e78959071da4c0bd42c5816f44bd1cc743bf2fec1ffe5fa1` | Patched by `Sims1WidescreenPatcher` — differs from `Sims.exe` by only **4 bytes**: `0xf485b` (`800 → 1920`) and `0xf4862` (`600 → 1080`). Do not use for R36H. |
+| `gimex.dll` | `835,628` | `b7aa8b1af037c7ffc2dd57f15b1c318fd0d928ce389cf26ea85134a9e82442e3` | EA GIMEX image/codec DLL (`22` named exports, loaded dynamically at base `0x10000000` by `sims-compiler`). Imports `KERNEL32`, `USER32`, `MSVFW32`, `ijl10.dll`. |
+| `ijl10.dll` | `137,728` | `c04f5ad4d3b34f7cbbb16853d924d005655035cd037af5b02d8c63fab02abea6` | Intel JPEG Library 1.0 (mapped at `0x10100000` by `sims-compiler`, 3 exports used by `gimex.dll`). |
+
+### 1.3 `Sims.exe` PE Sections & Complexity Metrics
+* Architecture: x86 PE32 (`0x14c`), `ImageBase = 0x400000`, `EntryRVA = 0x238274` (`VA 0x638274`), `SizeOfImage = 0x30d39e`.
+* No TLS callbacks, no delay-load imports, no SafeDisc encryption:
+  * `.text`: `VA 0x00401000`, `VSize 0x263b29` (`2.39 MiB`), entropy `6.68`
+  * `PACODE`: `VA 0x00665000`, `VSize 0x0c8c` (`3.2 KiB`), x87 FPU / audio code
+  * `.rdata`: `VA 0x00666000`, `VSize 0x59397`
+  * `.data`: `VA 0x006c0000`, `VSize 0x45364`
+  * `LBMPEG_D`: `VA 0x00707000`, `VSize 0x0400` (MP3 decoder data)
+  * `.rsrc`: `VA 0x00708000`, `VSize 0x534a`
+* Static imports: **258 functions across 9 DLLs**: `KERNEL32` (143), `USER32` (72), `GDI32` (19), `WINMM` (6), `IMM32` (5), `ADVAPI32` (5), `ole32` (3), `VERSION` (3), `SHELL32` (2).
+* Dynamic DLLs & COM interfaces (verified via GUIDs in `.rdata`):
+  * DirectDraw 2/4/7: `IID_IDirectDraw2/4/7` (`VA 0x677318..0x677338`, `DDRAW.DLL`)
+  * Direct3D 1/3 Immediate Mode: `IID_IDirect3D`, `IID_IDirect3D3`, `IID_IDirect3DRGBDevice` (`VA 0x6772a8..0x6772c8`)
+  * DirectSound / 3D: `IID_IDirectSound3D`, `IID_IDirectSound3DListener` (`VA 0x677238..0x677248`, `dsound.dll`), plus built-in MP3 (`cHitMp3DecoderDataSource`) & XA (`cWaveXA`)
+  * DirectShow: `CLSID_FilterGraph` (`VA 0x689000`, `cTSSndDShow`)
+  * DirectInput: `DINPUT.DLL` (`DirectInputCreateA` @ `0x2d7b0c`)
+
+### 1.4 Hardcoded Resolution & `UIGraphics` Structure
+Disassembly at `VA 0x4f4858..0x4f4898`:
+```asm
+4f4858: mov DWORD PTR [ebp-0x10], 0x320   ; default width  = 800
+4f485f: mov DWORD PTR [ebp-0x20], 0x258   ; default height = 600
+4f486a: push 0x6cad20                     ; "r1024x768"
+4f4872: call 0x5d6516                     ; CLI flag check
+4f487e: mov DWORD PTR [ebp-0x10], 0x400   ; 1024
+4f4885: mov DWORD PTR [ebp-0x20], 0x300   ; 768
+4f4890: push 0x6cad14                     ; "3dhardware"
+```
+* **No native `640×480` mode exists.** The minimum supported resolution is `800×600` (exact 4:3 — downscales 0.8× cleanly onto R36H's `640×480` screen without letterboxing).
+* `UIGraphics/UIGraphics.far` (`55,196,910` bytes, `FAR!byAZ` v1, `794` entries) retains all original `800×600` assets untouched.
+* The 17 loose `1920×1080` / `1920×100` BMPs under `UIGraphics/*/` (from `Sims1WidescreenPatcher`) override `UIGraphics.far` when present and **must be ignored** by the R36H native file layer.
+
+### 1.5 Native Thai Localization Architecture (`Sims.exe`)
+* `Sims.exe` natively supports Thai via `SIMS_LANGUAGE=Thai` / `-lThai` (`kRes_LanguageThai = 19` in `UIGraphics/Res_Languages.h`).
+* Unlike Latin languages (which use embedded bitmap fonts via `cTSFont`), Thai uses class `cTSDBFontThai` (RTTI at `0x2d9dd4`), which decodes Windows-874 (`CP874` / TIS-620) strings from `.iff` `STR#` chunks and renders glyphs through Win32 GDI (`CreateFontA` + `CreateDIBSection` + `DrawTextA`).
+
+---
+
+## 2. Upstream `the-sims-wasm` Architecture & Host ABI
+
+Repository: `NickStarlight/the-sims-wasm` (License: **WTFPL**).
+
+### 2.1 Crate Structure & Separation
+* `crates/compiler` (`64` files, `9,660` LOC Rust): Pure Rust x86→WASM compiler (`iced-x86` + `wasm-encoder` + `wasmparser` + `object`). **Zero browser dependencies** when `browser` feature is disabled (`default = []`).
+* `crates/runtime` (`125` files, `18,518` LOC Rust): Pure Rust Windows compatibility layer (`symphonia` MP3, `libm`, `object`, `crc32fast`, `unicode-normalization`, `time`, `serde`). **Zero browser dependencies** with `default = []`.
+  * Implements 14 DLL manifests: `kernel32`, `user32`, `gdi32`, `ddraw`, `dsound`, `dinput`, `quartz`, `imm32`, `ole32`, `winmm`, `advapi32`, `shell32`, `version`, `msvcrt`.
+  * Includes full DirectDraw 1/2/4/7 surface/clipper/palette/blitter (`graphics/raster.rs`) AND a pure-Rust **Direct3D 1/2/3 software rasterizer** (`graphics/d3d/`, 16 files ~2,400 LOC).
+  * Includes cooperative wait/lock scheduler state machine (`kernel/scheduling.rs`, `kernel/events.rs`, `kernel/synchronization.rs`).
+* `web/` (`47` files, `6,195` LOC JS): Browser host — serves as the exact reference blueprint for `crates/native-host/`.
+
+### 2.2 Compiled Guest WASM ABI (Contract for `crates/native-host`)
+* **Pure WASM 1.0 MVP opcodes only** (`crates/compiler/src/wasm/opcodes.rs`) — no SIMD, no GC, no multi-memory, no exception-handling proposal.
+* **Guest Linear Memory**: Imported `WebAssembly.Memory` starting at `256` pages (`16 MiB`), max `32768` pages (`2 GiB` logical). `sims-runtime` accesses memory exclusively through the `GuestMemory` trait (`crates/runtime/src/memory.rs`) — on native Wasmtime, wrap `&mut [u8]` from `wasmtime::Memory::data_mut` directly!
+* **Fixed Memory Addresses & Constants** (from `web/runtime/linker.js`, `machine.js`, and `build_cache/sims_guest.json`):
+  * `API_BASE = 0x800000` (import thunk address table)
+  * `tableAddr = 0xa00000` (indirect call dispatch table)
+  * `trampBase = 0x463bb` (function table offset for API trampolines; capacity `16384` slots, slot index = `binding_index + 16`)
+  * `TEB = 0x1f000000`, initial stack base `0xeff010`
+  * `entry = 0x00638274`
+  * `gimex.dll` base = `0x10000000`, `ijl10.dll` base = `0x10100000`
+* **16 Imported Mutable `i32` Register Globals** (`web/runtime/machine.js`):
+  `eax`, `ecx`, `edx`, `ebx`, `esp`, `ebp`, `esi`, `edi`, `flags`, `fp_top`, `fp_status`, `trap_va`, `call_target`, `resume_next`, `actual_return`, `teb_base`.
+* **Display Output**: Single packed framebuffer (`RGB565` 16-bit or `RGBA` 32-bit, `800×600`) read out via `Process` frame presentation (`web/display/frame-output.js` & `frame-renderer.js`).
+* **Audio Output**: Stereo `f32` PCM pull model (`render(left: &mut [f32], right: &mut [f32], rate: u32)`) directly from `crates/runtime/src/audio/mixer.rs` — plugs directly into SDL2 audio callback / ALSA.
+* **File I/O**: Lazy `FileReader` callback (`process.add_file_reader` equivalent in `crates/runtime/src/files/`) — on Linux, map directly to `std::fs::File` (`pread`) so 3.4 GiB of `.far` files consume near-zero RAM.
+* **Scheduling (No JSPI on Native)**: Browser uses `WebAssembly.Suspending` (JSPI) only because JS workers cannot block. On Native Rust/Wasmtime, `Sleep`/`WaitForSingleObject`/`EnterCriticalSection` can either run cooperatively via host yields or real OS threads/condvars synced with `crates/runtime/src/kernel/scheduling.rs`.
+
+### 2.3 Exact Thai Localization Blockers in Upstream `crates/runtime` (for Phase 2)
+Upstream currently enforces English Windows-1252 in **3 exact locations**:
+1. `crates/runtime/src/kernel/text.rs`: Only decodes/encodes `CP1252` — needs `CP874` (TIS-620) table when active codepage/language is Thai (`0x41e` / `874`).
+2. `crates/runtime/src/kernel/locale.rs`: `GetStringTypeA` rejects any locale outside `0 | 0x400 | 0x800 | 0x409` — must accept `0x41e` (`Thai`, already listed at `crates/runtime/src/kernel/locale/data.rs:31`) and classify Thai Unicode `U+0E01..U+0E5B` properly.
+3. `crates/runtime/src/gdi/compatibility.rs` & `crates/runtime/src/user/text_measure.rs`: `CreateFontA` returns an empty stub handle and `DrawTextA` only computes `8×16` bounding boxes without drawing pixels into the selected DIBSection. For Thai (`cTSDBFontThai`), must track `LOGFONT` height/weight/charset in `gdi::objects::Object::Font` and rasterize Thai strings (with proper combining vowel/tone mark shaping via FreeType + HarfBuzz or `cosmic-text` using `NotoLoopedThai`) directly into the active DIB bitmap!
+
+### 2.4 Performance Hotspots & Existing Kernels
+* Upstream Chrome desktop benchmark (`benchmarks/README.md`): Camera-pan = **`36.8 FPS`** (`p95 = 61.8 ms`), **`78.56%`** CPU self-time in translated guest code, **`3.99%`** in `sims-runtime`.
+* Existing compiler-recognized optimized kernels (`crates/compiler/src/translate/kernels.rs`):
+  * `0x498830` (1147 B) — 16-bit RGB565 alpha compositor (hottest guest function)
+  * `0x499b54` (1137 B) — 16-bit RGB565 compositor variant
+  * `0x5b8dba` (57 B) — String hash
+  * `0x434ffd` (53 B) — Geometry loop
+* On R36H (`RK3326` Cortex-A35 @ 1.3 GHz), replacing these hot kernels with **Native ARM64 NEON host calls** (Phase 3) is the primary lever for smooth 30+ FPS camera panning.
+
+---
+
+## 3. Phase 0 Empirical Benchmark Results (Verified 2026-12-02)
+
+Executed in Docker (`rust:1.88-slim`, `/mnt/d/Game/The Sims` mounted `:ro`):
+
+| Check | Result | Verified Measurement |
+| :--- | :---: | :--- |
+| `sims-compiler` (`Sims.exe` + `gimex.dll` + `ijl10.dll`, `18,777` roots) | **PASS** | **`9.85s`**, **`25,530` functions**, `258` imports, **`62.23 MiB`** (`65,248,909` B) `.wasm`, `680` diagnostics (`gimex.dll`: `0`, `ijl10.dll`: `27`, `Sims.exe`: `653` mostly `PACODE` @ `0x665xxx`) |
+| `sims-runtime` native Linux tests (`cargo test -p sims-runtime`) | **PASS** | Unit tests: **`217/217`** (`0.74s`, 2 ignored); Integration (`process.rs`): **`19/19`** (`0.01s`) |
+| `wasm-validate` (`wabt`) | **PASS** | Strict WASM 1.0 MVP validation passed with 0 errors |
+| `wasm2c` (`wabt`) | **REJECTED** | Exceeded **`675 MiB`** generated C after 3m30s (unfinished) — ruled out |
+| `wasmtime 51.0.0 compile --target aarch64-unknown-linux-gnu -O opt-level=2` | **PASS** | **`417.7s`** (`6m 57s`, peak `1.64 GiB` RAM) → **`137 MiB`** ELF ARM64 (`sims_guest.aarch64.cwasm`) |
+
+### `sims_guest.aarch64.cwasm` ELF Section Breakdown (`readelf -SW`)
+* `.text` (ARM64 machine code): **`98.6 MiB`** (`0x62a0000`) — comparable to `nfsu2.aarch64.v10` (`87.3 MB`), demand-paged via `mmap` on Linux (~20–40 MiB active RSS).
+* `.wasmtime.addrmap`: **`23.05 MiB`** (`0x170e356`) — removable via `-C address-map=n` in release builds (~100 MiB total `.cwasm`).
+* `.eh_frame`: `5.58 MiB` | `.symtab` + `.strtab`: `4.92 MiB` | `.wasmtime.traps`: `1.89 MiB` | `.wasmtime.exceptions`: `0.96 MiB`.
+
+All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `sims_guest.aarch64.cwasm`, `sims_guest.json`).
+
+---
+
+## 4. Phase 1 Empirical Findings & Real R36H Hardware Baseline (Verified 2026-12-02)
+
+### 4.1 Additional Reverse-Engineering Discoveries
+* **`SIMS_OTHERLANGUAGE` Precedence Trap (`Sims.exe` @ `VA 0x4f2e89`)**: `Sims.exe` queries registry key `SIMS_OTHERLANGUAGE` **before** `SIMS_LANGUAGE`, and skips reading `SIMS_LANGUAGE` entirely if `SIMS_OTHERLANGUAGE` is present. Because upstream `complete-collection.json` seeds `SIMS_OTHERLANGUAGE = "UKEnglish"`, the native host **must strip `SIMS_OTHERLANGUAGE`** so `--lang` (`SIMS_LANGUAGE`) is authoritative for both `USEnglish` (`Other/setup.bmp`) and Phase 2 `Thai` (`Other/setupth.bmp`).
+* **Complete Widescreen Override Inventory (`UIGraphics/`)**: In addition to the 17 loose `1920×1080` / `1920×100` BMPs, `/mnt/d/Game/The Sims/UIGraphics/cpanel/Backgrounds/TallSubPanel.TGA` is `1920×150` and `UIGraphics/Other/setup.bmp.bak` is a `1920×1080` backup. `files.rs` skips all `.bmp`/`.tga` > `1024×768` and `.bak` under `UIGraphics/`, **except** `UIGraphics/Other/setup*.bmp` (`1920×1080` `BI_RLE8` 8-bit BMPs containing centered `800×600` Makin' Magic / Thai splash artwork at `(560, 240, 1360, 840)`), which `files.rs` losslessly decodes and center-crops back to `800×600`.
+* **Wasmtime 51 AOT Feature Parity**: Precompiled `.cwasm` artifacts produced by the default `wasmtime 51.0.0 compile` CLI record GC (`gc-copying`), `threads`, `component-model-async` (`concurrency_support`), and `stack-switching` in `.wasmtime.engine`. Runtime-only hosts (`default-features = false`, zero Cranelift) must enable those runtime-side features to pass `Module::deserialize_file`.
+
+### 4.2 Verified Runtime & Physical R36H Measurements
+
+| Environment | Metric | Observed Value |
+| :--- | :--- | :--- |
+| **x86_64 Headless AOT** (`sims_guest.x86_64.cwasm`, runtime-only) | Metadata (`204 KiB`) + `.cwasm` `mmap` | `3.59 ms` + `8.85 ms` (`26.8 MiB` pre-entry RSS) |
+| **x86_64 Headless AOT** | Boot to Neighborhood 1 | **`~56.8s`**, steady RSS **`229.1 MiB`** (peak `239.6 MiB`), `audio_peak = 0.4874` |
+| **ARM64 Binary** (`build_cache/sims-r36h.aarch64`) | Size / ABI / Cranelift | **`5.1 MiB`** stripped, `ELF64 AArch64`, `GLIBC <= 2.34`, `0` Cranelift symbols, dynamic `dlopen("libSDL2-2.0.so.0")` |
+| **Physical R36H** (`playOS` Kernel `4.4.189`, RK3326) | Display / Audio / Gamepad | `SDL2 KMSDRM` `Mali-G31` (`GLES 3.2 v1.r13p0`), `44100 Hz 2ch f32` ALSA, `GO-Super Gamepad` |
+| **Physical R36H** (`playOS`, live Neighborhood 1) | Pre-entry / Steady RSS / Swap | Pre-entry **`4.74s`** (`160.5 MiB`), Neighborhood RSS **`320.6 MiB`** (**`0 MB` swap**, `564 MB` available) |
+| **Physical R36H** (`playOS`, live Neighborhood 1) | Baseline FPS (pre-Phase 3 NEON) | **`3.4 – 7.0 FPS`** (`275,986` yields during boot/idle — primary Phase 3 optimization target) |
