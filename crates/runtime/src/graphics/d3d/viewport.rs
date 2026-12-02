@@ -1,6 +1,21 @@
 //! Legacy viewport normalization and stored v1/v2 records, without packed private pointers.
 use super::*;
-#[derive(Clone)]
+mod records44 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(v: &[[u8; 44]; 2], s: S) -> std::result::Result<S::Ok, S::Error> {
+        (v[0].as_slice(), v[1].as_slice()).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[[u8; 44]; 2], D::Error> {
+        let (a, b) = <(Vec<u8>, Vec<u8>)>::deserialize(d)?;
+        let mut out = [[0u8; 44]; 2];
+        let na = a.len().min(44);
+        let nb = b.len().min(44);
+        out[0][..na].copy_from_slice(&a[..na]);
+        out[1][..nb].copy_from_slice(&b[..nb]);
+        Ok(out)
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(super) struct Viewport {
     pub rect: [u32; 4],
     pub min_z: f64,
@@ -10,6 +25,7 @@ pub(super) struct Viewport {
     pub background: u32,
     pub device: u32,
     pub lights: Vec<u32>,
+    #[serde(with = "records44")]
     records: [[u8; 44]; 2],
 }
 impl Default for Viewport {

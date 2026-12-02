@@ -1,6 +1,6 @@
 //! World-space legacy diffuse lighting with typed inputs.
 use super::unit;
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub(crate) struct Material {
     pub diffuse: [f64; 4],
     pub ambient: [f64; 3],
@@ -15,7 +15,7 @@ impl Default for Material {
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub(crate) struct Light {
     pub kind: u32,
     pub color: [f64; 3],

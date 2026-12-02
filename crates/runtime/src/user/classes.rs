@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Class {
     pub atom: u32,
     pub name: Vec<u8>,

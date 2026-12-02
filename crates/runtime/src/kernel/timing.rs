@@ -3,7 +3,7 @@ use super::*;
 
 const FREQUENCY: u64 = 1_000_000;
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(super) struct Clock {
     last_ms: Option<f64>,
     sample: Option<u64>,

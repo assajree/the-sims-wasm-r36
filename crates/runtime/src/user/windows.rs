@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Window {
     pub class_atom: u32,
     pub class_name: Vec<u8>,
@@ -21,6 +22,7 @@ pub(super) struct Window {
     destroying: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Continuation {
     DestroyCaptured {
         hwnd: u32,
@@ -51,6 +53,7 @@ pub(crate) enum Continuation {
     Result,
     Constant(u32),
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Action {
     Return(u32),
     Invoke {

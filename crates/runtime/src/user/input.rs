@@ -1,6 +1,7 @@
 //! Browser events update owned state and enqueue messages; they never reenter guest code.
 use super::*;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Input {
     pub cursor: [i32; 2],
     buttons: u32,

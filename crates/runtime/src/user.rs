@@ -28,7 +28,7 @@ pub(crate) use windows::{Action, Continuation};
 const MAX_WINDOWS: usize = 1024;
 const MAX_MESSAGES: usize = 4096;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct User {
     gdi: crate::gdi::Gdi,
     display: crate::display::Display,
@@ -53,6 +53,9 @@ impl User {
             display,
             ..Self::default()
         }
+    }
+    pub(crate) fn set_display(&mut self, display: crate::display::Display) {
+        self.display = display;
     }
     pub(crate) fn take_error(&mut self) -> Option<u32> {
         self.error.take()

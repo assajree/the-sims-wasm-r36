@@ -8,18 +8,25 @@
 //! 4. Persist all runtime file mutations (`save_journal.sms1`) and registry edits (`registry.json`)
 //!    exclusively inside `--save-dir`.
 
+use crate::profiler::BootProfiler;
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use serde::{Deserialize, Serialize};
 use sims_runtime::kernel::Kernel;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Instant, UNIX_EPOCH};
 
 const FD_POOL_CAPACITY: usize = 64;
+const MMAP_POOL_CAPACITY: usize = 128;
+const MMAP_MIN_SIZE: u64 = 64 * 1024; // mmap files >= 64 KiB (all .far & large .iff)
 const JOURNAL_COMPACT_THRESHOLD: usize = 8 * 1024 * 1024;
 
 #[derive(Default, Debug)]
@@ -28,56 +35,302 @@ pub struct IndexStats {
     pub total_bytes: u64,
     pub widescreen_skipped: Vec<String>,
     pub splash_cropped: Vec<String>,
+    pub from_cache: bool,
 }
 
-struct FdEntry {
-    path: PathBuf,
-    file: File,
+/// Read-only `mmap` backing for large game archives (`.far`, `.iff`).
+/// Eliminates ~180K tiny `pread` syscalls during boot while letting the Linux kernel
+/// demand-page only touched 4 KiB pages and reclaim clean pages under RAM pressure.
+struct MmapSlice {
+    ptr: *mut libc::c_void,
+    len: usize,
 }
 
-/// Bounded LRU pool of open read-only file descriptors to stay far below `ulimit -n`.
+impl MmapSlice {
+    fn map_file(file: &File, len: usize) -> Option<Self> {
+        if len == 0 {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        Some(Self { ptr, len })
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+}
+
+impl Drop for MmapSlice {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
+/// Bounded FD pool + read-only `mmap` pool for zero-syscall `.far`/`.iff` random reads.
 struct FdPool {
-    entries: VecDeque<FdEntry>,
+    fds: HashMap<usize, File>,
+    fd_order: VecDeque<usize>,
     capacity: usize,
+    mmaps: HashMap<usize, MmapSlice>,
+    mmap_order: VecDeque<usize>,
+    profiler: Arc<BootProfiler>,
 }
 
 impl FdPool {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, profiler: Arc<BootProfiler>) -> Self {
         Self {
-            entries: VecDeque::with_capacity(capacity),
+            fds: HashMap::with_capacity(capacity),
+            fd_order: VecDeque::with_capacity(capacity),
             capacity,
+            mmaps: HashMap::with_capacity(MMAP_POOL_CAPACITY),
+            mmap_order: VecDeque::with_capacity(MMAP_POOL_CAPACITY),
+            profiler,
         }
     }
 
-    fn read_exact_at(&mut self, path: &Path, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-        if let Some(pos) = self.entries.iter().position(|e| e.path == path) {
-            let entry = self.entries.remove(pos).unwrap();
-            let res = entry.file.read_exact_at(buf, offset);
-            self.entries.push_back(entry);
-            return res;
+    fn get_or_open(&mut self, file_id: usize, path: &Path) -> std::io::Result<(&File, bool)> {
+        if self.fds.contains_key(&file_id) {
+            return Ok((self.fds.get(&file_id).unwrap(), false));
         }
         let file = File::open(path)?;
-        let res = file.read_exact_at(buf, offset);
-        if self.entries.len() >= self.capacity {
-            self.entries.pop_front();
+        if self.fds.len() >= self.capacity {
+            if let Some(evict_id) = self.fd_order.pop_front() {
+                self.fds.remove(&evict_id);
+            }
         }
-        self.entries.push_back(FdEntry {
-            path: path.to_path_buf(),
-            file,
-        });
+        self.fd_order.push_back(file_id);
+        self.fds.insert(file_id, file);
+        Ok((self.fds.get(&file_id).unwrap(), true))
+    }
+
+    fn read_exact_at(
+        &mut self,
+        file_id: usize,
+        path: &Path,
+        rel: &str,
+        file_size: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<()> {
+        let t0 = self.profiler.is_enabled().then(Instant::now);
+        let len = buf.len();
+        if len == 0 {
+            return Ok(());
+        }
+
+        // Fast path: serve `.far` / large `.iff` directly from read-only `mmap` (zero syscalls!).
+        if file_size >= MMAP_MIN_SIZE && file_size <= usize::MAX as u64 {
+            let mut open_miss = false;
+            if !self.mmaps.contains_key(&file_id) {
+                let file = File::open(path)?;
+                open_miss = true;
+                if let Some(mapped) = MmapSlice::map_file(&file, file_size as usize) {
+                    if self.mmaps.len() >= MMAP_POOL_CAPACITY {
+                        if let Some(evict_id) = self.mmap_order.pop_front() {
+                            self.mmaps.remove(&evict_id);
+                        }
+                    }
+                    self.mmap_order.push_back(file_id);
+                    self.mmaps.insert(file_id, mapped);
+                }
+            }
+            if let Some(mapped) = self.mmaps.get(&file_id) {
+                let start = offset as usize;
+                let end = start.saturating_add(len);
+                let bytes = mapped.as_bytes();
+                if end > bytes.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF in mmap",
+                    ));
+                }
+                buf.copy_from_slice(&bytes[start..end]);
+                if let Some(t) = t0 {
+                    self.profiler
+                        .record_io(rel, len, open_miss, t.elapsed().as_nanos() as u64);
+                }
+                return Ok(());
+            }
+        }
+
+        // Fallback for small files (< 64 KiB) or if mmap fails.
+        let (file, open_miss) = self.get_or_open(file_id, path)?;
+        let res = file.read_exact_at(buf, offset);
+        if let Some(t) = t0 {
+            self.profiler
+                .record_io(rel, len, open_miss, t.elapsed().as_nanos() as u64);
+        }
         res
     }
 }
 
-/// Recursively index `game_dir` and register lazy POSIX readers into `kernel`.
-pub fn mount_game_dir(kernel: &mut Kernel, game_dir: &Path) -> Result<IndexStats> {
+#[derive(Serialize, Deserialize)]
+struct VfsCacheStamp {
+    game_dir: String,
+    root_mtime_sec: u64,
+    root_entries: usize,
+    ui_mtime_sec: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedFileEntry {
+    rel: String,
+    size: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedSplashEntry {
+    rel: String,
+    cache_file: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VfsIndexCache {
+    version: u32,
+    stamp: VfsCacheStamp,
+    files: Vec<CachedFileEntry>,
+    widescreen_skipped: Vec<String>,
+    splashes: Vec<CachedSplashEntry>,
+}
+
+fn dir_mtime_sec(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn compute_vfs_stamp(game_dir: &Path) -> VfsCacheStamp {
+    let root_entries = fs::read_dir(game_dir)
+        .map(|it| it.count())
+        .unwrap_or(0);
+    let ui_dir = game_dir.join("UIGraphics");
+    VfsCacheStamp {
+        game_dir: game_dir.to_string_lossy().into_owned(),
+        root_mtime_sec: dir_mtime_sec(game_dir),
+        root_entries,
+        ui_mtime_sec: dir_mtime_sec(&ui_dir),
+    }
+}
+
+fn register_lazy_file(
+    kernel: &mut Kernel,
+    pool: &Rc<RefCell<FdPool>>,
+    file_id: usize,
+    rel: &str,
+    full_path: PathBuf,
+    size: u64,
+) -> Result<()> {
+    let pool_ref = Rc::clone(pool);
+    let rel_owned = rel.to_string();
+    let reader = Rc::new(move |offset: u64, dst: &mut [u8]| {
+        pool_ref
+            .borrow_mut()
+            .read_exact_at(file_id, &full_path, &rel_owned, size, offset, dst)
+            .map_err(|e| {
+                sims_runtime::Error::Host(format!(
+                    "read {} @ {offset}+{}: {e}",
+                    full_path.display(),
+                    dst.len()
+                ))
+            })
+    });
+    kernel
+        .add_file_reader_into(rel, size, reader)
+        .map_err(|e| anyhow::anyhow!("add_file_reader_into({rel}): {e}"))
+}
+
+/// Recursively index `game_dir` (or load cached index from `save_dir`) and register lazy POSIX readers into `kernel`.
+pub fn mount_game_dir(
+    kernel: &mut Kernel,
+    game_dir: &Path,
+    save_dir: &Path,
+    profiler: Arc<BootProfiler>,
+) -> Result<IndexStats> {
     if !game_dir.is_dir() {
         anyhow::bail!("game_dir is not a directory: {}", game_dir.display());
     }
 
-    let pool = Rc::new(RefCell::new(FdPool::new(FD_POOL_CAPACITY)));
+    let pool = Rc::new(RefCell::new(FdPool::new(FD_POOL_CAPACITY, profiler)));
+    let stamp = compute_vfs_stamp(game_dir);
+    let cache_path = save_dir.join("vfs_index_v1.json");
+
+    // Fast path: load validated VFS index cache (~15-30 ms vs 4-10 s full tree walk).
+    if let Ok(raw) = fs::read(&cache_path) {
+        if let Ok(cache) = serde_json::from_slice::<VfsIndexCache>(&raw) {
+            if cache.version == 1
+                && cache.stamp.game_dir == stamp.game_dir
+                && cache.stamp.root_mtime_sec == stamp.root_mtime_sec
+                && cache.stamp.root_entries == stamp.root_entries
+                && cache.stamp.ui_mtime_sec == stamp.ui_mtime_sec
+            {
+                let mut stats = IndexStats {
+                    widescreen_skipped: cache.widescreen_skipped,
+                    from_cache: true,
+                    ..Default::default()
+                };
+                let mut splashes_ok = true;
+                for sp in &cache.splashes {
+                    let sp_path = save_dir.join(&sp.cache_file);
+                    if let Ok(bytes) = fs::read(&sp_path) {
+                        let len = bytes.len() as u64;
+                        kernel
+                            .add_file(&sp.rel, &bytes)
+                            .map_err(|e| anyhow::anyhow!("add_file({}): {e}", sp.rel))?;
+                        stats.files_registered += 1;
+                        stats.total_bytes += len;
+                        stats.splash_cropped.push(sp.rel.clone());
+                    } else {
+                        splashes_ok = false;
+                        break;
+                    }
+                }
+                if splashes_ok {
+                    for (file_id, entry) in cache.files.iter().enumerate() {
+                        let full_path = game_dir.join(&entry.rel);
+                        register_lazy_file(
+                            kernel,
+                            &pool,
+                            file_id,
+                            &entry.rel,
+                            full_path,
+                            entry.size,
+                        )?;
+                        stats.files_registered += 1;
+                        stats.total_bytes += entry.size;
+                    }
+                    return Ok(stats);
+                }
+            }
+        }
+    }
+
     let mut stats = IndexStats::default();
+    let mut cached_files = Vec::with_capacity(13_000);
+    let mut cached_splashes = Vec::new();
     let mut stack = vec![(game_dir.to_path_buf(), String::new())];
+    let mut next_file_id = 0usize;
+
+    let _ = fs::create_dir_all(save_dir);
 
     while let Some((dir_path, rel_prefix)) = stack.pop() {
         let mut entries: Vec<_> = fs::read_dir(&dir_path)
@@ -114,6 +367,15 @@ pub fn mount_game_dir(kernel: &mut Kernel, game_dir: &Path) -> Result<IndexStats
                 kernel
                     .add_file(&rel, &cropped)
                     .map_err(|e| anyhow::anyhow!("add_file({rel}): {e}"))?;
+                let cache_file = format!(
+                    "vfs_splash_{}.bmp",
+                    rel.rsplit('/').next().unwrap_or("setup")
+                );
+                let _ = fs::write(save_dir.join(&cache_file), &cropped);
+                cached_splashes.push(CachedSplashEntry {
+                    rel: rel.clone(),
+                    cache_file,
+                });
                 stats.files_registered += 1;
                 stats.total_bytes += len;
                 stats.splash_cropped.push(rel);
@@ -130,27 +392,27 @@ pub fn mount_game_dir(kernel: &mut Kernel, game_dir: &Path) -> Result<IndexStats
                 continue;
             }
 
-            let pool_ref = Rc::clone(&pool);
-            let path_owned = full_path.clone();
-            let reader = Rc::new(move |offset: u64, length: usize| {
-                let mut buf = vec![0u8; length];
-                pool_ref
-                    .borrow_mut()
-                    .read_exact_at(&path_owned, offset, &mut buf)
-                    .map_err(|e| {
-                        sims_runtime::Error::Host(format!(
-                            "read {} @ {offset}+{length}: {e}",
-                            path_owned.display()
-                        ))
-                    })?;
-                Ok(buf)
-            });
-
-            kernel
-                .add_file_reader(&rel, size, reader)
-                .map_err(|e| anyhow::anyhow!("add_file_reader({rel}): {e}"))?;
+            let file_id = next_file_id;
+            next_file_id += 1;
+            register_lazy_file(kernel, &pool, file_id, &rel, full_path, size)?;
+            cached_files.push(CachedFileEntry { rel, size });
             stats.files_registered += 1;
             stats.total_bytes += size;
+        }
+    }
+
+    // Persist VFS index cache for instant subsequent boots.
+    let cache = VfsIndexCache {
+        version: 1,
+        stamp,
+        files: cached_files,
+        widescreen_skipped: stats.widescreen_skipped.clone(),
+        splashes: cached_splashes,
+    };
+    if let Ok(json) = serde_json::to_vec(&cache) {
+        let tmp = save_dir.join("vfs_index_v1.json.tmp");
+        if fs::write(&tmp, &json).is_ok() {
+            let _ = fs::rename(&tmp, &cache_path);
         }
     }
 
@@ -499,10 +761,11 @@ impl SaveStorage {
     }
 
     /// Flush pending file mutations from `kernel` into `save_journal.sms1`.
-    pub fn flush_files(&mut self, kernel: &mut Kernel) -> Result<()> {
+    /// Returns the number of newly appended journal bytes.
+    pub fn flush_files(&mut self, kernel: &mut Kernel) -> Result<usize> {
         let changes = kernel.take_file_changes();
         if changes.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let mut f = OpenOptions::new()
             .create(true)
@@ -511,8 +774,9 @@ impl SaveStorage {
             .with_context(|| format!("open {}", self.journal_path.display()))?;
         f.write_all(&changes)?;
         f.flush()?;
-        self.journal_bytes_written += changes.len();
-        Ok(())
+        let n = changes.len();
+        self.journal_bytes_written += n;
+        Ok(n)
     }
 
     /// Atomically write updated registry snapshot to `registry.json`.

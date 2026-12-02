@@ -1,6 +1,7 @@
 //! COM apartment registration belongs to the calling guest thread; object activation is separate.
 use super::*;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Apartment {
     single_threaded: bool,
     references: u32,

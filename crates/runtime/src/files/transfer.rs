@@ -53,9 +53,18 @@ impl Files {
                 }
                 write_u32(process, args[3], 0)?;
                 let node = file.node.borrow();
-                let bytes = node.read(file.position, args[2] as usize)?;
-                let length = bytes.len();
-                process.write(args[1], &bytes)?;
+                let req = args[2] as usize;
+                let length = if req <= 4096 {
+                    let mut stack_buf = [0u8; 4096];
+                    let n = node.read_into_slice(file.position, &mut stack_buf[..req])?;
+                    process.write(args[1], &stack_buf[..n])?;
+                    n
+                } else {
+                    let bytes = node.read(file.position, req)?;
+                    let n = bytes.len();
+                    process.write(args[1], &bytes)?;
+                    n
+                };
                 write_u32(process, args[3], length as u32)?;
                 file.position += length as u64;
                 Ok((1, 0))

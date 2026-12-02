@@ -56,6 +56,12 @@ impl AudioRingBuffer {
         }
     }
 
+    pub fn clear(&self) {
+        if let Ok(mut q) = self.samples.lock() {
+            q.clear();
+        }
+    }
+
     fn drain_into(&self, out: &mut [f32]) {
         let Ok(mut q) = self.samples.lock() else {
             out.fill(0.0);

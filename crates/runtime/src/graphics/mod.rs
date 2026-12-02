@@ -23,7 +23,52 @@ const NO_INTERFACE: u32 = 0x80004002;
 const NOT_IMPLEMENTED: u32 = 0x80004001;
 const BUSY: u32 = 0x887601ae;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
-#[derive(Clone, Copy, PartialEq, Eq)]
+mod rc_vec_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::rc::Rc;
+    pub fn serialize<S: Serializer>(v: &Rc<Vec<u8>>, s: S) -> std::result::Result<S::Ok, S::Error> {
+        v.as_ref().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Rc<Vec<u8>>, D::Error> {
+        Vec::<u8>::deserialize(d).map(Rc::new)
+    }
+}
+mod palette_entries_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(v: &[[u8; 4]; 256], s: S) -> std::result::Result<S::Ok, S::Error> {
+        v.as_slice().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[[u8; 4]; 256], D::Error> {
+        let vec = Vec::<[u8; 4]>::deserialize(d)?;
+        let mut out = [[0u8; 4]; 256];
+        for (dst, src) in out.iter_mut().zip(vec.into_iter()) {
+            *dst = src;
+        }
+        Ok(out)
+    }
+}
+mod opt_palette_entries_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(
+        v: &Option<[[u8; 4]; 256]>,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        v.as_ref().map(|a| a.as_slice()).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<[[u8; 4]; 256]>, D::Error> {
+        let opt = Option::<Vec<[u8; 4]>>::deserialize(d)?;
+        Ok(opt.map(|vec| {
+            let mut out = [[0u8; 4]; 256];
+            for (dst, src) in out.iter_mut().zip(vec.into_iter()) {
+                *dst = src;
+            }
+            out
+        }))
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Kind {
     Device(u32),
     Surface,
@@ -31,11 +76,12 @@ enum Kind {
     Clipper,
     D3d(d3d::Interface),
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Object {
     references: u32,
     kind: Kind,
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Surface {
     width: u32,
     height: u32,
@@ -44,6 +90,7 @@ struct Surface {
     caps: u32,
     primary: bool,
     // Runtime writes go through pixels_mut/replace_pixels to invalidate the guest copy.
+    #[serde(with = "rc_vec_serde")]
     pixels: Rc<Vec<u8>>,
     lock: Option<bool>,
     guest_pixels: u32,
@@ -72,9 +119,11 @@ impl Surface {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Palette {
     flags: u32,
     count: usize,
+    #[serde(with = "palette_entries_serde")]
     entries: [[u8; 4]; 256],
 }
 /// One completed frame; the host owns it after take_frame and can discard older frames.
@@ -93,12 +142,14 @@ pub struct PackedFrame {
 }
 // Preserve the completed image and palette even if the surface is subsequently
 // changed or released. Pixel conversion happens only when the host takes it.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PendingFrame {
     surface: Surface,
+    #[serde(with = "opt_palette_entries_serde")]
     palette: Option<[[u8; 4]; 256]>,
     pixels: Vec<u8>,
 }
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Graphics {
     d3d: d3d::State,
     objects: BTreeMap<u32, Object>,
@@ -112,6 +163,7 @@ pub(crate) struct Graphics {
     frame: Option<PendingFrame>,
     // One retired, uniquely owned image can receive a subsequent full Unlock.
     // Never recycle a buffer still referenced by a surface or a returned frame.
+    #[serde(skip)]
     recycled_pixels: Option<Vec<u8>>,
     enumeration_buffers: Vec<u32>,
 }
@@ -121,6 +173,12 @@ impl Graphics {
             display,
             ..Self::default()
         }
+    }
+    pub(crate) fn display_handle(&self) -> crate::display::Display {
+        self.display.clone()
+    }
+    pub(crate) fn set_display(&mut self, display: crate::display::Display) {
+        self.display = display;
     }
     pub fn take_frame(&mut self) -> Option<Frame> {
         let PendingFrame {

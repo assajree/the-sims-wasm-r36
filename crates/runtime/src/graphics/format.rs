@@ -1,6 +1,6 @@
 //! DirectDraw packed pixel formats and descriptor encoding.
 use super::*;
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Format {
     pub bits: u32,
     pub red: u32,

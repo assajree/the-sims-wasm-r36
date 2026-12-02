@@ -2,12 +2,13 @@
 use crate::{regions::Regions, Error, GuestMemory, Region, RegionKind, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
 struct Allocation {
     capacity: u32,
     requested: u32,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Heap {
     cursor: u64,
     free: BTreeMap<u32, u32>,

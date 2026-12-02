@@ -18,6 +18,11 @@ use crate::linker::{
     attach_imports, initialization_order, Binding, PreparedImports, RuntimeMetadata,
     MAIN_STACK_BASE, MAIN_TEB, REGISTER_NAMES, TRAMPOLINE_CAPACITY,
 };
+use crate::profiler::BootProfiler;
+use crate::snapshot::{
+    journal_is_compatible, save_journal_stamp, save_warm_snapshot, PendingWaitSnapshot, ResumeMap,
+    ThreadSnapshot,
+};
 use anyhow::Result;
 use sims_compiler::ModuleMetadata;
 use sims_runtime::kernel::{ExceptionAction, ExecutionDescriptor, Kernel, ScheduleOutcome};
@@ -25,7 +30,8 @@ use sims_runtime::{CallOutcome, Process};
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -72,10 +78,18 @@ pub struct RuntimeCore {
     last_audio_mix_ms: f64,
 }
 
+#[derive(Clone)]
+pub struct SnapshotConfig {
+    pub path: PathBuf,
+    pub save_dir: PathBuf,
+    pub lang: String,
+}
+
 struct TurnState {
     active_thread: Option<u32>,
     ready_queue: VecDeque<u32>,
     completed_waits: HashMap<u32, u32>,
+    parked_threads: HashMap<u32, ThreadSnapshot>,
     active_worker_count: usize,
     abort_reason: Option<String>,
 }
@@ -91,8 +105,17 @@ pub struct SharedHost {
     pub input: Arc<InputQueue>,
     pub cursor: Arc<CursorState>,
     pub audio_ring: Option<Arc<AudioRingBuffer>>,
+    pub profiler: Arc<BootProfiler>,
+    pub snapshot_cfg: Option<SnapshotConfig>,
+    mono_offset_ms: f64,
     start_instant: Instant,
     aborted: AtomicBool,
+    loader_finished: AtomicBool,
+    post_loader_frames: AtomicU32,
+    snapshot_saved: AtomicBool,
+    dirty_since_snap: AtomicBool,
+    last_write_instant: Mutex<Option<Instant>>,
+    last_snap_journal: Mutex<(u64, u32)>,
     calls_count: AtomicU64,
     yields_count: AtomicU64,
     turn_lock: Mutex<TurnState>,
@@ -118,7 +141,15 @@ impl SharedHost {
         input: Arc<InputQueue>,
         cursor: Arc<CursorState>,
         audio_ring: Option<Arc<AudioRingBuffer>>,
+        profiler: Arc<BootProfiler>,
+        snapshot_cfg: Option<SnapshotConfig>,
+        mono_offset_ms: f64,
+        already_restored: bool,
     ) -> Arc<Self> {
+        let init_journal = snapshot_cfg
+            .as_ref()
+            .map(|c| save_journal_stamp(&c.save_dir))
+            .unwrap_or((0, 0));
         Arc::new(Self {
             engine,
             module,
@@ -129,14 +160,24 @@ impl SharedHost {
             input,
             cursor,
             audio_ring,
+            profiler,
+            snapshot_cfg,
+            mono_offset_ms,
             start_instant: Instant::now(),
             aborted: AtomicBool::new(false),
+            loader_finished: AtomicBool::new(already_restored),
+            post_loader_frames: AtomicU32::new(0),
+            snapshot_saved: AtomicBool::new(already_restored),
+            dirty_since_snap: AtomicBool::new(false),
+            last_write_instant: Mutex::new(None),
+            last_snap_journal: Mutex::new(init_journal),
             calls_count: AtomicU64::new(0),
             yields_count: AtomicU64::new(0),
             turn_lock: Mutex::new(TurnState {
                 active_thread: None,
                 ready_queue: VecDeque::new(),
                 completed_waits: HashMap::new(),
+                parked_threads: HashMap::new(),
                 active_worker_count: 0,
                 abort_reason: None,
             }),
@@ -145,7 +186,7 @@ impl SharedHost {
                 process,
                 kernel,
                 storage,
-                last_mono_ms: 0.0,
+                last_mono_ms: mono_offset_ms,
                 last_audio_mix_ms: 0.0,
             }),
         })
@@ -232,11 +273,11 @@ impl SharedHost {
         &mut *self.core.get()
     }
 
-    /// Strictly non-decreasing monotonic milliseconds since host start.
+    /// Strictly non-decreasing monotonic milliseconds since host start (preserving warm-snapshot offset).
     /// Caller must hold cooperative turn.
     unsafe fn monotonic_ms_locked(&self) -> f64 {
         let core = self.core_mut();
-        let raw = self.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let raw = self.mono_offset_ms + self.start_instant.elapsed().as_secs_f64() * 1000.0;
         let now = if raw < core.last_mono_ms {
             core.last_mono_ms
         } else {
@@ -249,6 +290,7 @@ impl SharedHost {
     /// Perform periodic host housekeeping while holding the cooperative turn:
     /// drain input events, pump audio mixer, advance wait deadlines, spawn new threads.
     unsafe fn service_host_locked(self: &Arc<Self>, current_tid: u32) -> wasmtime::Result<()> {
+        let svc_t0 = self.profiler.is_enabled().then(Instant::now);
         let core = self.core_mut();
 
         // 1. Drain mouse/keyboard/gamepad events into USER32 message queue.
@@ -270,11 +312,15 @@ impl SharedHost {
                 core.last_audio_mix_ms = now_ms;
                 let mut mixed = 0;
                 while ring.needs_refill() && mixed < 2 {
+                    let mix_t0 = self.profiler.is_enabled().then(Instant::now);
                     match core
                         .kernel
                         .mix_audio(AUDIO_BLOCK_FRAMES, f64::from(ring.sample_rate()), now_ms)
                     {
                         Ok(block) => {
+                            if let Some(t) = mix_t0 {
+                                self.profiler.record_audio_mix(t.elapsed().as_nanos() as u64);
+                            }
                             ring.push_block(&block);
                             mixed += 1;
                         }
@@ -309,6 +355,9 @@ impl SharedHost {
 
         // Keep selected thread consistent.
         let _ = core.kernel.set_thread(current_tid);
+        if let Some(t) = svc_t0 {
+            self.profiler.record_service_host(t.elapsed().as_nanos() as u64);
+        }
         Ok(())
     }
 
@@ -318,6 +367,15 @@ impl SharedHost {
             st.active_worker_count += 1;
         }
         let tid = desc.id;
+        if self.profiler.is_enabled() {
+            println!(
+                "[trace] t={:.2}s spawn_guest_thread tid={tid} entry={:#010x} teb={:#010x} stack={:#010x}",
+                self.start_instant.elapsed().as_secs_f64(),
+                desc.entry,
+                desc.teb,
+                desc.stack_base
+            );
+        }
         let host = Arc::clone(self);
         let name = format!("sims-guest-t{tid}");
         let builder = thread::Builder::new().name(name).stack_size(8 * 1024 * 1024);
@@ -335,6 +393,15 @@ impl SharedHost {
                 }
             };
             if host.acquire_turn(tid).is_ok() {
+                if tid >= 3 && exit_code == 0 {
+                    host.loader_finished.store(true, Ordering::Release);
+                }
+                if host.profiler.is_enabled() {
+                    println!(
+                        "[trace] t={:.2}s finish_thread tid={tid} exit_code={exit_code:#x}",
+                        host.start_instant.elapsed().as_secs_f64()
+                    );
+                }
                 unsafe {
                     let core = host.core_mut();
                     let _ = core.kernel.finish_thread(tid, exit_code);
@@ -380,12 +447,15 @@ impl SharedHost {
 struct ThreadStoreData {
     host: Arc<SharedHost>,
     thread_id: u32,
+    teb: u32,
+    stack_base: u32,
     memory: Option<Memory>,
     regs: Option<[Global; 16]>,
     fpu_control: Option<Global>,
     run_at: Option<TypedFunc<i32, ()>>,
     slice_deadline: Instant,
-    last_call: String,
+    last_call_slot: u32,
+    synced_committed: usize,
 }
 
 impl ThreadStoreData {
@@ -446,12 +516,15 @@ fn create_thread_execution(
         ThreadStoreData {
             host: Arc::clone(host),
             thread_id,
+            teb,
+            stack_base,
             memory: None,
             regs: None,
             fpu_control: None,
             run_at: None,
             slice_deadline: Instant::now() + Duration::from_millis(SLICE_MS),
-            last_call: String::new(),
+            last_call_slot: 0,
+            synced_committed: 0,
         },
     );
 
@@ -513,8 +586,8 @@ fn create_thread_execution(
     );
     let block_trace_fn = Func::wrap(
         &mut store,
-        |mut caller: Caller<'_, ThreadStoreData>, _guest_va: i32| -> wasmtime::Result<()> {
-            handle_checkpoint(&mut caller)
+        |mut caller: Caller<'_, ThreadStoreData>, guest_va: i32| -> wasmtime::Result<()> {
+            handle_checkpoint(&mut caller, guest_va as u32)
         },
     );
     linker
@@ -605,7 +678,12 @@ pub fn run_main_thread(host: &Arc<SharedHost>, images: &[ModuleMetadata]) -> Res
             let trap_va = get_reg(&reg_handles, &mut ctx, 11) as u32;
             let call_target = get_reg(&reg_handles, &mut ctx, 12) as u32;
             let esp = get_reg(&reg_handles, &mut ctx, 4) as u32;
-            let last = ctx.data().last_call.clone();
+            let last_slot = ctx.data().last_call_slot;
+            let last = last_slot
+                .checked_sub(16)
+                .and_then(|i| host.imports.bindings.get(i as usize))
+                .map(|b| b.label.as_str())
+                .unwrap_or("<none>");
             Err(anyhow::anyhow!(
                 "guest execution failed: {err:?}; last={last}, trap_va={trap_va:#x}, target={call_target:#x}, esp={esp:#x}"
             ))
@@ -638,8 +716,225 @@ fn run_worker_thread(host: &Arc<SharedHost>, desc: ExecutionDescriptor) -> Resul
     }
 }
 
+/// Resume execution from a captured warm-start snapshot using `RESUME_NEXT` + `runAt`.
+pub fn run_resumed_main_thread(
+    host: &Arc<SharedHost>,
+    resume_map: &Arc<ResumeMap>,
+    threads: Vec<ThreadSnapshot>,
+) -> Result<()> {
+    let mut main_snap = None;
+    let mut workers = Vec::new();
+    for t in threads {
+        if t.thread_id == 1 {
+            main_snap = Some(t);
+        } else {
+            workers.push(t);
+        }
+    }
+    let main_snap = main_snap.ok_or_else(|| anyhow::anyhow!("snapshot missing main thread (tid=1)"))?;
+
+    // Spawn any parked worker threads (e.g. audio/WinMM tid=2) before starting main thread.
+    for w in workers {
+        {
+            let mut st = host.turn_lock.lock().unwrap();
+            st.active_worker_count += 1;
+        }
+        let tid = w.thread_id;
+        let host_c = Arc::clone(host);
+        let rmap_c = Arc::clone(resume_map);
+        let builder = thread::Builder::new()
+            .name(format!("sims-resumed-t{tid}"))
+            .stack_size(8 * 1024 * 1024);
+        let _ = builder.spawn(move || {
+            let res = run_resumed_worker_thread(&host_c, &rmap_c, w);
+            let exit_code = match &res {
+                Ok(code) => *code,
+                Err(err) => {
+                    if !host_c.is_aborted() {
+                        eprintln!("[resumed thread {tid}] error: {err:?}");
+                        host_c.request_abort(format!("resumed thread {tid} failed: {err}"));
+                    }
+                    0xc000_0005
+                }
+            };
+            if host_c.acquire_turn(tid).is_ok() {
+                unsafe {
+                    let core = host_c.core_mut();
+                    let _ = core.kernel.finish_thread(tid, exit_code);
+                    let _ = host_c.service_host_locked(tid);
+                }
+                host_c.release_turn(tid, false);
+            }
+            let mut st = host_c.turn_lock.lock().unwrap();
+            st.active_worker_count = st.active_worker_count.saturating_sub(1);
+            host_c.turn_cv.notify_all();
+        });
+    }
+
+    host.acquire_turn(1)
+        .map_err(|e| anyhow::anyhow!("acquire main turn: {e:?}"))?;
+    let mut exec = create_thread_execution(host, 1, main_snap.teb, main_snap.stack_base)?;
+    restore_thread_regs(&mut exec.store, &main_snap);
+    let main_mem = exec.store.data().memory();
+    host.shared_mem
+        .sync_store_memory(exec.store.as_context_mut(), &main_mem)?;
+    exec.store.data_mut().synced_committed = host.shared_mem.committed_bytes();
+
+    println!(
+        "[snapshot] resuming main thread (tid=1) @ {:#010x} (esp={:#010x})...",
+        main_snap.resume_va, main_snap.regs[4] as u32
+    );
+
+    let result = run_resumed_loop(host, resume_map, &mut exec, main_snap.resume_va);
+    host.release_turn(1, false);
+
+    match result {
+        Ok(()) => {
+            println!("[guest] resumed main thread returned cleanly.");
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(exit) = err.downcast_ref::<GuestThreadExit>() {
+                println!("[guest] main thread exited cleanly with code {}", exit.0);
+                return Ok(());
+            }
+            if let Some(abort) = err.downcast_ref::<GuestAborted>() {
+                println!("[guest] stopped: {}", abort.0);
+                return Ok(());
+            }
+            Err(anyhow::anyhow!("resumed guest execution failed: {err:?}"))
+        }
+    }
+}
+
+fn run_resumed_worker_thread(
+    host: &Arc<SharedHost>,
+    resume_map: &Arc<ResumeMap>,
+    snap: ThreadSnapshot,
+) -> Result<u32> {
+    let tid = snap.thread_id;
+    host.acquire_turn(tid)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let mut exec = create_thread_execution(host, tid, snap.teb, snap.stack_base)?;
+    restore_thread_regs(&mut exec.store, &snap);
+
+    // If this worker was parked in a Wait/Sleep, finish waiting before resuming guest code.
+    if let Some(pw) = &snap.pending_wait {
+        let wait_val = loop {
+            host.check_abort().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            unsafe {
+                host.service_host_locked(tid)
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            }
+            {
+                let mut st = host.turn_lock.lock().unwrap();
+                if let Some(val) = st.completed_waits.remove(&pw.token) {
+                    break val;
+                }
+                if st.active_thread == Some(tid) {
+                    st.active_thread = st.ready_queue.pop_front();
+                    host.turn_cv.notify_all();
+                }
+                let wait_dur = match pw.deadline_ms {
+                    Some(dl) => {
+                        let now = host.mono_offset_ms
+                            + host.start_instant.elapsed().as_secs_f64() * 1000.0;
+                        let rem = (dl - now).max(0.0);
+                        Duration::from_secs_f64((rem / 1000.0).min(WAIT_POLL_MS as f64 / 1000.0))
+                    }
+                    None => Duration::from_millis(WAIT_POLL_MS),
+                };
+                if !wait_dur.is_zero() {
+                    let _ = host.turn_cv.wait_timeout(st, wait_dur).unwrap();
+                }
+            }
+            host.acquire_turn(tid)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        };
+        let mut ctx = exec.store.as_context_mut();
+        let regs = ctx.data().regs();
+        let _ = regs[0].set(&mut ctx, Val::I32(wait_val as i32));
+        let _ = regs[14].set(&mut ctx, Val::I32(snap.resume_va as i32));
+        let new_esp = pw.stack.wrapping_add(4 + pw.stack_args * 4);
+        let _ = regs[4].set(&mut ctx, Val::I32(new_esp as i32));
+    }
+
+    let mem = exec.store.data().memory();
+    host.shared_mem
+        .sync_store_memory(exec.store.as_context_mut(), &mem)?;
+    exec.store.data_mut().synced_committed = host.shared_mem.committed_bytes();
+
+    let res = run_resumed_loop(host, resume_map, &mut exec, snap.resume_va);
+    host.release_turn(tid, false);
+    match res {
+        Ok(()) => Ok(0),
+        Err(err) => {
+            if let Some(exit) = err.downcast_ref::<GuestThreadExit>() {
+                Ok(exit.0)
+            } else if err.downcast_ref::<GuestAborted>().is_some() {
+                Ok(0)
+            } else {
+                Err(anyhow::anyhow!("{err:?}"))
+            }
+        }
+    }
+}
+
+fn restore_thread_regs(store: &mut Store<ThreadStoreData>, snap: &ThreadSnapshot) {
+    let mut ctx = store.as_context_mut();
+    let regs = ctx.data().regs();
+    for (i, &val) in snap.regs.iter().enumerate() {
+        let _ = regs[i].set(&mut ctx, Val::I32(val));
+    }
+    if let Some(g) = ctx.data().fpu_control {
+        let _ = g.set(&mut ctx, Val::I32(snap.fpu_control));
+    }
+}
+
+fn run_resumed_loop(
+    host: &Arc<SharedHost>,
+    resume_map: &ResumeMap,
+    exec: &mut ThreadExecution,
+    initial_va: u32,
+) -> wasmtime::Result<()> {
+    let mut next_va = initial_va;
+    while next_va != 0 {
+        let Some((func_va, block_id)) = resume_map.lookup(next_va) else {
+            return Err(wasmtime::Error::msg(format!(
+                "ResumeMap missing target VA {next_va:#010x}"
+            )));
+        };
+        {
+            let mut ctx = exec.store.as_context_mut();
+            let regs = ctx.data().regs();
+            let _ = regs[13].set(&mut ctx, Val::I32(block_id)); // resume_next
+            let _ = regs[14].set(&mut ctx, Val::I32(0)); // actual_return
+        }
+        let mem = exec.store.data().memory();
+        host.shared_mem
+            .sync_store_memory(exec.store.as_context_mut(), &mem)
+            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        exec.store.data_mut().synced_committed = host.shared_mem.committed_bytes();
+
+        exec.run_at.call(&mut exec.store, func_va as i32)?;
+
+        let mut ctx = exec.store.as_context_mut();
+        let regs = ctx.data().regs();
+        let ret = get_reg(&regs, &mut ctx, 14) as u32;
+        if ret == u32::MAX || ret == 0 {
+            break;
+        }
+        next_va = ret;
+    }
+    Ok(())
+}
+
 /// Cooperative checkpoint invoked from translated guest code (`env.blockTrace`).
-fn handle_checkpoint(caller: &mut Caller<'_, ThreadStoreData>) -> wasmtime::Result<()> {
+fn handle_checkpoint(caller: &mut Caller<'_, ThreadStoreData>, guest_va: u32) -> wasmtime::Result<()> {
+    {
+        let data = caller.data();
+        data.host.profiler.record_checkpoint(data.thread_id, guest_va);
+    }
     let now = Instant::now();
     if now < caller.data().slice_deadline {
         if caller.data().host.is_aborted() {
@@ -675,7 +970,7 @@ fn handle_checkpoint(caller: &mut Caller<'_, ThreadStoreData>) -> wasmtime::Resu
         }
     }
 
-    let slice_ms = if tid > 1 { 16 } else { SLICE_MS };
+    let slice_ms = if tid > 1 { 50 } else { SLICE_MS };
     caller.data_mut().slice_deadline = Instant::now() + Duration::from_millis(slice_ms);
     Ok(())
 }
@@ -706,8 +1001,10 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
         return Ok(());
     }
 
-    let binding_idx = slot.checked_sub(16).and_then(|i| host.imports.bindings.get(i as usize));
-    let Some(binding) = binding_idx.cloned() else {
+    let binding_opt = slot
+        .checked_sub(16)
+        .and_then(|i| host.imports.bindings.get(i as usize));
+    let Some(binding) = binding_opt else {
         let mut ctx = caller.as_context_mut();
         let reg_handles = ctx.data().regs();
         let target = get_reg(&reg_handles, &mut ctx, 12) as u32;
@@ -736,7 +1033,7 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
         )));
     };
 
-    caller.data_mut().last_call = binding.label.clone();
+    caller.data_mut().last_call_slot = slot;
 
     // Pump due WinMM media timers before media-flagged APIs (`PeekMessageA`, `GetMessageA`, `mmio*`).
     if api.media {
@@ -754,16 +1051,90 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
         .read_u32(stack)
         .map_err(|e| wasmtime::Error::msg(format!("read return addr @ {stack:#x}: {e}")))?;
 
-    let mut args = Vec::with_capacity(api.arity as usize + usize::from(api.variadic));
-    for i in 0..api.arity {
-        let v = host
+    let mut args_buf = [0u32; 16];
+    let mut arg_len = api.arity as usize;
+    for i in 0..arg_len {
+        args_buf[i] = host
             .shared_mem
-            .read_u32(stack.wrapping_add(4 + i * 4))
+            .read_u32(stack.wrapping_add(4 + (i as u32) * 4))
             .map_err(|e| wasmtime::Error::msg(format!("read arg[{i}] @ {stack:#x}: {e}")))?;
-        args.push(v);
     }
     if api.variadic {
-        args.push(stack.wrapping_add(4 + api.arity * 4));
+        args_buf[arg_len] = stack.wrapping_add(4 + api.arity * 4);
+        arg_len += 1;
+    }
+    let args = &args_buf[..arg_len];
+
+    // Fast-path for ultra-hot lock-free Interlocked* leaf APIs (~6M calls during boot).
+    // Safe because cooperative TurnScheduler guarantees single-threaded guest execution.
+    if api.dll == "kernel32.dll" {
+        let fast_val = match api.name {
+            "InterlockedExchange" => {
+                let prev = host.shared_mem.read_u32(args[0]).ok();
+                if let Some(p) = prev {
+                    if host.shared_mem.write_u32(args[0], args[1]).is_ok() {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            "InterlockedIncrement" => {
+                let prev = host.shared_mem.read_u32(args[0]).ok();
+                if let Some(p) = prev {
+                    let next = p.wrapping_add(1);
+                    if host.shared_mem.write_u32(args[0], next).is_ok() {
+                        Some(next)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            "InterlockedDecrement" => {
+                let prev = host.shared_mem.read_u32(args[0]).ok();
+                if let Some(p) = prev {
+                    let next = p.wrapping_sub(1);
+                    if host.shared_mem.write_u32(args[0], next).is_ok() {
+                        Some(next)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            "InterlockedCompareExchange" => {
+                let prev = host.shared_mem.read_u32(args[0]).ok();
+                if let Some(p) = prev {
+                    if p == args[2] {
+                        if host.shared_mem.write_u32(args[0], args[1]).is_ok() {
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(p)
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(val) = fast_val {
+            let mut ctx = caller.as_context_mut();
+            let regs = ctx.data().regs();
+            let _ = regs[0].set(&mut ctx, Val::I32(val as i32));
+            let _ = regs[14].set(&mut ctx, Val::I32(return_addr as i32));
+            let new_esp = stack.wrapping_add(4 + api.stack_args * 4);
+            let _ = regs[4].set(&mut ctx, Val::I32(new_esp as i32));
+            host.calls_count.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
     }
 
     unsafe {
@@ -775,22 +1146,35 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
 
     // 1. Exception APIs (`RaiseException`, `RtlUnwind`).
     if api.exception {
-        return dispatch_exception(caller, &host, tid, api.id, &args);
+        return dispatch_exception(caller, &host, tid, api.id, args);
     }
 
     // 2. Scheduled blocking/yielding APIs (`Sleep`, `WaitFor*`, `EnterCriticalSection`, `ExitThread`).
     if api.schedule {
-        let value = dispatch_scheduled(caller, &host, tid, api.id, &args, &binding, return_addr)?;
-        return finish_call(caller, &host, tid, &mem, &binding, stack, return_addr, value);
+        let prof_t0 = host.profiler.is_enabled().then(Instant::now);
+        if api.name == "Sleep" && !args.is_empty() {
+            host.profiler.record_sleep(args[0]);
+        }
+        let (value, wait_ns) = dispatch_scheduled(caller, &host, tid, api.id, args, binding, stack, return_addr)?;
+        if let Some(t) = prof_t0 {
+            let total_ns = t.elapsed().as_nanos() as u64;
+            host.profiler.record_api(tid, &binding.label, total_ns.saturating_sub(wait_ns), wait_ns);
+        }
+        return finish_call(caller, &host, tid, &mem, binding, stack, return_addr, value);
     }
 
     // 3. Re-entrant callback APIs (`CreateWindowExA`, `DispatchMessageA`, `SendMessageA`, `_initterm`, `Enum*`, ...).
     if api.callback {
-        let value = dispatch_callback(caller, &host, tid, api.id, &args, &binding, return_addr)?;
-        return finish_call(caller, &host, tid, &mem, &binding, stack, return_addr, value);
+        let prof_t0 = host.profiler.is_enabled().then(Instant::now);
+        let value = dispatch_callback(caller, &host, tid, api.id, args, binding, return_addr)?;
+        if let Some(t) = prof_t0 {
+            host.profiler.record_api(tid, &binding.label, t.elapsed().as_nanos() as u64, 0);
+        }
+        return finish_call(caller, &host, tid, &mem, binding, stack, return_addr, value);
     }
 
     // 4. Ordinary synchronous Win32 / DirectDraw / Direct3D / DirectSound / File / Registry call.
+    let prof_t0 = host.profiler.is_enabled().then(Instant::now);
     let value = unsafe {
         let core = host.core_mut();
         if api.dll == "user32.dll" && api.name == "LoadCursorFromFileA" {
@@ -818,8 +1202,30 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
             }
             let out = core
                 .kernel
-                .call(&mut core.process, api.id, &args)
-                .map_err(|e| format_api_error(&binding, &args, return_addr, e))?;
+                .call(&mut core.process, api.id, args)
+                .map_err(|e| format_api_error(binding, args, return_addr, e))?;
+            if host.profiler.is_enabled()
+                && api.dll == "kernel32.dll"
+                && matches!(api.name, "CreateFileA" | "FindFirstFileA")
+                && args[0] != 0
+            {
+                if let Ok(raw) = core.process.read_c_string(args[0], 260) {
+                    let s = String::from_utf8_lossy(&raw);
+                    if s.to_ascii_lowercase().contains("userdata") {
+                        static UD_COUNT: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        let n = UD_COUNT.fetch_add(1, Ordering::Relaxed);
+                        if n < 15 {
+                            println!(
+                                "[trace] t={:.2}s tid={tid} {}({:?}) ret={return_addr:#010x}",
+                                host.start_instant.elapsed().as_secs_f64(),
+                                api.name,
+                                s
+                            );
+                        }
+                    }
+                }
+            }
             if api.dll == "user32.dll" {
                 match api.name {
                     "SetCursor" => host.cursor.set_cursor(args[0]),
@@ -830,8 +1236,11 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
             out
         }
     };
+    if let Some(t) = prof_t0 {
+        host.profiler.record_api(tid, &binding.label, t.elapsed().as_nanos() as u64, 0);
+    }
 
-    finish_call(caller, &host, tid, &mem, &binding, stack, return_addr, value)
+    finish_call(caller, &host, tid, &mem, binding, stack, return_addr, value)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -852,8 +1261,17 @@ fn finish_call(
         let _ = core.kernel.set_thread(tid);
 
         if api.storage {
-            if let Err(e) = core.storage.flush_files(&mut core.kernel) {
-                eprintln!("[storage] flush_files error on {}: {e}", binding.label);
+            match core.storage.flush_files(&mut core.kernel) {
+                Ok(n) if n > 0 => {
+                    if host.snapshot_saved.load(Ordering::Acquire) {
+                        host.dirty_since_snap.store(true, Ordering::Release);
+                        *host.last_write_instant.lock().unwrap() = Some(Instant::now());
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("[storage] flush_files error on {}: {e}", binding.label);
+                }
             }
         }
         if api.dll == "advapi32.dll" {
@@ -862,8 +1280,15 @@ fn finish_call(
             }
         }
         if api.dll == "ddraw.dll" && host.mailbox.should_accept_frame() {
+            let dd_t0 = host.profiler.is_enabled().then(Instant::now);
             if let Some(frame) = core.kernel.take_packed_frame() {
                 host.mailbox.publish(frame);
+                if host.loader_finished.load(Ordering::Acquire) {
+                    host.post_loader_frames.fetch_add(1, Ordering::Release);
+                }
+                if let Some(t) = dd_t0 {
+                    host.profiler.record_ddraw_frame(t.elapsed().as_nanos() as u64);
+                }
                 // When background worker threads are active (e.g. Sims 1 loading screen
                 // reading .far archives on a worker thread), yield immediately after
                 // presenting a frame so the loader thread gets CPU priority.
@@ -880,14 +1305,32 @@ fn finish_call(
             }
         }
         if api.wake {
-            host.service_host_locked(tid)?;
+            if api.name == "LeaveCriticalSection" {
+                // Fast-path: 99.99% of LeaveCriticalSection calls are uncontended.
+                // Only collect ready waits if any waiter actually became ready; avoid
+                // running full service_host_locked (audio/input/timers) 2.5M times!
+                let ready = core.kernel.take_ready_waits();
+                if !ready.is_empty() {
+                    let mut st = host.turn_lock.lock().unwrap();
+                    for rw in ready {
+                        st.completed_waits.insert(rw.token, rw.value);
+                    }
+                    host.turn_cv.notify_all();
+                }
+            } else {
+                host.service_host_locked(tid)?;
+            }
         }
     }
 
-    // Sync Wasmtime `Store` memory view if the Win32 call grew linear memory (`VirtualAlloc`/`HeapAlloc`).
-    host.shared_mem
-        .sync_store_memory(caller.as_context_mut(), mem)
-        .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+    // Sync Wasmtime `Store` memory view only if linear memory actually grew (`VirtualAlloc`/`HeapAlloc`).
+    let committed = host.shared_mem.committed_bytes();
+    if caller.data().synced_committed != committed {
+        host.shared_mem
+            .sync_store_memory(caller.as_context_mut(), mem)
+            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        caller.data_mut().synced_committed = committed;
+    }
 
     // Publish EAX, actual_return, and adjusted ESP (matching `web/runtime/dispatch.js:finish`).
     let mut ctx = caller.as_context_mut();
@@ -896,6 +1339,113 @@ fn finish_call(
     let _ = regs[14].set(&mut ctx, Val::I32(return_addr as i32)); // actual_return
     let new_esp = stack.wrapping_add(4 + api.stack_args * 4);
     let _ = regs[4].set(&mut ctx, Val::I32(new_esp as i32)); // esp
+
+    // Auto-capture warm-start snapshot:
+    // (A) Initial capture after cold boot once loader finishes + Neighborhood 1 renders >= 3 frames.
+    // (B) Post-save auto-refresh ~2.5s after a real house/family save (`save_journal.sms1` grew
+    //     beyond tiny `options.iff` writes), so subsequent launches never need to cold boot!
+    if tid == 1
+        && api.name == "PeekMessageA"
+        && host.snapshot_cfg.is_some()
+        && host.loader_finished.load(Ordering::Acquire)
+    {
+        let should_capture = if !host.snapshot_saved.load(Ordering::Acquire) {
+            host.post_loader_frames.load(Ordering::Acquire) >= 3
+        } else if host.dirty_since_snap.load(Ordering::Acquire) {
+            let settled = host
+                .last_write_instant
+                .lock()
+                .unwrap()
+                .map(|t| t.elapsed() >= Duration::from_millis(2500))
+                .unwrap_or(false);
+            if settled {
+                if let Some(cfg) = host.snapshot_cfg.as_ref() {
+                    let (prev_len, prev_crc) = *host.last_snap_journal.lock().unwrap();
+                    if journal_is_compatible(&cfg.save_dir, prev_len, prev_crc, 8_192) {
+                        // Only tiny options.iff write — no need to rewrite 134 MiB snapshot.
+                        host.dirty_since_snap.store(false, Ordering::Release);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if should_capture {
+            if let Some(cfg) = host.snapshot_cfg.as_ref() {
+                let is_refresh = host.snapshot_saved.load(Ordering::Acquire);
+                let main_regs = snapshot_regs_i32(&regs, &mut ctx);
+                let fpu_val = ctx
+                    .data()
+                    .fpu_control
+                    .and_then(|g| match g.get(&mut ctx) {
+                        Val::I32(v) => Some(v),
+                        _ => None,
+                    })
+                    .unwrap_or(0x027f);
+                let main_snap = ThreadSnapshot {
+                    thread_id: 1,
+                    teb: ctx.data().teb,
+                    stack_base: ctx.data().stack_base,
+                    regs: main_regs,
+                    fpu_control: fpu_val,
+                    resume_va: return_addr,
+                    pending_wait: None,
+                };
+                let mut threads = vec![main_snap];
+                {
+                    let st = host.turn_lock.lock().unwrap();
+                    for parked in st.parked_threads.values() {
+                        threads.push(parked.clone());
+                    }
+                }
+                unsafe {
+                    let core = host.core_mut();
+                    let _ = core.storage.flush_files(&mut core.kernel);
+                    let _ = core.storage.flush_registry(&mut core.kernel);
+                    let mono_ms = host.monotonic_ms_locked();
+                    match save_warm_snapshot(
+                        &cfg.path,
+                        &cfg.save_dir,
+                        &cfg.lang,
+                        host.metadata.entry,
+                        host.metadata.func_count,
+                        mono_ms,
+                        threads,
+                        host.cursor.export_snapshot(),
+                        &host.shared_mem,
+                        &core.process,
+                        &core.kernel,
+                    ) {
+                        Ok(()) => {
+                            let new_stamp = save_journal_stamp(&cfg.save_dir);
+                            *host.last_snap_journal.lock().unwrap() = new_stamp;
+                            host.snapshot_saved.store(true, Ordering::Release);
+                            host.dirty_since_snap.store(false, Ordering::Release);
+                            if is_refresh {
+                                println!(
+                                    "[snapshot] auto-refreshed after save (journal={}B:{:#x})",
+                                    new_stamp.0, new_stamp.1
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[snapshot] save failed: {e:?}");
+                            host.snapshot_saved.store(true, Ordering::Release);
+                            host.dirty_since_snap.store(false, Ordering::Release);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let calls = host.calls_count.fetch_add(1, Ordering::Relaxed) + 1;
     if calls <= 20 || calls % 250_000 == 0 {
@@ -919,8 +1469,9 @@ fn dispatch_scheduled(
     api_id: u32,
     args: &[u32],
     binding: &Binding,
+    stack: u32,
     return_addr: u32,
-) -> wasmtime::Result<u32> {
+) -> wasmtime::Result<(u32, u64)> {
     let outcome = unsafe {
         let now_ms = host.monotonic_ms_locked();
         let core = host.core_mut();
@@ -930,9 +1481,40 @@ fn dispatch_scheduled(
     };
 
     match outcome {
-        ScheduleOutcome::Return { value } => Ok(value),
+        ScheduleOutcome::Return { value } => Ok((value, 0)),
         ScheduleOutcome::Exit { code } => Err(wasmtime::Error::new(GuestThreadExit(code))),
         ScheduleOutcome::Wait { token, deadline_ms } => {
+            // Record parked thread snapshot for warm-start capture while sleeping.
+            if tid > 1 && host.snapshot_cfg.is_some() {
+                let mut ctx = caller.as_context_mut();
+                let regs_handles = ctx.data().regs();
+                let regs = snapshot_regs_i32(&regs_handles, &mut ctx);
+                let fpu_val = ctx
+                    .data()
+                    .fpu_control
+                    .and_then(|g| match g.get(&mut ctx) {
+                        Val::I32(v) => Some(v),
+                        _ => None,
+                    })
+                    .unwrap_or(0x027f);
+                let snap = ThreadSnapshot {
+                    thread_id: tid,
+                    teb: ctx.data().teb,
+                    stack_base: ctx.data().stack_base,
+                    regs,
+                    fpu_control: fpu_val,
+                    resume_va: return_addr,
+                    pending_wait: Some(PendingWaitSnapshot {
+                        token,
+                        deadline_ms,
+                        stack,
+                        stack_args: binding.api.map(|a| a.stack_args).unwrap_or(0),
+                    }),
+                };
+                host.turn_lock.lock().unwrap().parked_threads.insert(tid, snap);
+            }
+
+            let mut total_wait_ns: u64 = 0;
             loop {
                 host.check_abort()?;
                 unsafe {
@@ -943,7 +1525,8 @@ fn dispatch_scheduled(
                 {
                     let mut st = host.turn_lock.lock().unwrap();
                     if let Some(val) = st.completed_waits.remove(&token) {
-                        return Ok(val);
+                        st.parked_threads.remove(&tid);
+                        return Ok((val, total_wait_ns));
                     }
                     // Release turn while sleeping so other threads can run.
                     if st.active_thread == Some(tid) {
@@ -953,7 +1536,8 @@ fn dispatch_scheduled(
 
                     let wait_dur = match deadline_ms {
                         Some(dl) => {
-                            let now = host.start_instant.elapsed().as_secs_f64() * 1000.0;
+                            let now = host.mono_offset_ms
+                                + host.start_instant.elapsed().as_secs_f64() * 1000.0;
                             let rem = (dl - now).max(0.0);
                             Duration::from_secs_f64((rem / 1000.0).min(WAIT_POLL_MS as f64 / 1000.0))
                         }
@@ -961,12 +1545,15 @@ fn dispatch_scheduled(
                     };
 
                     if !wait_dur.is_zero() {
+                        let w_t0 = Instant::now();
                         let _ = host.turn_cv.wait_timeout(st, wait_dur).unwrap();
+                        total_wait_ns += w_t0.elapsed().as_nanos() as u64;
                     }
                 }
 
                 // Re-acquire turn to re-check wait completion & advance timers.
                 if let Err(abort_err) = host.acquire_turn(tid) {
+                    host.turn_lock.lock().unwrap().parked_threads.remove(&tid);
                     if host.acquire_turn(tid).is_ok() {
                         unsafe {
                             host.core_mut().kernel.cancel_wait(token);

@@ -13,29 +13,25 @@ description: >-
 
 ## 1. Docker `rust:*-slim` Invocation & Persistent Cache
 - **Never** use `bash -lc` inside `rust:*-slim` (resets `PATH`, causing `cargo: command not found`). Always use `bash -c` with `export PATH="/usr/local/cargo/bin:$PATH"`.
-- **Never** point `CARGO_HOME` away from `/usr/local/cargo` or `rustup` proxies fail (`rustup is not installed at ...`). Persist caches cleanly via a Docker volume (`-v <vol>:/cargo-cache`):
+- **Prefer env-var cache redirection** via a Docker volume (`-v <vol>:/cargo-cache`) instead of `rm -rf` + symlinking `/usr/local/cargo` (avoids circular symlink / `os error 17` accidents):
   ```bash
-  export PATH="/usr/local/cargo/bin:$PATH"
-  export RUSTUP_HOME=/cargo-cache/rustup
-  export CARGO_TARGET_DIR=/cargo-cache/target
-  mkdir -p /cargo-cache/registry /cargo-cache/git
-  rm -rf /usr/local/cargo/registry /usr/local/cargo/git
-  ln -s /cargo-cache/registry /usr/local/cargo/registry
-  ln -s /cargo-cache/git /usr/local/cargo/git
+  # Pass as docker -e flags (keep /usr/local/cargo/bin in PATH):
+  -e CARGO_HOME=/cargo-cache/cargo -e RUSTUP_HOME=/cargo-cache/rustup -e CARGO_TARGET_DIR=/cargo-cache/target
   ```
+  (If using a pre-baked toolchain inside `/usr/local/rustup`, keep `RUSTUP_HOME=/usr/local/rustup` so `rustup` proxies stay intact.)
 - Base ARM64 cross-compile Docker images on Debian 12 Bookworm (`rust:1.88-slim`, glibc 2.36 <= playOS Debian 13 Trixie glibc 2.41) with `gcc-aarch64-linux-gnu` + `libc6-dev-arm64-cross` + `binutils-aarch64-linux-gnu`.
 
 ## 2. Large Game WASM -> ARM64 AOT (Wasmtime 51 Feature Parity)
 - **Avoid `wasm2c`** on statically translated PC game binaries (`>10 MiB` / `>10k` functions): it explodes into `>675 MiB` of C source.
 - **Cross-compile via Wasmtime AOT**:
   1. Validate: `wasm-validate guest.wasm`.
-  2. Compile: `wasmtime compile --target aarch64-unknown-linux-gnu -O opt-level=2 guest.wasm -o guest.aarch64.cwasm` (add `-C address-map=n` in release builds to shed ~23 MiB of `.wasmtime.addrmap`).
+  2. Compile: `wasmtime compile --target aarch64-unknown-linux-gnu -O opt-level=2 guest.wasm -o guest.aarch64.cwasm` (or in-process via `Config::cranelift_opt_level(OptLevel::Speed)` + `generate_address_map(false)` to shed ~23.5 MiB of `.wasmtime.addrmap`, e.g. `137 MiB -> 113.5 MiB`). **Never use `OptLevel::SpeedAndSize` (`-Os`)** — empirical benchmarks show translated x86→WASM runs **~1.5× slower** under `-Os`.
   3. Verify ARMv8.0-A Cortex-A35 safety via `readelf -x .wasmtime.engine guest.aarch64.cwasm` (`has_lse=0`, `use_bti=0`, `has_pauth=0`).
-  4. **Critical `Cargo.toml` feature parity (no Cranelift!)**: Default `wasmtime 51 compile` CLI embeds GC (`gc-copying`), `threads`, `component-model-async` (`concurrency_support`), and `stack-switching` in `.wasmtime.engine`. Using only `["runtime", "std"]` fails `Module::deserialize_file`. Pin the exact major version with all runtime-side features while excluding `cranelift`:
+  4. **Critical `Cargo.toml` feature parity (no Cranelift!)**: Default `wasmtime 51 compile` CLI embeds GC (`gc-copying`), `threads`, `component-model-async` (`concurrency_support`), and `stack-switching` in `.wasmtime.engine`. Using only `["runtime", "std"]` fails `Module::deserialize_file`. Pin the exact major version with all runtime-side features while excluding `cranelift` (and add `wasmtime/all-arch` to the host-only `jit` feature so the host binary can cross-AOT `aarch64-unknown-linux-gnu` directly):
      ```toml
      [features]
      default = []
-     jit = ["wasmtime/cranelift"]
+     jit = ["wasmtime/cranelift", "wasmtime/all-arch"]
 
      [dependencies]
      wasmtime = { version = "51", default-features = false, features = [
@@ -76,3 +72,13 @@ description: >-
 - **60 FPS Screen-Pixel 1:1 GLES2 overlay**:
   - Skip redundant `glTexSubImage2D` uploads when `frame.seq == last_uploaded_seq` and use non-blocking `try_take_frame()` in the VSync loop so analog cursor movement stays at 60 FPS even when the guest renders at 5–7 FPS.
   - Render the cursor at **Screen-Pixel 1:1** (`sprite_px * scale` snapped with `.round()` on the `640×480` screen, `GL_NEAREST`, alpha-blended via `GL_SRC_ALPHA / GL_ONE_MINUS_SRC_ALPHA`, mapped through `uv_rect`) so edges stay razor-sharp in both `0.8×` fit and `1:1` zoom modes.
+
+## 8. Boot Profiling, Read-Only `mmap` I/O & Warm-Start Snapshots (x86_64 <-> ARM64)
+- **Profile before tuning**: Sample `env.blockTrace(guest_va)` + per-API exec/wait + `FdPool` I/O counts (`--profile-boot`) to isolate real bottlenecks.
+- **Avoid read amplification on `.far`/`.iff` random seeks**: Do NOT use large user-space read-ahead blocks (e.g. `128 KiB`) for tiny ~222 B random archive header reads. Use read-only `libc::mmap(PROT_READ, MAP_PRIVATE)` (`MMAP_POOL_CAPACITY = 96..128`) + stack-buffered zero-copy `ReadFile` (`<= 4 KiB`) + persistent VFS index cache (`vfs_index_v1.json`) + `BTreeMap::range` for `FindFirstFileA`.
+- **Zero-allocation Win32 dispatch**: Use stack `[u32; 16]` args, borrow `&Binding`, lazy-sync `SharedGuestMemory` via `committed_bytes()`, inline `Interlocked*`, and skip full `service_host_locked` on uncontended `LeaveCriticalSection`.
+- **Architecture-independent Warm-Start Snapshot**:
+  - Guest 32-bit RAM, 16 Wasm register globals, `fpuControl`, and `sims_runtime::{Process, Kernel}` are identical across x86_64 and ARM64.
+  - Resume mid-function without Wasm stack serialization via `RESUME_NEXT` + compact `sims_guest.blocks.bin` (`blocksByFunc`) + `runAt` loop; store coalesced non-zero 4 KiB RAM runs for direct sequential restore (~4.5s total boot on R36H vs ~235s cold boot).
+  - Re-link `Display`, `Events`, `Registry`, `Files` lazy readers, and `CursorState` handles on restore; carry `mono_offset_ms` so Win32/audio clocks stay monotonic.
+  - **In-game Exit `options.iff` trap**: `Sims.exe` appends ~3.6 KiB `UserData/options.iff` to `save_journal.sms1` on exit. Validate journal compatibility via append-only prefix CRC32 (tolerating `<= 8–16 KiB` tails) and auto-refresh the snapshot ~2.5s after real house saves at a clean `PeekMessageA` boundary.

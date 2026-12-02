@@ -31,14 +31,36 @@ impl Kernel {
         if !terminated && args[3] > MAX_UNITS {
             return Err(Error::InvalidRange);
         }
-        let mut output = Vec::new();
+        let uppercase = args[1] == 0x200;
+        // Fast stack-buffered path for short fixed-length calls (e.g. CRT single-char/short-string tolower/toupper).
+        if !terminated && args[3] <= 128 {
+            let count = args[3] as usize;
+            let byte_len = count * 2;
+            let mut buf = [0u8; 256];
+            process.read(args[2], &mut buf[..byte_len])?;
+            for chunk in buf[..byte_len].chunks_exact_mut(2) {
+                let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let mapped = case(unit, uppercase)?.to_le_bytes();
+                chunk[0] = mapped[0];
+                chunk[1] = mapped[1];
+            }
+            if args[5] == 0 {
+                return Ok(count as u32);
+            }
+            if args[4] == 0 || (args[5] as usize) < count {
+                return Ok(self.fail(122));
+            }
+            process.write(args[4], &buf[..byte_len])?;
+            return Ok(count as u32);
+        }
+        let mut output = Vec::with_capacity(if terminated { 64 } else { args[3] as usize * 2 });
         let mut ended = !terminated;
         for index in 0..if terminated { MAX_UNITS } else { args[3] } {
             let address = args[2].checked_add(index * 2).ok_or(Error::InvalidRange)?;
             let mut bytes = [0; 2];
             process.read(address, &mut bytes)?;
             let unit = u16::from_le_bytes(bytes);
-            output.extend(case(unit, args[1] == 0x200)?.to_le_bytes());
+            output.extend(case(unit, uppercase)?.to_le_bytes());
             if terminated && unit == 0 {
                 ended = true;
                 break;

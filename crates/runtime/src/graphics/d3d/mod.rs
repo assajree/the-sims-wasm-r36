@@ -17,7 +17,7 @@ mod viewport;
 use super::*;
 use resources::{Light, Material};
 use viewport::Viewport;
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Interface {
     Parent1,
     Parent3,
@@ -30,7 +30,7 @@ pub(super) enum Interface {
     Texture1,
     Texture2,
 }
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(super) struct State {
     parents: BTreeMap<u32, u32>,
     devices: BTreeMap<u32, device::Device>,

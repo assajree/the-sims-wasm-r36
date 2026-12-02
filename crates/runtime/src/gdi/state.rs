@@ -1,18 +1,19 @@
 //! Logical text/background attributes retained by each DC for future drawing.
 use super::Gdi;
-#[derive(Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
 #[repr(u32)]
 pub(super) enum BackgroundMode {
     Transparent = 1,
     Opaque = 2,
 }
-#[derive(Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
 pub(super) struct ColorRef(u32);
 /// COLORREF is retained verbatim, including palette-index/RGB tags, until realization.
 impl ColorRef {
     pub const BLACK: Self = Self(0);
     pub const WHITE: Self = Self(0x00ff_ffff);
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum ColorAttribute {
     Background,
     Text,

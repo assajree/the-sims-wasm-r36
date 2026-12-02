@@ -16,27 +16,66 @@ impl Files {
                 }
                 let mask = pattern.rsplit('/').next().unwrap_or("");
                 let mut entries = Vec::new();
-                for (path, node) in &self.entries {
-                    let name = path.rsplit('/').next().unwrap_or("");
-                    if paths::parent(path) == parent && paths::wildcard(mask, name) {
-                        entries.push(Entry {
-                            name: self.names.get(path).cloned().unwrap_or_else(|| name.into()),
-                            size: node.borrow().size(),
-                            directory: false,
-                        });
+                if parent.is_empty() {
+                    for (path, node) in &self.entries {
+                        if !path.contains('/') && paths::wildcard(mask, path) {
+                            entries.push(Entry {
+                                name: self
+                                    .names
+                                    .get(path)
+                                    .cloned()
+                                    .unwrap_or_else(|| path.clone()),
+                                size: node.borrow().size(),
+                                directory: false,
+                            });
+                        }
                     }
-                }
-                for path in &self.directories {
-                    let name = path.rsplit('/').next().unwrap_or("");
-                    if !path.is_empty()
-                        && paths::parent(path) == parent
-                        && paths::wildcard(mask, name)
-                    {
-                        entries.push(Entry {
-                            name: self.names.get(path).cloned().unwrap_or_else(|| name.into()),
-                            size: 0,
-                            directory: true,
-                        });
+                    for path in &self.directories {
+                        if !path.is_empty() && !path.contains('/') && paths::wildcard(mask, path) {
+                            entries.push(Entry {
+                                name: self
+                                    .names
+                                    .get(path)
+                                    .cloned()
+                                    .unwrap_or_else(|| path.clone()),
+                                size: 0,
+                                directory: true,
+                            });
+                        }
+                    }
+                } else {
+                    let prefix = format!("{parent}/");
+                    for (path, node) in self.entries.range(prefix.clone()..) {
+                        let Some(rest) = path.strip_prefix(&prefix) else {
+                            break;
+                        };
+                        if !rest.contains('/') && paths::wildcard(mask, rest) {
+                            entries.push(Entry {
+                                name: self
+                                    .names
+                                    .get(path)
+                                    .cloned()
+                                    .unwrap_or_else(|| rest.into()),
+                                size: node.borrow().size(),
+                                directory: false,
+                            });
+                        }
+                    }
+                    for path in self.directories.range(prefix.clone()..) {
+                        let Some(rest) = path.strip_prefix(&prefix) else {
+                            break;
+                        };
+                        if !rest.contains('/') && paths::wildcard(mask, rest) {
+                            entries.push(Entry {
+                                name: self
+                                    .names
+                                    .get(path)
+                                    .cloned()
+                                    .unwrap_or_else(|| rest.into()),
+                                size: 0,
+                                directory: true,
+                            });
+                        }
                     }
                 }
                 entries.sort_by_key(|entry| entry.name.to_lowercase());

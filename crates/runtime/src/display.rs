@@ -1,4 +1,5 @@
 //! One virtual display per process, shared by USER32 and DirectDraw.
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{cell::Cell, rc::Rc};
 pub(crate) type Mode = (u32, u32, u32);
 pub(crate) const DEFAULT_MODE: Mode = (800, 600, 16);
@@ -16,5 +17,16 @@ impl Display {
     }
     pub fn set_mode(&self, mode: Mode) {
         self.0.set(mode);
+    }
+}
+impl Serialize for Display {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.get().serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for Display {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mode = Mode::deserialize(d)?;
+        Ok(Self(Rc::new(Cell::new(mode))))
     }
 }

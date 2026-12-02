@@ -1,6 +1,6 @@
 //! Stock object identities and Win32 logical metadata; no font rasterization claims.
 use super::Gdi;
-#[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(super) enum Object {
     Bitmap(super::bitmap::Bitmap),
     Font,

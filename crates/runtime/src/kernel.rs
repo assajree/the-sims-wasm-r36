@@ -31,18 +31,78 @@ use manifest::Call;
 pub use manifest::{manifest, manifest_json, resolve, Api};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Thread {
     apartment: Option<com::Apartment>,
     priority: i32,
     error: u32,
     tls: BTreeMap<u32, u32>,
 }
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct CriticalSection {
     owner: Option<u32>,
     depth: u32,
     queue: std::collections::VecDeque<(u32, u32)>,
+}
+
+#[derive(serde::Serialize)]
+pub struct KernelSnapshotRef<'a> {
+    exceptions: &'a exceptions::Exceptions,
+    wall_time: Option<i64>,
+    executions: &'a scheduling::Executions,
+    media: &'a crate::media::Media,
+    directshow: &'a directshow::DirectShow,
+    audio: &'a crate::audio::Audio,
+    images: &'a images::Images,
+    events: &'a events::Events,
+    clock: &'a timing::Clock,
+    graphics: &'a crate::graphics::Graphics,
+    user: &'a crate::user::User,
+    callbacks: &'a crate::callbacks::Callbacks,
+    callback_owners: &'a BTreeMap<u32, u32>,
+    registry: &'a crate::registry::Registry,
+    files: crate::files::FilesSnapshot,
+    modules: &'a crate::modules::ModuleCatalog,
+    thread_id: u32,
+    threads: &'a BTreeMap<u32, Thread>,
+    tls_slots: &'a BTreeSet<u32>,
+    heaps: &'a BTreeSet<u32>,
+    locks: &'a BTreeMap<u32, CriticalSection>,
+    environment: &'a BTreeSet<u32>,
+    command_line: Option<u32>,
+    locale_name: Option<u32>,
+    error_mode: u32,
+    unhandled_exception_filter: u32,
+}
+
+#[derive(serde::Deserialize)]
+pub struct KernelSnapshot {
+    exceptions: exceptions::Exceptions,
+    wall_time: Option<i64>,
+    executions: scheduling::Executions,
+    media: crate::media::Media,
+    directshow: directshow::DirectShow,
+    audio: crate::audio::Audio,
+    images: images::Images,
+    events: events::Events,
+    clock: timing::Clock,
+    graphics: crate::graphics::Graphics,
+    user: crate::user::User,
+    callbacks: crate::callbacks::Callbacks,
+    callback_owners: BTreeMap<u32, u32>,
+    registry: crate::registry::Registry,
+    files: crate::files::FilesSnapshot,
+    modules: crate::modules::ModuleCatalog,
+    thread_id: u32,
+    threads: BTreeMap<u32, Thread>,
+    tls_slots: BTreeSet<u32>,
+    heaps: BTreeSet<u32>,
+    locks: BTreeMap<u32, CriticalSection>,
+    environment: BTreeSet<u32>,
+    command_line: Option<u32>,
+    locale_name: Option<u32>,
+    error_mode: u32,
+    unhandled_exception_filter: u32,
 }
 
 pub struct Kernel {
@@ -157,6 +217,78 @@ impl Kernel {
         reader: std::rc::Rc<crate::files::FileReader>,
     ) -> Result<()> {
         self.files.add_file_source(path, size, reader)
+    }
+
+    pub fn add_file_reader_into(
+        &mut self,
+        path: &str,
+        size: u64,
+        reader: std::rc::Rc<crate::files::FileReaderInto>,
+    ) -> Result<()> {
+        self.files.add_file_source_into(path, size, reader)
+    }
+
+    pub fn snapshot_ref(&self) -> KernelSnapshotRef<'_> {
+        KernelSnapshotRef {
+            exceptions: &self.exceptions,
+            wall_time: self.wall_time,
+            executions: &self.executions,
+            media: &self.media,
+            directshow: &self.directshow,
+            audio: &self.audio,
+            images: &self.images,
+            events: &self.events,
+            clock: &self.clock,
+            graphics: &self.graphics,
+            user: &self.user,
+            callbacks: &self.callbacks,
+            callback_owners: &self.callback_owners,
+            registry: &self.registry,
+            files: self.files.export_snapshot(),
+            modules: &self.modules,
+            thread_id: self.thread_id,
+            threads: &self.threads,
+            tls_slots: &self.tls_slots,
+            heaps: &self.heaps,
+            locks: &self.locks,
+            environment: &self.environment,
+            command_line: self.command_line,
+            locale_name: self.locale_name,
+            error_mode: self.error_mode,
+            unhandled_exception_filter: self.unhandled_exception_filter,
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snap: KernelSnapshot) -> Result<()> {
+        self.exceptions = snap.exceptions;
+        self.wall_time = snap.wall_time;
+        self.executions = snap.executions;
+        self.media = snap.media;
+        self.directshow = snap.directshow;
+        self.audio = snap.audio;
+        self.images = snap.images;
+        self.events = snap.events;
+        self.clock = snap.clock;
+        self.graphics = snap.graphics;
+        let shared_display = self.graphics.display_handle();
+        self.user = snap.user;
+        self.user.set_display(shared_display);
+        self.callbacks = snap.callbacks;
+        self.callback_owners = snap.callback_owners;
+        self.registry = snap.registry;
+        self.files.restore_snapshot(snap.files)?;
+        self.modules = snap.modules;
+        self.thread_id = snap.thread_id;
+        self.threads = snap.threads;
+        self.tls_slots = snap.tls_slots;
+        self.heaps = snap.heaps;
+        self.locks = snap.locks;
+        self.environment = snap.environment;
+        self.command_line = snap.command_line;
+        self.locale_name = snap.locale_name;
+        self.error_mode = snap.error_mode;
+        self.unhandled_exception_filter = snap.unhandled_exception_filter;
+        Ok(())
     }
 
     pub fn import_registry(&mut self, json: &str) -> Result<()> {

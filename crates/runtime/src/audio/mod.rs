@@ -17,7 +17,7 @@ use crate::{Error, GuestMemory, Process, Result};
 use buffer::Buffer;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct PcmFormat {
     pub channels: u32,
     pub rate: u32,
@@ -30,7 +30,7 @@ pub struct StereoBlock {
     pub right: Vec<f32>,
 }
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct Audio {
     adapter: com::Adapter,
     buffers: BTreeMap<u32, Buffer>,

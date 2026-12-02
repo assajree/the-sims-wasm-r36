@@ -51,11 +51,12 @@ trap restore_clocks EXIT
 sync
 echo 3 | $SUDO tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
 
-# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE, SIMS_CURSOR_SCALE)
+# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE, SIMS_CURSOR_SCALE, SIMS_SPLASH_SECONDS)
 SIMS_LANG="USEnglish"
 SIMS_FILTER="linear"
 SIMS_AUDIO_RATE="44100"
 SIMS_CURSOR_SCALE="1.0"
+SIMS_SPLASH_SECONDS="30"
 if [ -f "$GAMEDIR/sims1.cfg" ]; then
     # shellcheck disable=SC1091
     source "$GAMEDIR/sims1.cfg"
@@ -67,6 +68,8 @@ echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"
     --save-dir "$SAVE_DIR" \
     --guest "$GAMEDIR/sims_guest.aarch64.cwasm" \
     --metadata "$GAMEDIR/sims_guest.meta.json" \
+    --snapshot "$SAVE_DIR/warmboot_v1.snap" \
+    --splash-seconds "$SIMS_SPLASH_SECONDS" \
     --lang "$SIMS_LANG" \
     --filter "$SIMS_FILTER" \
     --audio-rate "$SIMS_AUDIO_RATE" \

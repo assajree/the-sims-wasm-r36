@@ -9,15 +9,17 @@ description = "Native Linux / R36H ARM64 host for The Sims 1 (Complete Collectio
 [features]
 # Default: AOT runtime-only (tiny binary, no Cranelift — ideal for R36H ARM64).
 default = []
-# Enable JIT compilation for fast x86_64 PC/WSL development without waiting for AOT.
-jit = ["wasmtime/cranelift"]
+# Enable JIT/AOT cross-compilation for PC/WSL development without waiting for external wasmtime CLI.
+jit = ["wasmtime/cranelift", "wasmtime/all-arch"]
 
 [dependencies]
 anyhow = "1"
 base64 = "0.23.1"
 clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
 libc = "0.2"
 png = "0.17"
+postcard = { version = "1", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sims-compiler = { path = "../compiler" }

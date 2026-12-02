@@ -29,15 +29,17 @@ fn guid<M: GuestMemory>(p: &Process<M>, address: u32) -> Result<[u8; 16]> {
 fn put<M: GuestMemory>(p: &mut Process<M>, address: u32, value: u32) -> Result<()> {
     p.write(address, &value.to_le_bytes())
 }
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct DirectShow {
     graphs: BTreeMap<u32, Graph>,
     objects: BTreeMap<u32, (u32, usize)>,
     tables: [u32; 5],
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Graph {
     interfaces: [u32; 5],
     references: u32,
+    #[serde(skip)]
     stream: Option<MusicStream>,
     state: u32,
     volume: i32,

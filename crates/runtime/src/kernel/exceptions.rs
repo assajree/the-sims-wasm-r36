@@ -20,10 +20,12 @@ pub enum ExceptionAction {
         registers: [u32; 16],
     },
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Mode {
     Search { flags: u32 },
     Unwind { target: u32, value: u32 },
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Pending {
     owner: u32,
     workspace: Workspace,
@@ -32,7 +34,7 @@ struct Pending {
     visited: BTreeSet<u32>,
     mode: Mode,
 }
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(super) struct Exceptions {
     next: u32,
     pending: BTreeMap<u32, Pending>,

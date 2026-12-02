@@ -1,6 +1,6 @@
 //! Original 16-slot deadline table; advance before callbacks so reentry and cancellation are safe.
 use super::*;
-#[derive(Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
 struct Timer {
     id: u32,
     delay: u32,
@@ -9,6 +9,7 @@ struct Timer {
     flags: u32,
     next: u32,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Timers {
     slots: [Option<Timer>; 16],
     next_id: u32,

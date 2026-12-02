@@ -9,19 +9,19 @@ const FRAMECHANGED: u32 = 0x20;
 const NOSENDCHANGING: u32 = 0x400;
 const IMMUTABLE_FLAGS: u32 = NOACTIVATE | 0x200;
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(super) struct Positions {
     active: BTreeMap<u32, Position>,
     free: Vec<u32>,
 }
-#[derive(Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
 struct Position {
     hwnd: u32,
     flags: u32,
     old: [u32; 4],
     prepared: [u32; 7],
 }
-#[derive(Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
 pub(crate) enum Stage {
     Changing,
     Calculated,

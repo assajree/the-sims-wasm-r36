@@ -1,6 +1,6 @@
 //! Playback state ported from the original DirectSound runtime.
 use super::PcmFormat as Format;
-#[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(super) struct Buffer {
     pub(super) address: u32,
     pub(super) bytes: u32,

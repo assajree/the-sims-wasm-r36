@@ -8,6 +8,7 @@ use crate::display::Mode;
 pub(crate) use state::ColorAttribute;
 use std::collections::BTreeMap;
 const MAX_CONTEXTS: usize = 4096;
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Context {
     compatible: bool,
     selected: u32,
@@ -21,7 +22,7 @@ struct Context {
     background_color: state::ColorRef,
     text_color: state::ColorRef,
 }
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Gdi {
     contexts: BTreeMap<u32, Context>,
     objects: BTreeMap<u32, objects::Object>,

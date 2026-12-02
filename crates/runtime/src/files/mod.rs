@@ -28,9 +28,11 @@ struct Node {
     overlay: Option<Vec<u8>>,
 }
 pub(crate) type FileReader = dyn Fn(u64, usize) -> Result<Vec<u8>>;
+pub(crate) type FileReaderInto = dyn Fn(u64, &mut [u8]) -> Result<()>;
 struct FileSource {
     size: u64,
-    read: Rc<FileReader>,
+    read: Option<Rc<FileReader>>,
+    read_into: Option<Rc<FileReaderInto>>,
 }
 impl Node {
     fn size(&self) -> u64 {
@@ -42,6 +44,33 @@ impl Node {
             },
             |bytes| bytes.len() as u64,
         )
+    }
+    fn read_into_slice(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        let offset = offset.min(self.size());
+        let length = dst.len().min((self.size() - offset) as usize);
+        if length == 0 {
+            return Ok(0);
+        }
+        if let Some(bytes) = &self.overlay {
+            dst[..length].copy_from_slice(&bytes[offset as usize..offset as usize + length]);
+            return Ok(length);
+        }
+        if let Some(source) = &self.source {
+            if let Some(read_into) = &source.read_into {
+                (read_into)(offset, &mut dst[..length])?;
+                return Ok(length);
+            }
+            if let Some(read) = &source.read {
+                let bytes = (read)(offset, length)?;
+                if bytes.len() != length {
+                    return Err(Error::Host("short read from selected game file".into()));
+                }
+                dst[..length].copy_from_slice(&bytes);
+                return Ok(length);
+            }
+        }
+        dst[..length].copy_from_slice(&self.original[offset as usize..offset as usize + length]);
+        Ok(length)
     }
     fn read(&self, offset: u64, length: usize) -> Result<Cow<'_, [u8]>> {
         let offset = offset.min(self.size());
@@ -55,11 +84,18 @@ impl Node {
             ));
         }
         if let Some(source) = &self.source {
-            let bytes = (source.read)(offset, length)?;
-            if bytes.len() != length {
-                return Err(Error::Host("short read from selected game file".into()));
+            if let Some(read_into) = &source.read_into {
+                let mut bytes = vec![0u8; length];
+                (read_into)(offset, &mut bytes)?;
+                return Ok(Cow::Owned(bytes));
             }
-            return Ok(Cow::Owned(bytes));
+            if let Some(read) = &source.read {
+                let bytes = (read)(offset, length)?;
+                if bytes.len() != length {
+                    return Err(Error::Host("short read from selected game file".into()));
+                }
+                return Ok(Cow::Owned(bytes));
+            }
         }
         Ok(Cow::Borrowed(
             &self.original[offset as usize..offset as usize + length],
@@ -82,15 +118,27 @@ struct Handle {
     readable: bool,
     writable: bool,
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Entry {
     name: String,
     size: u64,
     directory: bool,
 }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Search {
     entries: Vec<Entry>,
     position: usize,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FilesSnapshot {
+    cwd: String,
+    next_handle: u32,
+    searches: BTreeMap<u32, Search>,
+    handles: Vec<(u32, String, u64, bool, bool)>,
+    overlays: BTreeMap<String, Vec<u8>>,
+    created_dirs: BTreeSet<String>,
+    names: BTreeMap<String, String>,
+    journal: Vec<u8>,
 }
 
 pub(crate) struct Files {
@@ -137,7 +185,102 @@ impl Files {
         }
         self.add_file(path, &[])?;
         let path = paths::normalize("", path);
-        self.entries[&path].borrow_mut().source = Some(Rc::new(FileSource { size, read }));
+        self.entries[&path].borrow_mut().source = Some(Rc::new(FileSource {
+            size,
+            read: Some(read),
+            read_into: None,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn add_file_source_into(
+        &mut self,
+        path: &str,
+        size: u64,
+        read_into: Rc<FileReaderInto>,
+    ) -> Result<()> {
+        if size > u64::from(u32::MAX) {
+            return Err(Error::InvalidRange);
+        }
+        self.add_file(path, &[])?;
+        let path = paths::normalize("", path);
+        self.entries[&path].borrow_mut().source = Some(Rc::new(FileSource {
+            size,
+            read: None,
+            read_into: Some(read_into),
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn export_snapshot(&self) -> FilesSnapshot {
+        let mut overlays = BTreeMap::new();
+        for (path, node) in &self.entries {
+            let n = node.borrow();
+            if let Some(ov) = &n.overlay {
+                overlays.insert(path.clone(), ov.clone());
+            } else if n.source.is_none() && !n.original.is_empty() {
+                // Keep small in-memory files (e.g. cropped splash) only if not already mounted.
+            }
+        }
+        let handles = self
+            .handles
+            .iter()
+            .map(|(&id, h)| (id, h.path.clone(), h.position, h.readable, h.writable))
+            .collect();
+        FilesSnapshot {
+            cwd: self.cwd.clone(),
+            next_handle: self.next_handle,
+            searches: self.searches.clone(),
+            handles,
+            overlays,
+            created_dirs: self.directories.clone(),
+            names: self.names.clone(),
+            journal: self.journal.clone(),
+        }
+    }
+
+    /// Restore dynamic file state (`handles`, `overlays`, `cwd`, `searches`) onto an
+    /// already-mounted read-only VFS (preserving all lazy `FileReaderInto` closures).
+    pub(crate) fn restore_snapshot(&mut self, snap: FilesSnapshot) -> Result<()> {
+        self.cwd = snap.cwd;
+        self.next_handle = snap.next_handle;
+        self.searches = snap.searches;
+        self.journal = snap.journal;
+        for dir in snap.created_dirs {
+            self.directories.insert(dir);
+        }
+        for (k, v) in snap.names {
+            self.names.entry(k).or_insert(v);
+        }
+        for (path, bytes) in snap.overlays {
+            if let Some(node) = self.entries.get(&path) {
+                node.borrow_mut().overlay = Some(bytes);
+            } else {
+                self.entries.insert(
+                    path,
+                    Rc::new(RefCell::new(Node {
+                        original: Arc::from([]),
+                        source: None,
+                        overlay: Some(bytes),
+                    })),
+                );
+            }
+        }
+        self.handles.clear();
+        for (id, path, position, readable, writable) in snap.handles {
+            if let Some(node) = self.entries.get(&path) {
+                self.handles.insert(
+                    id,
+                    Handle {
+                        path,
+                        node: Rc::clone(node),
+                        position,
+                        readable,
+                        writable,
+                    },
+                );
+            }
+        }
         Ok(())
     }
 

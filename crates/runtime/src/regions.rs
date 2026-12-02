@@ -2,7 +2,7 @@
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionKind {
     Protected,
     ReadOnly,
@@ -11,7 +11,7 @@ pub enum RegionKind {
     Virtual,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
     pub address: u32,
     pub size: u32,
@@ -24,7 +24,7 @@ impl Region {
     }
 }
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Regions(BTreeMap<u32, Region>);
 
 impl Regions {

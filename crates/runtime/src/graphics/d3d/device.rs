@@ -2,6 +2,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Device {
     pub depth: Vec<f32>,
     pub parent: u32,

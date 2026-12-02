@@ -1,8 +1,8 @@
 //! Ordered owned event waits ported from runtime-rs/src/sync/events.rs.
 use super::*;
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{cell::RefCell, rc::Rc};
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 enum Object {
     Event {
         manual_reset: bool,
@@ -47,6 +47,7 @@ impl Object {
         }
     }
 }
+#[derive(Serialize, Deserialize)]
 struct Wait {
     thread: u32,
     objects: Vec<u32>,
@@ -69,6 +70,93 @@ pub(super) struct Events {
     next: u32,
     waits: BTreeMap<u32, Wait>,
     next_wait: u32,
+}
+#[derive(Serialize, Deserialize)]
+struct EventsRepr {
+    objects: Vec<Object>,
+    handles: Vec<(u32, usize)>,
+    names: Vec<(String, usize)>,
+    closed: BTreeSet<u32>,
+    next: u32,
+    waits: BTreeMap<u32, Wait>,
+    next_wait: u32,
+}
+impl Serialize for Events {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut ptr_to_idx: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut objects: Vec<Object> = Vec::new();
+        let mut intern = |h: &Handle| -> usize {
+            let key = Rc::as_ptr(h) as usize;
+            if let Some(&idx) = ptr_to_idx.get(&key) {
+                idx
+            } else {
+                let idx = objects.len();
+                objects.push(*h.borrow());
+                ptr_to_idx.insert(key, idx);
+                idx
+            }
+        };
+        let handles = self.handles.iter().map(|(&id, h)| (id, intern(h))).collect();
+        let names = self
+            .names
+            .iter()
+            .map(|(n, h)| (n.clone(), intern(h)))
+            .collect();
+        let repr = EventsRepr {
+            objects,
+            handles,
+            names,
+            closed: self.closed.clone(),
+            next: self.next,
+            waits: self
+                .waits
+                .iter()
+                .map(|(&k, v)| {
+                    (
+                        k,
+                        Wait {
+                            thread: v.thread,
+                            objects: v.objects.clone(),
+                            all: v.all,
+                            deadline: v.deadline,
+                            result: v.result,
+                            sleep: v.sleep,
+                        },
+                    )
+                })
+                .collect(),
+            next_wait: self.next_wait,
+        };
+        repr.serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for Events {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let repr = EventsRepr::deserialize(d)?;
+        let objs: Vec<Handle> = repr
+            .objects
+            .into_iter()
+            .map(|o| Rc::new(RefCell::new(o)))
+            .collect();
+        let handles = repr
+            .handles
+            .into_iter()
+            .filter_map(|(id, idx)| objs.get(idx).map(|o| (id, Rc::clone(o))))
+            .collect();
+        let names = repr
+            .names
+            .into_iter()
+            .filter_map(|(n, idx)| objs.get(idx).map(|o| (n, Rc::clone(o))))
+            .collect();
+        Ok(Self {
+            handles,
+            names,
+            closed: repr.closed,
+            next: repr.next,
+            waits: repr.waits,
+            next_wait: repr.next_wait,
+        })
+    }
 }
 impl Default for Events {
     fn default() -> Self {

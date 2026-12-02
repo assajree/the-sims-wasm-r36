@@ -1,5 +1,6 @@
 //! Read-only MMIO snapshot/cursor behavior from the working runtime.
 use super::*;
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct File {
     bytes: Vec<u8>,
     position: i64,

@@ -18,11 +18,12 @@ const ROOTS: [(u32, &str); 6] = [
     (0x80000004, "hkpd"),
     (0x80000005, "hkcc"),
 ];
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Value {
     kind: u32,
     bytes: Vec<u8>,
 }
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Key {
     values: BTreeMap<String, Value>,
     deleted: bool,
@@ -38,6 +39,70 @@ pub(crate) struct Registry {
     handles: BTreeMap<u32, Handle>,
     next_handle: u32,
     dirty: bool,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RegistryRepr {
+    keys: BTreeMap<String, Key>,
+    handles: Vec<(u32, String, u32, Option<Key>)>,
+    next_handle: u32,
+    dirty: bool,
+}
+impl serde::Serialize for Registry {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let keys: BTreeMap<String, Key> = self
+            .keys
+            .iter()
+            .map(|(p, k)| (p.clone(), k.borrow().clone()))
+            .collect();
+        let handles = self
+            .handles
+            .iter()
+            .map(|(&id, h)| {
+                let detached = match self.keys.get(&h.path) {
+                    Some(k) if Rc::ptr_eq(k, &h.key) => None,
+                    _ => Some(h.key.borrow().clone()),
+                };
+                (id, h.path.clone(), h.access, detached)
+            })
+            .collect();
+        RegistryRepr {
+            keys,
+            handles,
+            next_handle: self.next_handle,
+            dirty: self.dirty,
+        }
+        .serialize(s)
+    }
+}
+impl<'de> serde::Deserialize<'de> for Registry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let repr = RegistryRepr::deserialize(d)?;
+        let keys: BTreeMap<String, Rc<RefCell<Key>>> = repr
+            .keys
+            .into_iter()
+            .map(|(p, k)| (p, Rc::new(RefCell::new(k))))
+            .collect();
+        let handles = repr
+            .handles
+            .into_iter()
+            .map(|(id, path, access, detached)| {
+                let key = match detached {
+                    Some(k) => Rc::new(RefCell::new(k)),
+                    None => keys
+                        .get(&path)
+                        .cloned()
+                        .unwrap_or_else(|| Rc::new(RefCell::new(Key::default()))),
+                };
+                (id, Handle { path, key, access })
+            })
+            .collect();
+        Ok(Self {
+            keys,
+            handles,
+            next_handle: repr.next_handle,
+            dirty: repr.dirty,
+        })
+    }
 }
 impl Default for Registry {
     fn default() -> Self {

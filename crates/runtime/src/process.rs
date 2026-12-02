@@ -4,6 +4,24 @@ use crate::{allocation::Heap, regions::Regions, Error, GuestMemory, Region, Regi
 mod virtual_memory;
 use virtual_memory::VirtualMemory;
 
+#[derive(serde::Serialize)]
+pub struct ProcessSnapshotRef<'a> {
+    regions: &'a Regions,
+    heap: &'a Heap,
+    virtual_memory: &'a VirtualMemory,
+    limit: u64,
+    allocation_start: u32,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ProcessSnapshot {
+    regions: Regions,
+    heap: Heap,
+    virtual_memory: VirtualMemory,
+    limit: u64,
+    allocation_start: u32,
+}
+
 pub struct Process<M> {
     memory: M,
     regions: Regions,
@@ -14,6 +32,23 @@ pub struct Process<M> {
 }
 
 impl<M: GuestMemory> Process<M> {
+    pub fn snapshot_ref(&self) -> ProcessSnapshotRef<'_> {
+        ProcessSnapshotRef {
+            regions: &self.regions,
+            heap: &self.heap,
+            virtual_memory: &self.virtual_memory,
+            limit: self.limit,
+            allocation_start: self.allocation_start,
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snap: ProcessSnapshot) {
+        self.regions = snap.regions;
+        self.heap = snap.heap;
+        self.virtual_memory = snap.virtual_memory;
+        self.limit = snap.limit;
+        self.allocation_start = snap.allocation_start;
+    }
     pub fn new(memory: M, allocation_start: u32, limit: u64) -> Result<Self> {
         if allocation_start == 0 || u64::from(allocation_start) >= limit || limit > 1u64 << 32 {
             return Err(Error::InvalidRange);

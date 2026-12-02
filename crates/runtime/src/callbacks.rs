@@ -19,11 +19,13 @@ pub enum CallOutcome {
     },
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Initializers {
     next: u32,
     end: u32,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum PendingCall {
     Initializers(Initializers),
     Sequence {
@@ -36,7 +38,7 @@ enum PendingCall {
     User(crate::user::Continuation),
 }
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Callbacks {
     next_token: u32,
     pending: BTreeMap<u32, PendingCall>,

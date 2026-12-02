@@ -5,18 +5,19 @@ mod config;
 pub(crate) mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Symbol {
     Name(String),
     Ordinal(u32),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 enum Target {
     Address(u32),
     Forward { dll: String, symbol: Symbol },
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Module {
     path: String,
     exports: BTreeMap<Symbol, Target>,
@@ -24,7 +25,7 @@ struct Module {
     dynamic_references: u32,
 }
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct ModuleCatalog {
     executable: Option<u32>,
     modules: BTreeMap<u32, Module>,

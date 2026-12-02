@@ -5,8 +5,8 @@ use super::{
 };
 use crate::wasm::{leb::sleb, opcodes::Op};
 
-pub(super) const STRAIGHT_LINE_INTERVAL: usize = 256;
-pub(super) const REP_INTERVAL: i32 = 1024;
+pub(super) const STRAIGHT_LINE_INTERVAL: usize = 1024;
+pub(super) const REP_INTERVAL: i32 = 8192;
 
 /// The host may suspend this plain `(i32) -> ()` import without changing guest state.
 /// `blockTrace` is retained as the linking name for ABI compatibility.
@@ -27,7 +27,7 @@ mod tests;
 // Imported guest registers occupy the preceding globals. Each Wasm instance
 // owns this counter, so cooperative guest threads never share a polling budget.
 pub(super) const CHECKPOINT_BUDGET_GLOBAL: u8 = 16;
-pub(super) const BLOCK_INTERVAL: i32 = 256;
+pub(super) const BLOCK_INTERVAL: i32 = 4096;
 
 /// Hot basic blocks poll entirely in Wasm; only an exhausted budget calls JSPI.
 pub(super) fn block_checkpoint(import: Option<u32>, guest_va: u32) -> Seq {

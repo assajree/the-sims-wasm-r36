@@ -1,12 +1,27 @@
 //! Material/light payload contracts ported from the working COM adapter and Rust resources.rs.
 use super::*;
-#[derive(Clone)]
+mod bytes80 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(v: &[u8; 80], s: S) -> std::result::Result<S::Ok, S::Error> {
+        v.as_slice().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[u8; 80], D::Error> {
+        let vec = Vec::<u8>::deserialize(d)?;
+        let mut out = [0u8; 80];
+        let n = vec.len().min(80);
+        out[..n].copy_from_slice(&vec[..n]);
+        Ok(out)
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(super) struct Material {
+    #[serde(with = "bytes80")]
     pub bytes: [u8; 80],
     pub handle: u32,
 }
-#[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(super) struct Light {
+    #[serde(with = "bytes80")]
     pub bytes: [u8; 80],
     pub viewport: u32,
 }

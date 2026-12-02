@@ -1,6 +1,6 @@
 //! Thread handles and execution lifetimes remain separate; stacks live until process teardown.
 use super::*;
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionDescriptor {
     pub id: u32,
@@ -10,6 +10,7 @@ pub struct ExecutionDescriptor {
     pub stack_limit: u32,
     pub stack_base: u32,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Execution {
     descriptor: ExecutionDescriptor,
     handle: u32,
@@ -17,7 +18,7 @@ struct Execution {
     started: bool,
     exit: Option<u32>,
 }
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(in crate::kernel) struct Executions {
     records: BTreeMap<u32, Execution>,
     next: u32,

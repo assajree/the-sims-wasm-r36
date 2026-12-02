@@ -1,6 +1,6 @@
 //! Fixed-function state defaults and validation from the original runtime.
 use std::collections::BTreeMap;
-#[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(super) struct StateBank {
     kind: u32,
     values: BTreeMap<u32, u32>,

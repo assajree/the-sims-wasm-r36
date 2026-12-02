@@ -1,6 +1,6 @@
 //! Port of legacy graphics/ddraw/clipper.rs with owned region snapshots.
 use super::*;
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(super) struct Clipper {
     window: u32,
     list: Option<Vec<u8>>,

@@ -9,12 +9,13 @@ const GRANULARITY: u64 = 65536;
 const COMMIT: u32 = 0x1000;
 const RESERVE: u32 = 0x2000;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Reservation {
     end: u64,
     committed: BTreeSet<u32>,
 }
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(super) struct VirtualMemory(BTreeMap<u32, Reservation>);
 
 impl<M: GuestMemory> Process<M> {

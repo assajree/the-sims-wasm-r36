@@ -38,6 +38,16 @@ struct CursorInner {
     version: u64,
 }
 
+/// Serializable cursor handle mapping for warm-start snapshots.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct CursorSnapshot {
+    pub path_handles: Vec<(String, u32)>,
+    pub next_handle: u32,
+    pub active_handle: u32,
+    pub visible: bool,
+    pub ever_set: bool,
+}
+
 /// Shared cursor state between guest Win32 API calls (`scheduler.rs`) and
 /// the 60 Hz GLES 2.0 renderer (`display.rs`).
 pub struct CursorState {
@@ -45,6 +55,37 @@ pub struct CursorState {
 }
 
 impl CursorState {
+    pub fn export_snapshot(&self) -> CursorSnapshot {
+        let g = self.inner.lock().unwrap();
+        CursorSnapshot {
+            path_handles: g
+                .path_handles
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            next_handle: g.next_handle,
+            active_handle: g.active_handle,
+            visible: g.visible,
+            ever_set: g.ever_set,
+        }
+    }
+
+    pub fn restore_snapshot(&self, snap: &CursorSnapshot) {
+        let mut g = self.inner.lock().unwrap();
+        g.handles.clear();
+        g.path_handles.clear();
+        for (name, handle) in &snap.path_handles {
+            if let Some(sprite) = g.catalog.get(name).cloned() {
+                g.handles.insert(*handle, sprite);
+                g.path_handles.insert(name.clone(), *handle);
+            }
+        }
+        g.next_handle = snap.next_handle.max(0x30100);
+        g.active_handle = snap.active_handle;
+        g.visible = snap.visible;
+        g.ever_set = snap.ever_set;
+        g.version = g.version.wrapping_add(1);
+    }
     pub fn load_from_game_dir(game_dir: &Path) -> Arc<Self> {
         let mut catalog = HashMap::new();
         if let Some(dir) = find_cursors_dir(game_dir) {

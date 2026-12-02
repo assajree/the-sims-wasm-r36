@@ -1,7 +1,7 @@
 //! PE resource lookup through object, preferring neutral then US English.
 use object::{endian::LittleEndian as LE, read::pe::PeFile32};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(super) enum Name {
     Id(u16),
     Text(String),

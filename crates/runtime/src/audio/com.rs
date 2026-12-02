@@ -6,6 +6,7 @@ pub(super) const UNSUPPORTED: u32 = 0x80004001;
 pub(super) const CONTROL: u32 = 0x8878001e;
 pub(super) const INITIALIZED: u32 = 0x88780082;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Adapter {
     tables: [u32; 2],
     devices: BTreeMap<u32, u32>,
@@ -13,6 +14,7 @@ pub(super) struct Adapter {
     pub priority: u32,
     pub primary: u32,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct BufferObject {
     id: u32,
     references: u32,

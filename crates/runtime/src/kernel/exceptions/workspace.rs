@@ -14,6 +14,7 @@ const CONTEXT_REGISTERS: [(usize, u32); 9] = [
     (8, 0xc0),
     (4, 0xc4),
 ];
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Workspace {
     pub saved: [u32; 16],
     pub sp: u32,

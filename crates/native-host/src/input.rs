@@ -55,6 +55,7 @@ pub struct SdlInputState {
     mouse_buttons: u32,
     btn_select: bool,
     btn_start: bool,
+    start_just_pressed: bool,
     pub zoom_1x1: bool,
     pub linear_filter: bool,
 }
@@ -89,6 +90,7 @@ impl SdlInputState {
             mouse_buttons: 0,
             btn_select: false,
             btn_start: false,
+            start_just_pressed: false,
             zoom_1x1: false,
             linear_filter,
         }
@@ -117,6 +119,9 @@ impl SdlInputState {
                         let down = ev.event_type() == SDL_KEYDOWN;
                         let repeat = ev.key_repeat() != 0;
                         let sym = ev.key_sym();
+                        if down && sym == 13 /* Return / Enter */ && !repeat {
+                            self.start_just_pressed = true;
+                        }
                         if down && sym == 0x4000_0045 /* F12 */ {
                             self.linear_filter = !self.linear_filter;
                         }
@@ -199,6 +204,9 @@ impl SdlInputState {
                             }
                             9 | 13 => {
                                 // Start
+                                if down && !self.btn_start {
+                                    self.start_just_pressed = true;
+                                }
                                 self.btn_start = down;
                             }
                             _ => {}
@@ -233,6 +241,10 @@ impl SdlInputState {
     /// Current virtual cursor position in guest `800x600` coordinates.
     pub fn cursor_pos(&self) -> (f32, f32) {
         (self.cursor_x, self.cursor_y)
+    }
+
+    pub fn take_start_pressed(&mut self) -> bool {
+        std::mem::take(&mut self.start_just_pressed)
     }
 
     /// Compute `[u0, v0, u1, v1]` crop rect (`[0,0,1,1]` in normal 0.8x mode,

@@ -2,10 +2,11 @@
 use super::*;
 use resources::{resource, Name};
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(super) struct Images {
     entries: BTreeMap<(u32, Name, bool), (u32, Asset)>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Asset {
     Icon {
         // Retained unchanged for future decoding/drawing, never guest allocator metadata.

@@ -106,8 +106,8 @@ This document is the authoritative operational and development reference for AI 
 
 ---
 
-## 5. Build Environment Notes (Host PC / WSL)
+## 5. Build Environment Notes (Host PC — Linux Mint `x86_64`)
 
-* Host WSL does **not** have `rustc`/`cargo`/`wasmtime` installed globally; use **Docker** (`docker` 29.1.3 is installed, and `rust:1.88-slim` + `nfsu2-r36s-build:latest` images are already cached locally).
+* Host PC (Linux Mint `x86_64`) does **not** have `rustc`/`cargo`/`wasmtime` installed globally; use **Docker** (`docker` 29.1.3 is installed, and `rust:1.88-slim` + `nfsu2-r36s-build:latest` images are already cached locally).
 * **Important Docker quirk**: Inside `rust:1.88-slim`, always invoke `bash -c 'export PATH="/usr/local/cargo/bin:$PATH"; ...'` (avoid `bash -lc`, which resets `PATH`).
 * **Wasmtime version alignment**: `build_cache/sims_guest.aarch64.cwasm` was compiled with **`wasmtime 51.0.0`**. Wasmtime requires exact major version match between AOT compiler (`wasmtime compile`) and runtime crate (`wasmtime = "51"` or recompile `.cwasm` using the exact `wasmtime` version pinned in `crates/native-host/Cargo.toml`).

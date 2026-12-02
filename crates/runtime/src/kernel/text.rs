@@ -98,6 +98,55 @@ pub(super) fn convert<M: GuestMemory>(
     if !terminated && (args[3] == 0 || args[3] > 1_048_576) {
         return Err(Error::InvalidRange);
     }
+    // Fast stack-buffered path for short fixed-length conversions (e.g. ~900K CRT calls during boot).
+    if !terminated && args[3] <= 128 {
+        let count = args[3] as usize;
+        if !wide {
+            let mut src = [0u8; 128];
+            let mut dst = [0u8; 256];
+            process.read(args[2], &mut src[..count])?;
+            for (i, &b) in src[..count].iter().enumerate() {
+                let u = decode_byte(b).to_le_bytes();
+                dst[i * 2] = u[0];
+                dst[i * 2 + 1] = u[1];
+            }
+            let required = count as u32;
+            if args[5] != 0 {
+                if args[5] < required {
+                    return Ok(0);
+                }
+                process.write(args[4], &dst[..count * 2])?;
+            }
+            return Ok(required);
+        } else if args[1] == 0 {
+            let mut src = [0u8; 256];
+            let mut dst = [0u8; 128];
+            process.read(args[2], &mut src[..count * 2])?;
+            let mut all_simple = true;
+            for i in 0..count {
+                let unit = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+                if let Some(b) = encode_unit(unit) {
+                    dst[i] = b;
+                } else {
+                    all_simple = false;
+                    break;
+                }
+            }
+            if all_simple {
+                let required = count as u32;
+                if args[5] != 0 {
+                    if args[5] < required {
+                        return Ok(0);
+                    }
+                    process.write(args[4], &dst[..count])?;
+                }
+                if args[7] != 0 {
+                    process.write(args[7], &0u32.to_le_bytes())?;
+                }
+                return Ok(required);
+            }
+        }
+    }
     let units = read_units(
         process,
         args[2],

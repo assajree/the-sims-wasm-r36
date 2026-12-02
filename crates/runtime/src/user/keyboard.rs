@@ -4,6 +4,17 @@ pub(super) struct Keyboard {
     pub queued: [u8; 256],
     pub pressed: [u8; 256],
 }
+impl serde::Serialize for Keyboard {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        ().serialize(s)
+    }
+}
+impl<'de> serde::Deserialize<'de> for Keyboard {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let _ = <()>::deserialize(d)?;
+        Ok(Self::new())
+    }
+}
 impl Keyboard {
     /// Translate the queued key state using the runtime's US keyboard layout.
     /// Physical state may already include later browser events in the queue.

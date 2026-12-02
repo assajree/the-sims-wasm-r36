@@ -16,8 +16,11 @@ mod files;
 mod host_memory;
 mod input;
 mod linker;
+mod profiler;
 mod scheduler;
 mod sdl2_ffi;
+mod snapshot;
+mod splash;
 
 use crate::audio::{AudioRingBuffer, SdlAudioOutput};
 use crate::cursor::CursorState;
@@ -29,8 +32,10 @@ use crate::linker::{
     build_load_plan, map_guest_memory, prepare_imports, RuntimeMetadata, ADDRESS_LIMIT,
     ALLOCATION_START,
 };
-use crate::scheduler::{run_main_thread, SharedHost};
+use crate::profiler::BootProfiler;
+use crate::scheduler::{run_main_thread, run_resumed_main_thread, SharedHost, SnapshotConfig};
 use crate::sdl2_ffi::{SdlLib, SDL_INIT_AUDIO, SDL_INIT_EVENTS, SDL_INIT_JOYSTICK, SDL_INIT_VIDEO};
+use crate::snapshot::{try_load_warm_snapshot, ResumeMap};
 use anyhow::{Context, Result};
 use clap::Parser;
 use sims_runtime::kernel::Kernel;
@@ -64,9 +69,17 @@ struct Args {
     #[arg(long)]
     write_compact_meta: Option<PathBuf>,
 
-    /// Precompile `.wasm` into a `.cwasm` AOT file for the current host arch and exit (requires `--features jit`).
+    /// Precompile `.wasm` into a `.cwasm` AOT file and exit (requires `--features jit`).
     #[arg(long)]
     compile_aot: Option<PathBuf>,
+
+    /// Optional target triple for `--compile-aot` (e.g. `aarch64-unknown-linux-gnu`).
+    #[arg(long)]
+    aot_target: Option<String>,
+
+    /// Cranelift opt level for `--compile-aot`: `speed` (O2) or `size` (Os, best for Cortex-A35 32KB L1I).
+    #[arg(long, default_value = "size")]
+    aot_opt: String,
 
     /// Game language (`USEnglish` in Phase 1; `Thai` in Phase 2).
     #[arg(long, default_value = "USEnglish")]
@@ -99,6 +112,26 @@ struct Args {
     /// Disable SDL2 audio output.
     #[arg(long, default_value_t = false)]
     no_audio: bool,
+
+    /// Collect and print detailed boot/runtime profiling statistics on exit.
+    #[arg(long, default_value_t = false)]
+    profile_boot: bool,
+
+    /// Pass `-no_thread_init` to Sims.exe so initialization runs on the main thread without splash turn-lock contention.
+    #[arg(long, default_value_t = false)]
+    no_thread_init: bool,
+
+    /// Path to warm-start snapshot file (restores instantly if valid; auto-captures at Neighborhood 1 on cold boot).
+    #[arg(long)]
+    snapshot: Option<PathBuf>,
+
+    /// Path to compact basic-block resume table (`sims_guest.blocks.bin`; defaults next to `--metadata`).
+    #[arg(long)]
+    blocks: Option<PathBuf>,
+
+    /// Nostalgic Makin' Magic splash duration in seconds when warm-starting from snapshot (0 = instant, press Start to skip).
+    #[arg(long, default_value_t = 0)]
+    splash_seconds: u64,
 }
 
 fn load_guest_module(engine: &Engine, path: &Path) -> Result<Module> {
@@ -152,13 +185,27 @@ fn main() -> Result<()> {
         #[cfg(feature = "jit")]
         {
             println!(
-                "[aot] precompiling {} -> {} ...",
+                "[aot] precompiling {} -> {} (target={:?}, opt={}, address_map=false) ...",
                 args.guest.display(),
-                aot_out.display()
+                aot_out.display(),
+                args.aot_target,
+                args.aot_opt
             );
             let wasm_bytes = std::fs::read(&args.guest)
                 .with_context(|| format!("read {}", args.guest.display()))?;
-            let config = Config::new();
+            let mut config = Config::new();
+            config.generate_address_map(false);
+            let opt = if args.aot_opt.eq_ignore_ascii_case("speed") {
+                wasmtime::OptLevel::Speed
+            } else {
+                wasmtime::OptLevel::SpeedAndSize
+            };
+            config.cranelift_opt_level(opt);
+            if let Some(triple) = &args.aot_target {
+                config
+                    .target(triple)
+                    .map_err(|e| anyhow::anyhow!("Config::target({triple}): {e:?}"))?;
+            }
             let engine = Engine::new(&config).map_err(|e| anyhow::anyhow!("Engine::new: {e:?}"))?;
             let cwasm = engine
                 .precompile_module(&wasm_bytes)
@@ -225,13 +272,15 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Process::new: {e}"))?;
     let mut kernel = Kernel::default();
 
+    let profiler = BootProfiler::new(args.profile_boot);
     let t_fs = Instant::now();
-    let idx_stats = mount_game_dir(&mut kernel, &args.game_dir)?;
+    let idx_stats = mount_game_dir(&mut kernel, &args.game_dir, &args.save_dir, Arc::clone(&profiler))?;
     println!(
-        "[boot] VFS indexed {} files ({:.2} GiB) in {:.2?}; cropped {} splash(es), skipped {} widescreen overrides",
+        "[boot] VFS indexed {} files ({:.2} GiB) in {:.2?}{}; cropped {} splash(es), skipped {} widescreen overrides",
         idx_stats.files_registered,
         idx_stats.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         t_fs.elapsed(),
+        if idx_stats.from_cache { " [CACHED]" } else { "" },
         idx_stats.splash_cropped.len(),
         idx_stats.widescreen_skipped.len()
     );
@@ -243,7 +292,11 @@ fn main() -> Result<()> {
     storage.restore(&mut kernel, &args.lang)?;
 
     // 5. Map PE images, command line, TEB, func table, and resolve IAT imports.
-    let command_line = "C:\\Sims\\Sims.exe -skip_intro -skip_verify -r800x600";
+    let command_line = if args.no_thread_init {
+        "C:\\Sims\\Sims.exe -skip_intro -skip_verify -r800x600 -no_thread_init"
+    } else {
+        "C:\\Sims\\Sims.exe -skip_intro -skip_verify -r800x600"
+    };
     map_guest_memory(
         &mut process,
         &mut kernel,
@@ -258,6 +311,52 @@ fn main() -> Result<()> {
     let mailbox = FrameMailbox::new();
     let input_queue = InputQueue::new();
     let cursor_state = CursorState::load_from_game_dir(&args.game_dir);
+
+    // 5b. Attempt warm-start snapshot restore if `--snapshot` is enabled and valid.
+    let snapshot_cfg = args.snapshot.as_ref().map(|p| SnapshotConfig {
+        path: p.clone(),
+        save_dir: args.save_dir.clone(),
+        lang: args.lang.clone(),
+    });
+    let mut restored_run: Option<(Arc<ResumeMap>, Vec<crate::snapshot::ThreadSnapshot>)> = None;
+    let mut mono_offset_ms = 0.0f64;
+    if let Some(snap_path) = &args.snapshot {
+        let blocks_path = args.blocks.clone().unwrap_or_else(|| {
+            args.metadata
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("sims_guest.blocks.bin")
+        });
+        if blocks_path.is_file() {
+            match try_load_warm_snapshot(
+                snap_path,
+                &args.save_dir,
+                &args.lang,
+                metadata.entry,
+                metadata.func_count,
+                &shared_mem,
+                &mut process,
+                &mut kernel,
+            ) {
+                Ok(Some(loaded)) => {
+                    let rmap = Arc::new(ResumeMap::load(&blocks_path)?);
+                    cursor_state.restore_snapshot(&loaded.cursor);
+                    mono_offset_ms = loaded.mono_ms;
+                    restored_run = Some((rmap, loaded.threads));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[snapshot] restore failed ({e:?}); falling back to cold boot");
+                }
+            }
+        } else {
+            println!(
+                "[snapshot] blocks map {} not found; snapshot restore disabled (cold boot only)",
+                blocks_path.display()
+            );
+        }
+    }
+    let already_restored = restored_run.is_some();
 
     // 6. Initialize display/audio mode (headless vs SDL2 KMSDRM/GLES2 + Audio).
     let headless_mode = args.headless_out.is_some();
@@ -292,6 +391,37 @@ fn main() -> Result<()> {
         (Some(sdl), Some(disp), audio_dev, audio_ring)
     };
 
+    let mut sdl_input_state = sdl_opt.as_ref().map(|sdl| {
+        let linear = !args.filter.eq_ignore_ascii_case("nearest");
+        SdlInputState::new(Arc::clone(sdl), linear)
+    });
+
+    // Optional nostalgic Makin' Magic splash + loadloop.wav when warm-starting from snapshot.
+    if already_restored && args.splash_seconds > 0 {
+        if let (Some(disp), Some(inp)) = (display_opt.as_mut(), sdl_input_state.as_mut()) {
+            let user_quit = splash::run_nostalgic_splash(
+                disp,
+                inp,
+                &input_queue,
+                audio_ring_opt.as_deref(),
+                &args.game_dir,
+                &args.save_dir,
+                &args.lang,
+                args.splash_seconds,
+            );
+            if user_quit {
+                drop(display_opt);
+                drop(_audio_dev_opt);
+                if let Some(sdl) = sdl_opt {
+                    unsafe {
+                        (sdl.quit)();
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
     let headless_audio = audio_ring_opt.clone();
     let host = SharedHost::new(
         engine,
@@ -306,6 +436,10 @@ fn main() -> Result<()> {
         Arc::clone(&input_queue),
         Arc::clone(&cursor_state),
         audio_ring_opt,
+        Arc::clone(&profiler),
+        snapshot_cfg,
+        mono_offset_ms,
+        already_restored,
     );
 
     if let Some(rss) = current_rss_mib() {
@@ -323,7 +457,11 @@ fn main() -> Result<()> {
         .name("sims-guest-main".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let res = run_main_thread(&host_for_guest, &images);
+            let res = if let Some((rmap, threads)) = restored_run {
+                run_resumed_main_thread(&host_for_guest, &rmap, threads)
+            } else {
+                run_main_thread(&host_for_guest, &images)
+            };
             mailbox_for_guest.mark_finished();
             res
         })
@@ -345,9 +483,7 @@ fn main() -> Result<()> {
             boot_t0.elapsed()
         );
         println!("[cursor] headless state: {}", cursor_state.debug_summary());
-    } else if let (Some(sdl), Some(disp)) = (sdl_opt.as_ref(), display_opt.as_mut()) {
-        let linear = !args.filter.eq_ignore_ascii_case("nearest");
-        let mut input_state = SdlInputState::new(Arc::clone(sdl), linear);
+    } else if let (Some(disp), Some(mut input_state)) = (display_opt.as_mut(), sdl_input_state) {
         let mut last_tick = Instant::now();
         let mut fps_timer = Instant::now();
         let mut fps_frames = 0u32;
@@ -412,6 +548,7 @@ fn main() -> Result<()> {
     }
 
     host.shutdown_and_flush();
+    profiler.print_report();
     let guest_res = guest_thread
         .join()
         .map_err(|_| anyhow::anyhow!("guest main thread panicked"))?;

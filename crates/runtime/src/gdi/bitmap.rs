@@ -1,7 +1,7 @@
 //! Original DIB validation/layout; bitmap storage lives only in checked guest memory.
 use super::*;
 use crate::{Error, GuestMemory, Process, Result};
-#[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(super) struct Bitmap {
     address: u32,
     width: u32,

@@ -9,7 +9,7 @@ use crate::{Error, GuestMemory, Process, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct Media {
     files: BTreeMap<u32, mmio::File>,
     timers: timers::Timers,
