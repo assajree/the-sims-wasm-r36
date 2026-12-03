@@ -20,7 +20,7 @@ description: >-
   # Pass as docker -e flags (keep /usr/local/cargo/bin in PATH):
   -e CARGO_HOME=/cargo-cache/cargo -e RUSTUP_HOME=/cargo-cache/rustup -e CARGO_TARGET_DIR=/cargo-cache/target
   ```
-  (If using a pre-baked toolchain inside `/usr/local/rustup`, keep `RUSTUP_HOME=/usr/local/rustup` so `rustup` proxies stay intact.)
+  **Always include `-e RUSTUP_HOME=/cargo-cache/rustup`** whenever the repo contains `rust-toolchain.toml` (e.g., pinning `stable` + `wasm32-unknown-unknown` on a `rust:1.88-slim` image); omitting it causes `rustup` to re-download the entire toolchain inside every ephemeral `--rm` container.
 - Base ARM64 cross-compile Docker images on Debian 12 Bookworm (`rust:1.88-slim`, glibc 2.36 <= playOS Debian 13 Trixie glibc 2.41) with `gcc-aarch64-linux-gnu` + `libc6-dev-arm64-cross` + `binutils-aarch64-linux-gnu`.
 
 ## 2. Large Game WASM -> ARM64 AOT (Wasmtime 51 Feature Parity)
@@ -66,7 +66,7 @@ description: >-
 
 ## 6. R36H 2-Stage Deployment & Non-Interactive SSH
 - **2-stage deploy**: Push only the native binary + `.cwasm` + compact metadata + PE executables first and run a 5s headless smoke test on R36H (`Module::deserialize_file` + entry) *before* transferring multi-GB game data. For 10,000+ small files, prefer SD card reader or uncompressed `tar` over raw LAN TCP instead of `rsync` over SSH.
-- **Check running process before deploy**: Before `scp`-ing binaries or `.cwasm` to R36H, check whether the target executable is still running (e.g. `pgrep -f <bin>`). If it is running, ask the user to exit the game first instead of overwriting files in-flight (prevents `ETXTBSY` `dest open ...: Failure` and protects memory-mapped `.cwasm` / save state).
+- **Check running process before deploy**: Before `scp`-ing binaries or `.cwasm` to R36H, check whether the target executable is still running using **`pidof <binary_basename>`** (e.g. `pidof sims-r36h.aarch64`). **Never** use `pgrep -f <bin>` (matches the SSH `bash -c` command line itself) or `pgrep -x` on binary names `> 15` chars (Linux `/proc/<pid>/comm` truncates at 15 chars and silently returns 0 matches). If running, ask the user to exit the game first instead of overwriting files in-flight.
 - **Without `sshpass`**: Use a temporary `0700` `SSH_ASKPASS` script with `SSH_ASKPASS_REQUIRE=force` and **`setsid -w`** (`-w` is mandatory so `setsid` waits for exit and captures stdout).
 
 ## 7. Hardware-Composited Win32 `.cur` Overlay on KMSDRM
@@ -104,3 +104,11 @@ description: >-
 - **Combo-Guarded Center Buttons**: Trigger `Select`/`Start` single-button actions on key *release* only when not consumed by `Select+Start` clean quit.
 - **Zero-Overhead GPU FPS OSD**: Render a tiny 5×7 RGBA badge texture only when the formatted FPS string changes (e.g. every `500 ms`) and alpha-blend on GLES2 (`GL_NEAREST`, `GL_SRC_ALPHA / GL_ONE_MINUS_SRC_ALPHA`).
 - **Companion `<Stem>_Config.sh` TUI**: Pair the port with a pure-ASCII `dialog --menu` + `gptokeyb` configurator (`controls.cfg` + `*.cfg` + snapshot reset) and matching `512×512` `images/<Stem>_Config-thumb.png` for `playfe`.
+
+## 12. RK3326 ARM64 AOT & Graphics Performance Tuning
+- **Compiler-level native AOT mode (opt-in to preserve upstream tests)**: Add an opt-in native mode (e.g. `Compiler::with_native_kernels(true)`) that:
+  1. Promotes CPU-register globals into Wasm locals across guest memory `load`/`store`s and publishes only at control/call barriers (`uses >= 2`).
+  2. Emits cooperative `block_checkpoint` polls **only at function entry and loop headers** (backward branch targets) with a relaxed interval (e.g. `32768`) and omits per-block `TRAP_VA` writes — shrinking ARM64 `.cwasm` by ~19% and RSS by ~28 MiB for Cortex-A35's 32 KiB L1I cache.
+  3. Routes large hot guest loops (e.g. 32-pixel RGB565 compositors, dirty-rect AABB scans) to bit-exact `env.nativeKernel` host imports, while keeping very short loops (e.g. 8–15 byte string hashes) inline in register-promoted Wasm.
+- **Profile active gameplay, not frame-capped menus**: Idle menus/neighborhoods may be self-capped by the game (~5 FPS); expose a config toggle (e.g. `SIMS_PROFILE="1"` -> `--profile-boot`) to capture real in-lot / camera-pan profiles.
+- **Runtime D3D/DDraw fast-paths & DirectDraw lock contract**: Use `f32` incremental edge stepping, const RGB565/555/4444 LUTs, pure-integer texture combine, zero-alloc frustum fast-path, per-draw `view_proj`/`normal` precomputation, ARM64 NEON 8-pixel color-key blit (`vld1q_u8`/`vceqq_u16`/`vbslq_u16`/`vst1q_u8`), lock-free inline Win32 Rect fast-paths, and `DDLOCK_READONLY` zero-copy unlock. **Never** restrict `Surface_Unlock` copy to sub-rect rows when `Surface_Lock` returns the full-surface base pointer (callers may write outside the locked sub-rect).
