@@ -28,30 +28,23 @@ impl Graphics {
                 let Some(readonly) = s.lock else {
                     return Ok(INVALID);
                 };
+                let is_primary = s.primary;
                 if !readonly {
-                    // A shared completed image must remain immutable. When a
-                    // retired buffer is available, import directly into it rather
-                    // than cloning old pixels that this full read would overwrite.
-                    if Rc::strong_count(&s.pixels) > 1
-                        && self
-                            .recycled_pixels
-                            .as_ref()
-                            .is_some_and(|pixels| pixels.len() == s.pixels.len())
-                    {
-                        let mut pixels = self.recycled_pixels.take().unwrap();
-                        s.guest_pixels_current = false;
-                        if let Err(error) = p.read(s.guest_pixels, &mut pixels) {
-                            self.recycled_pixels = Some(pixels);
-                            return Err(error);
-                        }
-                        s.replace_pixels(Rc::new(pixels));
-                    } else {
-                        p.read(s.guest_pixels, s.pixels_mut().as_mut_slice())?;
+                    s.host_pixels_current = false;
+                    if self.lazy_unlock && !is_primary {
+                        // Defer guest->host readback until a host blit/D3D/flip/present
+                        // actually consumes `s.pixels`. Repeated Lock/Unlock cycles on
+                        // backbuffers stay zero-copy in guest RAM.
+                        s.guest_pixels_current = true;
+                        s.lock = None;
+                        return Ok(0);
                     }
-                    s.guest_pixels_current = true;
+                    // Eager readback before releasing `s.lock` so a failed guest read
+                    // preserves the active lock and recycled buffer for retry.
+                    self.sync_surface_from_guest(p, a[0])?;
                 }
-                s.lock = None;
-                if !readonly {
+                self.surfaces.get_mut(&a[0]).unwrap().lock = None;
+                if !readonly && is_primary {
                     self.present(a[0])?;
                 }
                 Ok(0)
@@ -122,7 +115,7 @@ impl Graphics {
             "Surface_SetColorKey" => self.color_key(p, a, true),
             "Surface_GetColorKey" => self.color_key(p, a, false),
             "Surface_BltBatch" => self.blit_batch(p, a),
-            "Surface_Flip" => self.flip(a),
+            "Surface_Flip" => self.flip(p, a),
             "Surface_Blt" | "Surface_BltFast" => {
                 let result = self.blit(p, name, a)?;
                 if result == 0 {
@@ -190,10 +183,13 @@ impl Graphics {
         if old != 0 {
             self.release(p, old)?;
         }
+        if self.surfaces.get(&a[0]).is_some_and(|s| s.primary) {
+            self.sync_surface_from_guest(p, a[0])?;
+        }
         self.present(a[0])?;
         Ok(0)
     }
-    fn flip(&mut self, a: &[u32]) -> Result<u32> {
+    fn flip<M: GuestMemory>(&mut self, p: &mut Process<M>, a: &[u32]) -> Result<u32> {
         let front = if self.surfaces[&a[0]].front != 0 {
             self.surfaces[&a[0]].front
         } else {
@@ -203,6 +199,8 @@ impl Graphics {
         if back == 0 || a[1] != 0 && a[1] != back {
             return Ok(0x88760246);
         }
+        self.sync_surface_from_guest(p, front)?;
+        self.sync_surface_from_guest(p, back)?;
         let pixels = self.surfaces[&back].pixels.clone();
         let old = self
             .surfaces

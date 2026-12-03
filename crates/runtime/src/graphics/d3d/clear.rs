@@ -64,7 +64,7 @@ impl Graphics {
                 })
                 .collect()
         };
-        self.with_d3d_target(id, |target| {
+        self.with_d3d_target(p, id, |target| {
             for rect in rects {
                 target.clear(rect, color, z, a[3]);
             }

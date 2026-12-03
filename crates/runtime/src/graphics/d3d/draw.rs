@@ -82,13 +82,17 @@ impl Graphics {
             .chunks_exact(stride)
             .map(|b| vertices::decode(b, fvf, &xform, &view, material.as_ref(), &lights))
             .collect();
-        let texture = self
+        let tex_surf_id = self
             .d3d
             .textures
             .get(&device.texture)
             .filter(|_| device.texture_states.get(1) != Some(1))
-            .and_then(|id| self.surfaces.get(id))
-            .cloned();
+            .copied();
+        if let Some(tid) = tex_surf_id {
+            self.sync_surface_from_guest(p, tid)?;
+        }
+        let device = &self.d3d.devices[&id];
+        let texture = tex_surf_id.and_then(|tid| self.surfaces.get(&tid)).cloned();
         let palette = texture
             .as_ref()
             .and_then(|t| self.palettes.get(&t.palette))
@@ -147,7 +151,7 @@ impl Graphics {
         let update = a[if indexed { 7 } else { 5 }] & 8 == 0;
         let proj = view.projection();
         let mut triangles = 0u32;
-        self.with_d3d_target(id, |target| {
+        self.with_d3d_target(p, id, |target| {
             let mut update_bounds = |pts: &[[f64; 7]]| {
                 if update {
                     if let Some(bounds) = extents.as_mut() {
@@ -235,11 +239,27 @@ impl Graphics {
         Ok(0)
     }
 
-    pub(super) fn with_d3d_target(
+    pub(super) fn with_d3d_target<M: GuestMemory>(
         &mut self,
+        p: &Process<M>,
         id: u32,
         draw: impl FnOnce(&mut raster::Target),
     ) -> Result<()> {
+        let target_id = self
+            .d3d
+            .devices
+            .get(&id)
+            .ok_or(Error::InvalidAllocation)?
+            .target;
+        let depth_id = self
+            .surfaces
+            .get(&target_id)
+            .ok_or(Error::InvalidAllocation)?
+            .depth;
+        self.sync_surface_from_guest(p, target_id)?;
+        if depth_id != 0 {
+            self.sync_surface_from_guest(p, depth_id)?;
+        }
         let device = self
             .d3d
             .devices
@@ -247,15 +267,14 @@ impl Graphics {
             .ok_or(Error::InvalidAllocation)?;
         let surface = self
             .surfaces
-            .get(&device.target)
+            .get(&target_id)
             .ok_or(Error::InvalidAllocation)?;
         let count = surface.width as usize * surface.height as usize;
         if device.depth.len() != count {
             device.depth = vec![1.; count];
         }
-        let depth_id = surface.depth;
         let mut depth = self.surfaces.remove(&depth_id);
-        let surface = self.surfaces.get_mut(&device.target).unwrap();
+        let surface = self.surfaces.get_mut(&target_id).unwrap();
         let mut target = raster::Target {
             width: surface.width,
             height: surface.height,

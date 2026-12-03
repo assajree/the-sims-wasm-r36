@@ -81,6 +81,9 @@ struct Object {
     references: u32,
     kind: Kind,
 }
+fn default_true() -> bool {
+    true
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Surface {
     width: u32,
@@ -95,6 +98,8 @@ struct Surface {
     lock: Option<bool>,
     guest_pixels: u32,
     guest_pixels_current: bool,
+    #[serde(default = "default_true")]
+    host_pixels_current: bool,
     dc: u32,
     palette: u32,
     clipper: u32,
@@ -110,11 +115,13 @@ struct Surface {
 impl Surface {
     fn pixels_mut(&mut self) -> &mut Vec<u8> {
         self.guest_pixels_current = false;
+        self.host_pixels_current = true;
         Rc::make_mut(&mut self.pixels)
     }
 
     fn replace_pixels(&mut self, pixels: Rc<Vec<u8>>) -> Rc<Vec<u8>> {
         self.guest_pixels_current = false;
+        self.host_pixels_current = true;
         std::mem::replace(&mut self.pixels, pixels)
     }
 }
@@ -158,6 +165,8 @@ pub(crate) struct Graphics {
     surfaces: BTreeMap<u32, Surface>,
     palettes: BTreeMap<u32, Palette>,
     clippers: BTreeMap<u32, clipper::Clipper>,
+    #[serde(skip)]
+    lazy_unlock: bool,
     display: crate::display::Display,
     cooperative: u32,
     frame: Option<PendingFrame>,
@@ -278,6 +287,55 @@ impl Graphics {
         }
         self.device_call(process, modules, name, args)
     }
+    pub(crate) fn set_lazy_unlock(&mut self, enabled: bool) {
+        self.lazy_unlock = enabled;
+    }
+
+    pub(crate) fn sync_surface_from_guest<M: GuestMemory>(
+        &mut self,
+        p: &Process<M>,
+        id: u32,
+    ) -> Result<()> {
+        let Some(s) = self.surfaces.get_mut(&id) else {
+            return Ok(());
+        };
+        if s.host_pixels_current || s.guest_pixels == 0 {
+            return Ok(());
+        }
+        s.guest_pixels_current = false;
+        if Rc::strong_count(&s.pixels) > 1
+            && self
+                .recycled_pixels
+                .as_ref()
+                .is_some_and(|pixels| pixels.len() == s.pixels.len())
+        {
+            let mut pixels = self.recycled_pixels.take().unwrap();
+            if let Err(error) = p.read(s.guest_pixels, &mut pixels) {
+                self.recycled_pixels = Some(pixels);
+                return Err(error);
+            }
+            s.pixels = Rc::new(pixels);
+        } else {
+            p.read(s.guest_pixels, Rc::make_mut(&mut s.pixels).as_mut_slice())?;
+        }
+        s.host_pixels_current = true;
+        s.guest_pixels_current = true;
+        Ok(())
+    }
+
+    pub(crate) fn sync_all_surfaces<M: GuestMemory>(&mut self, p: &Process<M>) -> Result<()> {
+        let dirty: Vec<u32> = self
+            .surfaces
+            .iter()
+            .filter(|(_, s)| !s.host_pixels_current && s.guest_pixels != 0)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in dirty {
+            self.sync_surface_from_guest(p, id)?;
+        }
+        Ok(())
+    }
+
     fn present(&mut self, id: u32) -> Result<()> {
         let Some(surface) = self.surfaces.get(&id) else {
             return Ok(());

@@ -248,6 +248,8 @@ impl InputQueue {
 pub struct SdlInputState {
     sdl: Arc<SdlLib>,
     joystick: *mut SDL_Joystick,
+    guest_w: f32,
+    guest_h: f32,
     cursor_x: f32,
     cursor_y: f32,
     cursor_speed: f32,
@@ -257,6 +259,7 @@ pub struct SdlInputState {
     pan_right: bool,
     pan_up: bool,
     pan_down: bool,
+    pan_repeat_accum: f32,
     last_hat: u8,
     mouse_buttons: u32,
     /// `true` => B (`b0`) = Left Click, A (`b1`) = Right Click; `false` => A (`b1`) = Left Click, B (`b0`) = Right Click.
@@ -390,6 +393,8 @@ impl SdlInputState {
         Self {
             sdl,
             joystick,
+            guest_w: 800.0,
+            guest_h: 600.0,
             cursor_x: 400.0,
             cursor_y: 300.0,
             cursor_speed: cursor_speed.clamp(120.0, 1200.0),
@@ -399,6 +404,7 @@ impl SdlInputState {
             pan_right: false,
             pan_up: false,
             pan_down: false,
+            pan_repeat_accum: 0.0,
             last_hat: 0,
             mouse_buttons: 0,
             ok_is_b,
@@ -625,15 +631,23 @@ impl SdlInputState {
                     }
                     SDL_MOUSEMOTION => {
                         let (mx, my, _) = ev.mouse_motion();
-                        self.cursor_x = ((mx as f32) * 800.0 / (win_w as f32)).clamp(0.0, 799.0);
-                        self.cursor_y = ((my as f32) * 600.0 / (win_h as f32)).clamp(0.0, 599.0);
+                        let max_x = (self.guest_w - 1.0).max(0.0);
+                        let max_y = (self.guest_h - 1.0).max(0.0);
+                        self.cursor_x =
+                            ((mx as f32) * self.guest_w / (win_w as f32)).clamp(0.0, max_x);
+                        self.cursor_y =
+                            ((my as f32) * self.guest_h / (win_h as f32)).clamp(0.0, max_y);
                         mouse_dirty = true;
                     }
                     SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
                         let down = ev.event_type() == SDL_MOUSEBUTTONDOWN;
                         let (btn, mx, my) = ev.mouse_button();
-                        self.cursor_x = ((mx as f32) * 800.0 / (win_w as f32)).clamp(0.0, 799.0);
-                        self.cursor_y = ((my as f32) * 600.0 / (win_h as f32)).clamp(0.0, 599.0);
+                        let max_x = (self.guest_w - 1.0).max(0.0);
+                        let max_y = (self.guest_h - 1.0).max(0.0);
+                        self.cursor_x =
+                            ((mx as f32) * self.guest_w / (win_w as f32)).clamp(0.0, max_x);
+                        self.cursor_y =
+                            ((my as f32) * self.guest_h / (win_h as f32)).clamp(0.0, max_y);
                         let bit = match btn {
                             1 => 1, // Left
                             3 => 2, // Right
@@ -798,6 +812,31 @@ impl SdlInputState {
             }
         }
 
+        // Continuous keyboard auto-repeat while Right Stick camera pan is held:
+        // The Sims 1 steps the camera on WM_KEYDOWN (including repeats) for arrow keys.
+        if self.pan_left || self.pan_right || self.pan_up || self.pan_down {
+            self.pan_repeat_accum += dt_secs;
+            if self.pan_repeat_accum >= 0.05 {
+                self.pan_repeat_accum %= 0.05;
+                for (active, vk) in [
+                    (self.pan_left, VK_LEFT),
+                    (self.pan_right, VK_RIGHT),
+                    (self.pan_up, VK_UP),
+                    (self.pan_down, VK_DOWN),
+                ] {
+                    if active {
+                        queue.push(InputEvent::Key {
+                            vk,
+                            down: true,
+                            repeat: true,
+                        });
+                    }
+                }
+            }
+        } else {
+            self.pan_repeat_accum = 0.0;
+        }
+
         // Non-linear acceleration curve for Left Stick virtual mouse cursor:
         // gentle tilt gives fine pixel precision; full tilt sweeps rapidly across the screen.
         let mag = (self.stick_lx * self.stick_lx + self.stick_ly * self.stick_ly).sqrt();
@@ -809,8 +848,10 @@ impl SdlInputState {
             let step = self.cursor_speed * gain * zoom_scale * dt_secs;
             let nx = self.stick_lx / mag;
             let ny = self.stick_ly / mag;
-            self.cursor_x = (self.cursor_x + nx * step).clamp(0.0, 799.0);
-            self.cursor_y = (self.cursor_y + ny * step).clamp(0.0, 599.0);
+            let max_x = (self.guest_w - 1.0).max(0.0);
+            let max_y = (self.guest_h - 1.0).max(0.0);
+            self.cursor_x = (self.cursor_x + nx * step).clamp(0.0, max_x);
+            self.cursor_y = (self.cursor_y + ny * step).clamp(0.0, max_y);
             mouse_dirty = true;
         }
 
@@ -825,7 +866,22 @@ impl SdlInputState {
         quit
     }
 
-    /// Current virtual cursor position in guest `800x600` coordinates.
+    /// Update active guest framebuffer dimensions (`800x600`, `640x480`, etc.).
+    pub fn set_guest_size(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let nw = w as f32;
+        let nh = h as f32;
+        if (self.guest_w - nw).abs() > 0.5 || (self.guest_h - nh).abs() > 0.5 {
+            self.cursor_x = (self.cursor_x * nw / self.guest_w).clamp(0.0, (nw - 1.0).max(0.0));
+            self.cursor_y = (self.cursor_y * nh / self.guest_h).clamp(0.0, (nh - 1.0).max(0.0));
+            self.guest_w = nw;
+            self.guest_h = nh;
+        }
+    }
+
+    /// Current virtual cursor position in guest framebuffer coordinates.
     pub fn cursor_pos(&self) -> (f32, f32) {
         (self.cursor_x, self.cursor_y)
     }
@@ -834,16 +890,16 @@ impl SdlInputState {
         std::mem::take(&mut self.start_just_pressed)
     }
 
-    /// Compute `[u0, v0, u1, v1]` crop rect (`[0,0,1,1]` in normal 0.8x mode,
-    /// or `640x480` 1:1 crop centered around cursor when `zoom_1x1` is active).
+    /// Compute `[u0, v0, u1, v1]` crop rect (`[0,0,1,1]` in normal fit mode,
+    /// or `640x480` 1:1 crop centered around cursor when `zoom_1x1` is active and guest > 640x480).
     pub fn uv_rect(&self) -> [f32; 4] {
-        if !self.zoom_1x1 {
+        if !self.zoom_1x1 || (self.guest_w <= 640.0 && self.guest_h <= 480.0) {
             return [0.0, 0.0, 1.0, 1.0];
         }
-        let u_span = 640.0 / 800.0;
-        let v_span = 480.0 / 600.0;
-        let u0 = (self.cursor_x / 800.0 - u_span * 0.5).clamp(0.0, 1.0 - u_span);
-        let v0 = (self.cursor_y / 600.0 - v_span * 0.5).clamp(0.0, 1.0 - v_span);
+        let u_span = (640.0 / self.guest_w).min(1.0);
+        let v_span = (480.0 / self.guest_h).min(1.0);
+        let u0 = (self.cursor_x / self.guest_w - u_span * 0.5).clamp(0.0, 1.0 - u_span);
+        let v0 = (self.cursor_y / self.guest_h - v_span * 0.5).clamp(0.0, 1.0 - v_span);
         [u0, v0, u0 + u_span, v0 + v_span]
     }
 }

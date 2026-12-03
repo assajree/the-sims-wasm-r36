@@ -101,9 +101,22 @@ impl Kernel {
             code
         };
 
+        let emit_whole_func_call = |op: i32| -> Seq {
+            let mut code = vec![Op::BLOCK, 0x40];
+            code.extend(i32c(op));
+            code.extend(i32c(0));
+            code.extend(i32c(0));
+            code.extend(i32c(0));
+            code.push(Op::CALL);
+            code.extend(crate::wasm::leb::uleb(nk_import));
+            code.extend([Op::I32_EQZ, Op::BR_IF, 0, Op::RETURN, Op::END]);
+            code
+        };
+
         match self {
             Self::Compositor565 => match address {
                 0x499c44 => Some(emit_span_call(1, *context.id.get(&0x499cd9)?)),
+                0x498830 => Some(emit_whole_func_call(7)),
                 0x49892f => Some(emit_span_call(2, *context.id.get(&0x4989c4)?)),
                 0x4989ff => Some(emit_span_call(3, *context.id.get(&0x498aa3)?)),
                 _ => None,
@@ -114,15 +127,7 @@ impl Kernel {
                     0x4697dd => 6,
                     _ => return None,
                 };
-                let mut code = vec![Op::BLOCK, 0x40];
-                code.extend(i32c(op));
-                code.extend(i32c(0));
-                code.extend(i32c(0));
-                code.extend(i32c(0));
-                code.push(Op::CALL);
-                code.extend(crate::wasm::leb::uleb(nk_import));
-                code.extend([Op::I32_EQZ, Op::BR_IF, 0, Op::RETURN, Op::END]);
-                Some(code)
+                Some(emit_whole_func_call(op))
             }
             // Short strings in Sims 1 (8-15 chars) run faster in register-promoted
             // inline Wasm (`hash::emit`) than crossing the Wasmtime host boundary.

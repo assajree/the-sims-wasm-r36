@@ -230,6 +230,15 @@ impl Kernel {
     pub fn take_packed_frame(&mut self) -> Option<crate::PackedFrame> {
         self.graphics.take_packed_frame()
     }
+    /// Enable opt-in lazy `Surface_Unlock` readback for non-primary surfaces.
+    pub fn set_lazy_unlock(&mut self, enabled: bool) {
+        self.graphics.set_lazy_unlock(enabled);
+    }
+    /// Flush any deferred `Surface_Unlock` guest pixel buffers into host `Surface.pixels`
+    /// (required before serializing a snapshot so all surfaces are self-contained).
+    pub fn sync_graphics_surfaces<M: GuestMemory>(&mut self, process: &Process<M>) -> Result<()> {
+        self.graphics.sync_all_surfaces(process)
+    }
     pub fn mouse_input(&mut self, x: i32, y: i32, buttons: u32) -> Result<()> {
         self.user.mouse_input(x, y, buttons)
     }

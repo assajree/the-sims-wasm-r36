@@ -79,7 +79,7 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 
 ---
 
-## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels — 🚧 IN PROGRESS (M3.1–M3.5 Deployed; M3.6 Next)
+## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels — 🚧 IN PROGRESS (M3.1–M3.6 Deployed; M3.7 Next)
 
 * [x] Profile CPU hot functions on physical R36H (`--profile-boot` in Neighborhood 1 and live 162s Residential Lot gameplay).
 * [x] *(Already done in Phase 1)* `.cwasm` compiled with `OptLevel::Speed` (`-O2`) + `generate_address_map(false)`; **do not** switch to `-Os`.
@@ -97,14 +97,15 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
   * Added `promote_native` (keeps CPU-register globals in Wasm locals / ARM64 registers across guest memory `load`/`store`s, publishing once at control/call barriers, `uses >= 2`), restricted `block_checkpoint` to function entry & loop headers only, and dropped per-block `TRAP_VA` writes in native AOT mode.
   * Reduced `.wasm` `62.50 → 53.53 MiB` (`-14.4%`), `.cwasm` `113.46 → 92.02 MiB` (`-18.9%`), and steady RSS `304.2 → 276.4 MiB` (`-27.8 MiB`).
   * **Verified Live R36H In-Lot FPS (after M3.1–M3.5)**: Buy/Build/Option idle **`12–16 FPS`**, Pause in Lot **`10–12 FPS`**, Live Mode (Play) **`4–8 FPS`** (up from `2 FPS`), Camera Pan in Buy Mode **`2 FPS`**.
-* [ ] **M3.6 Next Session Handoff — `640×480` Quick Resolution Experiment & Camera-Pan Optimization** *(User-confirmed via `/grill-me`)*:
-  1. **Quick `640×480` Test (Direct Deploy to R36H)**:
-     * In `crates/native-host/src/bin/compile_guest.rs`, patch 4 bytes in RAM before `Compiler::new(&exe_bytes)` (never modify `/mnt/d/Game/The Sims/Sims.exe`!): `0xf485b` (`800 → 640`, `0x00000280`) and `0xf4862` (`600 → 480`, `0x000001e0`) — cuts pixel count by **36%** (`480k → 307k` px) and gives **1:1 native pixel** output on R36H's `640×480` IPS panel.
-     * Update `crates/native-host/src/input.rs` (`lines 628–636, 843–846`) and `display.rs` (`lines 343–344`) to use dynamic guest framebuffer `width`/`height` instead of hardcoded `800`/`600`.
-     * Back up existing `/roms/ports/sims/saves/warmboot_v1.snap` to `warmboot_v1.snap.800x600.bak` (keep `save_journal.sms1` intact!), deploy `640×480` `.cwasm` + `sims-r36h.aarch64` directly to `/roms/ports/sims/`, and create a fresh `640×480` warm-start snapshot to evaluate real FPS gain vs UI clipping/overflow (`CreateACharBack.BMP`, `budgetback.bmp`, Control Panel `800px` width).
-  2. **Camera-Pan `2 FPS` Profiling & Additional Native NEON Kernels**:
-     * Enable `SIMS_PROFILE="1"` in `/roms/ports/sims/sims.cfg`, pan camera continuously in Lot for 10–15s, and inspect `sims.log` Top Hot Guest VAs to target remaining 2D redraw bottlenecks (`0x4bbfcc..0x4bc2f0` isometric Z-buffer span blitter, `0x499d1c`/`0x4988c6` compositor paths, `Surface_Lock`/`Unlock` copy reduction).
-  * **Build & Deploy Reminders**: Always pass `-e RUSTUP_HOME=/cargo-cache/rustup` in `docker run` to avoid re-downloading the Rust toolchain; check running game on R36H with `pidof sims-r36h.aarch64` (not `pgrep -x`, which truncates at 15 chars, and not unbracketed `pgrep -f`).
+* [x] **M3.6 `640×480` Experiment, Lazy `Surface_Unlock`, Whole-Function NEON `0x498830` & Continuous Camera Pan**:
+  * Tested in-RAM `640×480` patch (`compile_guest --res 640x480` + dynamic width/height in `input.rs`/`main.rs`) on physical R36H → confirmed UI clips off-screen (`UIGraphics.far` is `800×600`) and FPS did not improve; reverted R36H to `800×600`.
+  * Implemented opt-in **Lazy `Surface_Unlock` Readback** (`kernel.set_lazy_unlock(true)` + `host_pixels_current` in `crates/runtime/src/graphics/`): slashed `Surface_Unlock` from `11,362.8 ms` → **`97.8 ms`** (`116×` faster, `-99.1%`), lifting in-lot Pause FPS to **`16–18 FPS`**, while keeping all `218 + 19` upstream `sims-runtime` tests passing.
+  * Implemented **Whole-Function ARM64 NEON Kernel `op = 7`** for `0x498830` (`crates/compiler/src/translate/kernels.rs` + `crates/native-host/src/kernels.rs`), using 16-pixel `vmaxvq_u8` transparent-skip and `vminvq_u8` + `vst1q_u8`×2 32-byte opaque copy → eliminated `0x498830` (`25.29%` of guest CPU) completely from Top 25 Hot Guest VAs (`0.00%`) with bit-exact rendering.
+  * Fixed Right-Stick Camera Pan stopping after 1 step by adding 20 Hz (`50 ms`) `WM_KEYDOWN` (`repeat: true`) auto-repeat in `crates/native-host/src/input.rs`.
+* [ ] **M3.7 Next Targets — Runtime D3D & `Surface_Lock`/`Surface_Blt` Ping-Pong Elimination (`30.3 s` in 329s profile)**:
+  1. **`D3DDevice_DrawIndexedPrimitive` (`15,391.4 ms` / `18,450` calls)**: Reuse scratch `Vec` buffers in `Graphics`/`d3d::State` (eliminate per-draw allocations for vertex/index/light/point buffers), avoid cloning `Surface` structs per draw, and accelerate the 16-bit RGB565 triangle span rasterizer in `crates/runtime/src/graphics/d3d/raster.rs`.
+  2. **`Surface_Lock` (`7,207.4 ms`) + `Surface_Blt` (`7,707.8 ms`) `960 KiB` Ping-Pong**: Track dirty rects or allow `Surface_Blt` / `D3D` to operate directly on/sync only dirty rows so alternating Guest `Lock/Unlock` ↔ Host `Blt`/`D3D` on the `800×600` backbuffer stops copying `960 KiB` back and forth every draw cycle.
+  * **Build & Deploy Reminders**: Always pass `-e RUSTUP_HOME=/cargo-cache/rustup` in `docker run`; check running game on R36H with `pidof sims-r36h.aarch64`; keep runtime-only fields in `Surface`/`Graphics` marked `#[serde(skip)]` so `bincode` `warmboot_v1.snap` stays compatible.
 
 ---
 

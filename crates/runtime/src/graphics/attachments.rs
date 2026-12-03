@@ -18,6 +18,7 @@ impl Graphics {
         copy.pixels = Rc::new(zero_bytes(copy.pixels.len())?);
         copy.guest_pixels = 0;
         copy.guest_pixels_current = false;
+        copy.host_pixels_current = true;
         copy.dc = 0;
         copy.lock = None;
         copy.primary = false;

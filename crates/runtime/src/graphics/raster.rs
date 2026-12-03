@@ -67,8 +67,12 @@ impl Graphics {
     ) -> Result<u32> {
         let fast = name == "Surface_BltFast";
         let strict = name != "Surface_BltBatch";
-        let dest = &self.surfaces[&a[0]];
         let source_id = if fast { a[3] } else { a[2] };
+        self.sync_surface_from_guest(p, a[0])?;
+        if source_id != 0 && source_id != a[0] {
+            self.sync_surface_from_guest(p, source_id)?;
+        }
+        let dest = &self.surfaces[&a[0]];
         let source = self.surfaces.get(&source_id).cloned();
         let (dr, sr, flags, fx) = if fast {
             let Some(source) = &source else {

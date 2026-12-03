@@ -395,6 +395,7 @@ fn main() -> Result<()> {
         }
     }
     let already_restored = restored_run.is_some();
+    kernel.set_lazy_unlock(true);
 
     // 6. Initialize display/audio mode (headless vs SDL2 KMSDRM/GLES2 + Audio).
     let headless_mode = args.headless_out.is_some();
@@ -557,6 +558,7 @@ fn main() -> Result<()> {
                 mailbox.wait_frame(Duration::from_millis(16))
             };
             if let Some(frame) = frame_opt {
+                input_state.set_guest_size(frame.width, frame.height);
                 last_frame = Some(frame);
                 fps_frames += 1;
                 osd_frames += 1;

@@ -39,6 +39,10 @@ struct Args {
     /// Skip Wasmtime AOT .cwasm compilation (only emit .wasm, .meta.json, .blocks.bin)
     #[arg(long, default_value_t = false)]
     no_aot: bool,
+
+    /// Optional in-RAM Sims.exe default resolution patch (e.g. `640x480`; never modifies Sims.exe on disk)
+    #[arg(long)]
+    res: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -116,12 +120,44 @@ fn run(args: &Args) -> Result<PathBuf> {
     println!("Profile roots  : {}", roots.len());
 
     let exe_path = args.game_dir.join("Sims.exe");
-    let exe_bytes = fs::read(&exe_path).with_context(|| {
+    let mut exe_bytes = fs::read(&exe_path).with_context(|| {
         format!(
             "Failed to read {} (make sure you pass the folder containing Sims.exe, gimex.dll, ijl10.dll)",
             exe_path.display()
         )
     })?;
+
+    if let Some(res_str) = &args.res {
+        let (w_str, h_str) = res_str
+            .split_once('x')
+            .or_else(|| res_str.split_once('X'))
+            .with_context(|| format!("invalid --res '{res_str}' (expected WxH, e.g. 640x480)"))?;
+        let target_w: u32 = w_str
+            .parse()
+            .with_context(|| format!("invalid width in --res '{res_str}'"))?;
+        let target_h: u32 = h_str
+            .parse()
+            .with_context(|| format!("invalid height in --res '{res_str}'"))?;
+        if (target_w, target_h) != (800, 600) {
+            const OFF_W: usize = 0xf485b;
+            const OFF_H: usize = 0xf4862;
+            anyhow::ensure!(
+                exe_bytes.len() > OFF_H + 4,
+                "Sims.exe too small for resolution patch"
+            );
+            let cur_w = u32::from_le_bytes(exe_bytes[OFF_W..OFF_W + 4].try_into().unwrap());
+            let cur_h = u32::from_le_bytes(exe_bytes[OFF_H..OFF_H + 4].try_into().unwrap());
+            anyhow::ensure!(
+                cur_w == 800 && cur_h == 600,
+                "unexpected bytes at 0xf485b/0xf4862: got {cur_w}x{cur_h}, expected 800x600"
+            );
+            exe_bytes[OFF_W..OFF_W + 4].copy_from_slice(&target_w.to_le_bytes());
+            exe_bytes[OFF_H..OFF_H + 4].copy_from_slice(&target_h.to_le_bytes());
+            println!(
+                "Patched in-RAM : 0xf485b/0xf4862 = 800x600 -> {target_w}x{target_h} (Sims.exe on disk untouched)"
+            );
+        }
+    }
 
     println!("\n[1/3] Translating x86 PE binaries -> WebAssembly 1.0...");
     let t_wasm = Instant::now();

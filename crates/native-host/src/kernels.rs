@@ -113,6 +113,7 @@ pub fn handle_native_kernel(
         4 => string_hash(caller, budget_u),
         5 => rect_scan_index(caller),
         6 => rect_scan_last_or_max(caller),
+        7 => compositor_alpha_whole(caller),
         _ => 0,
     }
 }
@@ -645,5 +646,186 @@ fn rect_scan_last_or_max(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     set_reg(&regs, caller, EAX, result);
     set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
     set_reg(&regs, caller, ESP, esp.wrapping_add(8));
+    1
+}
+
+/// Compute tight `[min_addr, span_len)` bounds for a 2D strided plane (supports negative pitch).
+#[inline(always)]
+fn plane_bounds(
+    base: u32,
+    pitch: i32,
+    row_bytes: u32,
+    height: u32,
+    mem_len: usize,
+) -> Option<(u32, u32)> {
+    if height == 0 || row_bytes == 0 {
+        return Some((base, 0));
+    }
+    let first = i64::from(base);
+    let last = first.checked_add(i64::from(height - 1).checked_mul(i64::from(pitch))?)?;
+    let min_addr = first.min(last);
+    let max_end = first.max(last).checked_add(i64::from(row_bytes))?;
+    if min_addr < 0 || max_end < min_addr || (max_end as u64) > (mem_len as u64) {
+        return None;
+    }
+    Some((min_addr as u32, (max_end - min_addr) as u32))
+}
+
+/// `op = 7`: Whole-function replacement for `0x00498830` (`__fastcall`, `ret 0x1c`).
+/// Signature:
+///   ecx = dst_base (RGB565), edx = src_base (RGB565)
+///   [esp+0x00] = ret_addr
+///   [esp+0x04] = alpha_base (u8), [esp+0x08] = dst_pitch, [esp+0x0c] = src_pitch,
+///   [esp+0x10] = alpha_pitch, [esp+0x14] = width, [esp+0x18] = height, [esp+0x1c] = alpha_bias.
+/// Eliminates ~25% of in-lot / camera-pan guest CPU (`0x498ab6`, `0x4988c6`, `0x4989dc`, etc.)
+/// using ARM64 NEON 16-pixel transparent-skip & opaque 32-byte memcpy fast-paths.
+fn compositor_alpha_whole(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let dst_base = get_reg(&regs, caller, ECX);
+    let src_base = get_reg(&regs, caller, EDX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(esp, 0x20, mem_len) || !within(BLEND, 32768, mem_len) {
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, alpha_base, dst_pitch, src_pitch, alpha_pitch, width_i, height, alpha_bias) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp.wrapping_add(0x04)),
+            read_u32_le(base, esp.wrapping_add(0x08)) as i32,
+            read_u32_le(base, esp.wrapping_add(0x0c)) as i32,
+            read_u32_le(base, esp.wrapping_add(0x10)) as i32,
+            read_u32_le(base, esp.wrapping_add(0x14)) as i32,
+            read_u32_le(base, esp.wrapping_add(0x18)),
+            read_u32_le(base, esp.wrapping_add(0x1c)) as i32,
+        )
+    };
+
+    if height == 0 {
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(0x20));
+        return 1;
+    }
+    if width_i <= 0 {
+        return 0;
+    }
+    let width = width_i as u32;
+    let Some(row_bytes_16) = width.checked_mul(2) else {
+        return 0;
+    };
+
+    let Some((dst_min, dst_len)) = plane_bounds(dst_base, dst_pitch, row_bytes_16, height, mem_len)
+    else {
+        return 0;
+    };
+    let Some((src_min, src_len)) = plane_bounds(src_base, src_pitch, row_bytes_16, height, mem_len)
+    else {
+        return 0;
+    };
+    let Some((alpha_min, alpha_len)) =
+        plane_bounds(alpha_base, alpha_pitch, width, height, mem_len)
+    else {
+        return 0;
+    };
+
+    if !disjoint(dst_min, dst_len, src_min, src_len)
+        || !disjoint(dst_min, dst_len, alpha_min, alpha_len)
+        || !disjoint(dst_min, dst_len, BLEND, 32768)
+    {
+        return 0;
+    }
+
+    unsafe {
+        let blend_ptr = base.add(BLEND as usize);
+        let w = width as usize;
+        // Iterate bottom-up (y = height - 1 down to 0) to match 0x498830 exact row order.
+        let mut y = height;
+        while y > 0 {
+            y -= 1;
+            let yi = y as i64;
+            let dst_off = (i64::from(dst_base) + yi * i64::from(dst_pitch)) as usize;
+            let src_off = (i64::from(src_base) + yi * i64::from(src_pitch)) as usize;
+            let alp_off = (i64::from(alpha_base) + yi * i64::from(alpha_pitch)) as usize;
+
+            let dst_row = base.add(dst_off);
+            let src_row = base.add(src_off);
+            let alp_row = base.add(alp_off);
+
+            let mut x = 0usize;
+            #[cfg(target_arch = "aarch64")]
+            if alpha_bias == 0 {
+                use std::arch::aarch64::{vld1q_u8, vmaxvq_u8, vminvq_u8, vst1q_u8};
+                while x + 16 <= w {
+                    let va = vld1q_u8(alp_row.add(x));
+                    if vmaxvq_u8(va) <= 7 {
+                        // All 16 pixels transparent -> skip immediately.
+                        x += 16;
+                        continue;
+                    }
+                    if vminvq_u8(va) >= 248 {
+                        // All 16 pixels opaque -> 32-byte NEON copy.
+                        let sp = src_row.add(x * 2);
+                        let dp = dst_row.add(x * 2);
+                        vst1q_u8(dp, vld1q_u8(sp));
+                        vst1q_u8(dp.add(16), vld1q_u8(sp.add(16)));
+                        x += 16;
+                        continue;
+                    }
+                    // Mixed span: handle 16 pixels scalar.
+                    let end = x + 16;
+                    while x < end {
+                        let a = *alp_row.add(x);
+                        if a >= 248 {
+                            let sp = src_row.add(x * 2);
+                            let dp = dst_row.add(x * 2);
+                            *dp = *sp;
+                            *dp.add(1) = *sp.add(1);
+                        } else if a > 7 {
+                            let sp = src_row.add(x * 2);
+                            let dp = dst_row.add(x * 2);
+                            let sv = u32::from(u16::from_le_bytes([*sp, *sp.add(1)]));
+                            let dv = u32::from(u16::from_le_bytes([*dp, *dp.add(1)]));
+                            let t1 = (u32::from(a) >> 3) << 5;
+                            let (res, _, _, _) = blend_channels(blend_ptr, sv, dv, t1);
+                            let b = (res as u16).to_le_bytes();
+                            *dp = b[0];
+                            *dp.add(1) = b[1];
+                        }
+                        x += 1;
+                    }
+                }
+            }
+
+            while x < w {
+                let a = i32::from(*alp_row.add(x)) + alpha_bias;
+                if a >= 248 {
+                    let sp = src_row.add(x * 2);
+                    let dp = dst_row.add(x * 2);
+                    *dp = *sp;
+                    *dp.add(1) = *sp.add(1);
+                } else if a > 7 {
+                    let sp = src_row.add(x * 2);
+                    let dp = dst_row.add(x * 2);
+                    let sv = u32::from(u16::from_le_bytes([*sp, *sp.add(1)]));
+                    let dv = u32::from(u16::from_le_bytes([*dp, *dp.add(1)]));
+                    let t1 = ((a as u32) >> 3) << 5;
+                    let (res, _, _, _) = blend_channels(blend_ptr, sv, dv, t1);
+                    let b = (res as u16).to_le_bytes();
+                    *dp = b[0];
+                    *dp.add(1) = b[1];
+                }
+                x += 1;
+            }
+        }
+    }
+
+    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+    set_reg(&regs, caller, ESP, esp.wrapping_add(0x20));
     1
 }

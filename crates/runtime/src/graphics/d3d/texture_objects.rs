@@ -29,13 +29,11 @@ impl Graphics {
                 },
             ),
             "D3DTexture_Load" => {
-                let Some(source) = self
-                    .d3d
-                    .textures
-                    .get(&a[1])
-                    .and_then(|id| self.surfaces.get(id))
-                    .cloned()
-                else {
+                let Some(&src_id) = self.d3d.textures.get(&a[1]) else {
+                    return Ok(INVALID);
+                };
+                self.sync_surface_from_guest(p, src_id)?;
+                let Some(source) = self.surfaces.get(&src_id).cloned() else {
                     return Ok(INVALID);
                 };
                 let target = &self.surfaces[&id];

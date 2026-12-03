@@ -1609,6 +1609,7 @@ fn finish_call(
                     let core = host.core_mut();
                     let _ = core.storage.flush_files(&mut core.kernel);
                     let _ = core.storage.flush_registry(&mut core.kernel);
+                    let _ = core.kernel.sync_graphics_surfaces(&core.process);
                     let mono_ms = host.monotonic_ms_locked();
                     match save_warm_snapshot(
                         &cfg.path,
