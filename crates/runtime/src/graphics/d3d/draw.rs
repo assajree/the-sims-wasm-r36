@@ -77,9 +77,10 @@ impl Graphics {
         if !transformed && lights.iter().any(|l| l.enabled && l.kind > 4) {
             return Ok(NOT_IMPLEMENTED);
         }
+        let xform = vertices::DrawTransform::new(device);
         let points: Vec<_> = bytes
             .chunks_exact(stride)
-            .map(|b| vertices::decode(b, fvf, device, &view, material.as_ref(), &lights))
+            .map(|b| vertices::decode(b, fvf, &xform, &view, material.as_ref(), &lights))
             .collect();
         let texture = self
             .d3d
@@ -144,24 +145,13 @@ impl Graphics {
         };
         let mut extents = device.clip_extents;
         let update = a[if indexed { 7 } else { 5 }] & 8 == 0;
+        let proj = view.projection();
         let mut triangles = 0u32;
         self.with_d3d_target(id, |target| {
-            let mut emit = |i: usize, j: usize, k: usize| {
-                let triangle = [points[indices[i]], points[indices[j]], points[indices[k]]];
-                let polygon: Vec<[f64; 7]> = if transformed {
-                    triangle
-                        .iter()
-                        .map(|p| std::array::from_fn(|i| p[i]))
-                        .collect()
-                } else {
-                    math::clip(&triangle)
-                        .iter()
-                        .map(|v| math::project(*v, &view.projection()))
-                        .collect()
-                };
+            let mut update_bounds = |pts: &[[f64; 7]]| {
                 if update {
                     if let Some(bounds) = extents.as_mut() {
-                        for p in &polygon {
+                        for p in pts {
                             bounds[0] = bounds[0].min(p[0].max(options.clip[0]));
                             bounds[1] = bounds[1].max(p[0].min(options.clip[2]));
                             bounds[2] = bounds[2].min(p[1].max(options.clip[1]));
@@ -171,8 +161,52 @@ impl Graphics {
                         }
                     }
                 }
-                for n in 1..polygon.len().saturating_sub(1) {
-                    raster::triangle(target, &options, [polygon[0], polygon[n], polygon[n + 1]]);
+            };
+            let mut emit = |i: usize, j: usize, k: usize| {
+                let t0 = points[indices[i]];
+                let t1 = points[indices[j]];
+                let t2 = points[indices[k]];
+                if transformed {
+                    let tri = [
+                        [t0[0], t0[1], t0[2], t0[3], t0[4], t0[5], t0[6]],
+                        [t1[0], t1[1], t1[2], t1[3], t1[4], t1[5], t1[6]],
+                        [t2[0], t2[1], t2[2], t2[3], t2[4], t2[5], t2[6]],
+                    ];
+                    update_bounds(&tri);
+                    raster::triangle(target, &options, tri);
+                } else {
+                    let inside = |v: &[f64; 10]| {
+                        let w = v[3];
+                        w > 0.0
+                            && v[0] >= -w
+                            && v[0] <= w
+                            && v[1] >= -w
+                            && v[1] <= w
+                            && v[2] >= 0.0
+                            && v[2] <= w
+                    };
+                    if inside(&t0) && inside(&t1) && inside(&t2) {
+                        let tri = [
+                            math::project(t0, &proj),
+                            math::project(t1, &proj),
+                            math::project(t2, &proj),
+                        ];
+                        update_bounds(&tri);
+                        raster::triangle(target, &options, tri);
+                    } else {
+                        let polygon: Vec<[f64; 7]> = math::clip(&[t0, t1, t2])
+                            .iter()
+                            .map(|v| math::project(*v, &proj))
+                            .collect();
+                        update_bounds(&polygon);
+                        for n in 1..polygon.len().saturating_sub(1) {
+                            raster::triangle(
+                                target,
+                                &options,
+                                [polygon[0], polygon[n], polygon[n + 1]],
+                            );
+                        }
+                    }
                 }
                 triangles = triangles.wrapping_add(1);
             };

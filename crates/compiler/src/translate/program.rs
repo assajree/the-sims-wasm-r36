@@ -35,7 +35,7 @@ use crate::wasm::{
 };
 use crate::{guestmem::GuestMem, pe::PeInfo};
 use dispatch::{emit_idx_of, emit_run, emit_run_at, tramp_body};
-use function::emit_function;
+use function::emit_function_with_options;
 pub use model::{InsnMapEntry, ModuleImage, Program};
 use segments::seg_ids;
 use std::collections::HashMap;
@@ -52,6 +52,20 @@ pub fn translate_program(
     info: &PeInfo,
     extra_roots: &[u32],
     modules: &[ModuleImage],
+) -> Result<Program, EmitError> {
+    translate_program_native(image, base, entry, info, extra_roots, modules, false)
+}
+
+/// Discover all functions and translate to one wasm module, optionally emitting
+/// `env.nativeKernel` host fast-paths and relaxed checkpoint intervals.
+pub fn translate_program_native(
+    image: &GuestMem,
+    base: u32,
+    entry: u32,
+    info: &PeInfo,
+    extra_roots: &[u32],
+    modules: &[ModuleImage],
+    native_kernels: bool,
 ) -> Result<Program, EmitError> {
     let mut diagnostics = Vec::new();
     let mut funcs = discovery::discover(
@@ -73,7 +87,12 @@ pub fn translate_program(
     for gname in abi::REG_GLOBALS {
         b.add_imported_global(gname);
     }
-    let budget = b.add_private_i32_global(super::scheduling::BLOCK_INTERVAL);
+    let block_interval = if native_kernels {
+        super::scheduling::BLOCK_INTERVAL_NATIVE
+    } else {
+        super::scheduling::BLOCK_INTERVAL
+    };
+    let budget = b.add_private_i32_global(block_interval);
     debug_assert_eq!(
         budget,
         u32::from(super::scheduling::CHECKPOINT_BUDGET_GLOBAL)
@@ -86,7 +105,13 @@ pub fn translate_program(
     b.import_memory(GUEST_MIN_PAGES, Some(GUEST_MAX_PAGES));
     let dispatch_import = b.add_import("env", "dispatch", i32_void);
     let block_trace_import = b.add_import("env", "blockTrace", i32_void);
-    let fc = b.imported_func_count(); // 2
+    let native_kernel_import = if native_kernels {
+        let nk_type = b.add_type(&[I32, I32, I32, I32], &[I32]);
+        Some(b.add_import("env", "nativeKernel", nk_type))
+    } else {
+        None
+    };
+    let fc = b.imported_func_count(); // 2 (or 3 with nativeKernel)
 
     // function index mapping
     let mut func_idx_of: HashMap<u32, i32> = HashMap::new();
@@ -151,7 +176,7 @@ pub fn translate_program(
             block_trace: Some(block_trace_import),
         };
         let kernel = super::kernels::recognize(image, base, *addr);
-        let body = emit_function(
+        let body = emit_function_with_options(
             blocks,
             index,
             &ctx,
@@ -159,6 +184,8 @@ pub fn translate_program(
             &mut map,
             &mut diagnostics,
             kernel.as_ref(),
+            native_kernel_import,
+            block_interval,
         )
         .map_err(|error| {
             EmitError::new(

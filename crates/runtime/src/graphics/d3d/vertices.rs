@@ -7,10 +7,83 @@ pub(super) fn stride(fvf: u32) -> usize {
         + if fvf & 128 != 0 { 4 } else { 0 }
         + if fvf & 256 != 0 { 8 } else { 0 }
 }
+pub(super) struct DrawTransform {
+    world: math::Mat4,
+    view_proj: math::Mat4,
+    world_translation: [f64; 3],
+    normal_cofactors: [f64; 9],
+    normal_inv_det: f64,
+    normalize_normals: bool,
+    ambient: u32,
+}
+
+impl DrawTransform {
+    pub(super) fn new(device: &device::Device) -> Self {
+        let world = device.matrices[0];
+        let v = &device.matrices[1];
+        let p = &device.matrices[2];
+        let mut view_proj = [0.0f64; 16];
+        for row in 0..4 {
+            for col in 0..4 {
+                view_proj[row * 4 + col] = v[row * 4] * p[col]
+                    + v[row * 4 + 1] * p[4 + col]
+                    + v[row * 4 + 2] * p[8 + col]
+                    + v[row * 4 + 3] * p[12 + col];
+            }
+        }
+        let [a, b, c, d, e, f, g, h, i] = [
+            world[0], world[1], world[2], world[4], world[5], world[6], world[8], world[9],
+            world[10],
+        ];
+        let normal_cofactors = [
+            e * i - f * h,
+            f * g - d * i,
+            d * h - e * g,
+            c * h - b * i,
+            a * i - c * g,
+            b * g - a * h,
+            b * f - c * e,
+            c * d - a * f,
+            a * e - b * d,
+        ];
+        let det = a * normal_cofactors[0] + b * normal_cofactors[1] + c * normal_cofactors[2];
+        let normal_inv_det = if det == 0.0 { 0.0 } else { 1.0 / det };
+        Self {
+            world,
+            view_proj,
+            world_translation: [world[12], world[13], world[14]],
+            normal_cofactors,
+            normal_inv_det,
+            normalize_normals: device.render.get(139).unwrap_or(0) != 0,
+            ambient: device.light_states.get(2).unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    fn transform_normal(&self, vector: [f64; 3]) -> [f64; 3] {
+        let result = if self.normal_inv_det == 0.0 {
+            [0.0; 3]
+        } else {
+            let c = &self.normal_cofactors;
+            let inv = self.normal_inv_det;
+            [
+                (vector[0] * c[0] + vector[1] * c[3] + vector[2] * c[6]) * inv,
+                (vector[0] * c[1] + vector[1] * c[4] + vector[2] * c[7]) * inv,
+                (vector[0] * c[2] + vector[1] * c[5] + vector[2] * c[8]) * inv,
+            ]
+        };
+        if self.normalize_normals {
+            math::unit(result)
+        } else {
+            result
+        }
+    }
+}
+
 pub(super) fn decode(
     bytes: &[u8],
     fvf: u32,
-    device: &device::Device,
+    xform: &DrawTransform,
     viewport: &Viewport,
     material: Option<&math::Material>,
     lights: &[math::Light],
@@ -19,7 +92,7 @@ pub(super) fn decode(
     let transformed = fvf & 14 == 4;
     let mut offset = if transformed { 16 } else { 12 };
     let normal = if fvf & 16 != 0 {
-        let value = std::array::from_fn(|i| f(offset + i * 4));
+        let value = [f(offset), f(offset + 4), f(offset + 8)];
         offset += 12;
         value
     } else {
@@ -55,25 +128,18 @@ pub(super) fn decode(
             0.,
         ];
     }
-    let world = math::transform(position, &device.matrices[0]);
-    let mut clip = math::transform(
-        math::transform(world, &device.matrices[1]),
-        &device.matrices[2],
-    );
+    let world = math::transform(position, &xform.world);
+    let mut clip = math::transform(world, &xform.view_proj);
     for i in 0..3 {
         clip[i] = clip[i] * viewport.scale[i] + viewport.offset[i] * clip[3];
     }
     let rgba = if fvf & 16 != 0 {
         math::light(
             [world[0], world[1], world[2]],
-            std::array::from_fn(|i| device.matrices[0][12 + i]),
-            math::normal(
-                normal,
-                &device.matrices[0],
-                device.render.get(139).unwrap_or(0) != 0,
-            ),
+            xform.world_translation,
+            xform.transform_normal(normal),
             material,
-            device.light_states.get(2).unwrap_or(0),
+            xform.ambient,
             lights,
         )
     } else {

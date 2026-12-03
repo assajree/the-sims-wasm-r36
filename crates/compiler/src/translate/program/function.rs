@@ -6,7 +6,9 @@ use super::segments::{build_segments, seg_ids};
 use crate::translate::emit_helpers::{i32c, reg, set_reg, Seq};
 use crate::translate::error::EmitError;
 use crate::translate::layout::{ENTRY_SP, NEXT};
-use crate::translate::scheduling::{block_checkpoint, checkpoint, STRAIGHT_LINE_INTERVAL};
+use crate::translate::scheduling::{
+    block_checkpoint_with_interval, checkpoint, BLOCK_INTERVAL, STRAIGHT_LINE_INTERVAL,
+};
 use crate::translate::{
     abi,
     blocks::Block,
@@ -27,6 +29,31 @@ pub(super) fn emit_function(
     map: &mut Vec<InsnMapEntry>,
     diagnostics: &mut Vec<String>,
     kernel: Option<&crate::translate::kernels::Kernel>,
+) -> Result<Seq, EmitError> {
+    emit_function_with_options(
+        blocks,
+        block_index,
+        ctx,
+        entry_va,
+        map,
+        diagnostics,
+        kernel,
+        None,
+        BLOCK_INTERVAL,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_function_with_options(
+    blocks: &[Block],
+    block_index: &HashMap<u32, usize>,
+    ctx: &EmitCtx,
+    entry_va: u32,
+    map: &mut Vec<InsnMapEntry>,
+    diagnostics: &mut Vec<String>,
+    kernel: Option<&crate::translate::kernels::Kernel>,
+    native_kernel: Option<u32>,
+    block_interval: i32,
 ) -> Result<Seq, EmitError> {
     let (id_map, _) = seg_ids(blocks, block_index);
     let segs = build_segments(blocks, block_index);
@@ -72,9 +99,13 @@ pub(super) fn emit_function(
         let flow = ForwardFlow::new(i, ordered.len());
         let loop_depth = flow.loop_depth() as i32;
         let seg = &segs[va];
-        out.extend(block_checkpoint(ctx.block_trace, *va));
+        out.extend(block_checkpoint_with_interval(
+            ctx.block_trace,
+            *va,
+            block_interval,
+        ));
         if let Some(kernel) = kernel {
-            if let Some(kernel) = kernel.emit(*va, ctx, loop_depth) {
+            if let Some(kernel) = kernel.emit(*va, ctx, loop_depth, native_kernel) {
                 let first = &blocks[seg.insn_indices[0].0].insns[seg.insn_indices[0].1];
                 map.push(InsnMapEntry {
                     wasm_off: out.len() as u32,

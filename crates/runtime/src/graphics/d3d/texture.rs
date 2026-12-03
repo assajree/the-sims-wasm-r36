@@ -17,7 +17,28 @@ pub(super) struct TextureSampler<'a> {
     pub linear: bool,
     pub border: u32,
 }
+const LUT5: [u32; 32] = {
+    let mut t = [0u32; 32];
+    let mut i = 0;
+    while i < 32 {
+        t[i] = ((i as u32) * 255 + 15) / 31;
+        i += 1;
+    }
+    t
+};
+
+const LUT6: [u32; 64] = {
+    let mut t = [0u32; 64];
+    let mut i = 0;
+    while i < 64 {
+        t[i] = ((i as u32) * 255 + 31) / 63;
+        i += 1;
+    }
+    t
+};
+
 impl TextureSampler<'_> {
+    #[inline]
     pub fn sample(&self, u: f64, v: f64) -> u32 {
         if !u.is_finite() || !v.is_finite() {
             return 0;
@@ -34,23 +55,33 @@ impl TextureSampler<'_> {
         let fx = x - ix;
         let fy = y - iy;
         let (px, py) = (ix as i64, iy as i64);
-        let colors = [
-            self.texel(px, py),
-            self.texel(px.saturating_add(1), py),
-            self.texel(px, py.saturating_add(1)),
-            self.texel(px.saturating_add(1), py.saturating_add(1)),
-        ]
-        .map(unpack);
-        let weights = [
-            (1.0 - fx) * (1.0 - fy),
-            fx * (1.0 - fy),
-            (1.0 - fx) * fy,
-            fx * fy,
-        ];
-        pack_color(std::array::from_fn(|channel| {
-            (0..4).map(|i| colors[i][channel] * weights[i]).sum()
-        }))
+        let c00 = self.texel(px, py);
+        let c10 = self.texel(px.saturating_add(1), py);
+        let c01 = self.texel(px, py.saturating_add(1));
+        let c11 = self.texel(px.saturating_add(1), py.saturating_add(1));
+        let w00 = (1.0 - fx) * (1.0 - fy);
+        let w10 = fx * (1.0 - fy);
+        let w01 = (1.0 - fx) * fy;
+        let w11 = fx * fy;
+        let r = ((c00 >> 16) & 255) as f64 * w00
+            + ((c10 >> 16) & 255) as f64 * w10
+            + ((c01 >> 16) & 255) as f64 * w01
+            + ((c11 >> 16) & 255) as f64 * w11;
+        let g = ((c00 >> 8) & 255) as f64 * w00
+            + ((c10 >> 8) & 255) as f64 * w10
+            + ((c01 >> 8) & 255) as f64 * w01
+            + ((c11 >> 8) & 255) as f64 * w11;
+        let b = (c00 & 255) as f64 * w00
+            + (c10 & 255) as f64 * w10
+            + (c01 & 255) as f64 * w01
+            + (c11 & 255) as f64 * w11;
+        let a = (c00 >> 24) as f64 * w00
+            + (c10 >> 24) as f64 * w10
+            + (c01 >> 24) as f64 * w01
+            + (c11 >> 24) as f64 * w11;
+        pack_color([r, g, b, a])
     }
+    #[inline]
     fn texel(&self, x: i64, y: i64) -> u32 {
         if self.width == 0 || self.height == 0 {
             return 0;
@@ -80,9 +111,13 @@ impl TextureSampler<'_> {
         let Some(source) = self.pixels.get(offset..end) else {
             return 0;
         };
-        let mut value = [0; 4];
-        value[..bytes].copy_from_slice(source);
-        let pixel = u32::from_le_bytes(value);
+        let pixel = match bytes {
+            1 => u32::from(source[0]),
+            2 => u32::from(u16::from_le_bytes([source[0], source[1]])),
+            3 => u32::from(source[0]) | (u32::from(source[1]) << 8) | (u32::from(source[2]) << 16),
+            4 => u32::from_le_bytes([source[0], source[1], source[2], source[3]]),
+            _ => return 0,
+        };
         if self
             .color_key
             .is_some_and(|(low, high)| pixel >= low && pixel <= high)
@@ -98,12 +133,46 @@ impl TextureSampler<'_> {
                 | u32::from(color[1]) << 8
                 | u32::from(color[2]);
         }
+        // Fast paths for the standard DirectDraw texture formats.
+        match self.masks {
+            [0xf800, 0x07e0, 0x001f, 0] => {
+                return 0xff00_0000
+                    | (LUT5[((pixel >> 11) & 31) as usize] << 16)
+                    | (LUT6[((pixel >> 5) & 63) as usize] << 8)
+                    | LUT5[(pixel & 31) as usize];
+            }
+            [0x7c00, 0x03e0, 0x001f, 0x8000] => {
+                let a = if (pixel & 0x8000) != 0 { 0xff00_0000 } else { 0 };
+                return a
+                    | (LUT5[((pixel >> 10) & 31) as usize] << 16)
+                    | (LUT5[((pixel >> 5) & 31) as usize] << 8)
+                    | LUT5[(pixel & 31) as usize];
+            }
+            [0x0f00, 0x00f0, 0x000f, 0xf000] => {
+                let a = (pixel >> 12) & 15;
+                let r = (pixel >> 8) & 15;
+                let g = (pixel >> 4) & 15;
+                let b = pixel & 15;
+                return (((a << 4) | a) << 24)
+                    | (((r << 4) | r) << 16)
+                    | (((g << 4) | g) << 8)
+                    | ((b << 4) | b);
+            }
+            [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0] => {
+                return 0xff00_0000 | (pixel & 0x00ff_ffff);
+            }
+            [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000] => {
+                return pixel;
+            }
+            _ => {}
+        }
         channel(pixel, self.masks[3], 255) << 24
             | channel(pixel, self.masks[0], 0) << 16
             | channel(pixel, self.masks[1], 0) << 8
             | channel(pixel, self.masks[2], 0)
     }
 }
+#[inline]
 fn coordinate(x: i64, size: i64, mode: u32) -> i64 {
     match mode {
         3 => x.clamp(0, size - 1),
@@ -122,73 +191,91 @@ fn coordinate(x: i64, size: i64, mode: u32) -> i64 {
                 2 * size - 1 - value
             }
         }
-        _ => x.rem_euclid(size),
+        _ => {
+            if (size & (size - 1)) == 0 {
+                x & (size - 1)
+            } else {
+                x.rem_euclid(size)
+            }
+        }
     }
 }
-fn byte(value: f64) -> u32 {
-    (value.clamp(0.0, 255.0) + 0.5).floor() as u32
-}
+#[inline]
 fn channel(pixel: u32, mask: u32, empty: u32) -> u32 {
     if mask == 0 {
         return empty;
     }
     let shift = mask.trailing_zeros();
-    byte(f64::from((pixel & mask) >> shift) * 255.0 / f64::from(mask >> shift))
-}
-fn unpack(color: u32) -> [f64; 4] {
-    [
-        (color >> 16 & 255) as f64,
-        (color >> 8 & 255) as f64,
-        (color & 255) as f64,
-        (color >> 24) as f64,
-    ]
+    let max = mask >> shift;
+    let v = (pixel & mask) >> shift;
+    match max {
+        255 => v,
+        31 => LUT5[v as usize],
+        63 => LUT6[v as usize],
+        15 => (v << 4) | v,
+        1 => if v != 0 { 255 } else { 0 },
+        _ => (f64::from(v) * 255.0 / f64::from(max) + 0.5).floor() as u32,
+    }
 }
 /// Old packed stage descriptor: color op/arg1/arg2, alpha op/arg1/arg2, texture factor.
+#[inline]
 pub(super) fn combine(stage: &[u32; 7], diffuse: u32, texture: u32) -> u32 {
-    let argument = |index, shift| {
+    #[inline(always)]
+    fn argument(stage: &[u32; 7], diffuse: u32, texture: u32, index: usize, shift: u32) -> u32 {
         let selector = stage[index];
         let source = match selector & 15 {
             2 => texture,
             3 => stage[6],
             _ => diffuse,
         };
-        let value = ((source >> if selector & 32 != 0 { 24 } else { shift }) & 255) as f64;
+        let value = (source >> if selector & 32 != 0 { 24 } else { shift }) & 255;
         if selector & 16 != 0 {
-            255.0 - value
+            255 - value
         } else {
             value
         }
-    };
-    let mut result = 0;
-    for shift in [0, 8, 16] {
-        result |= byte(operation(
-            stage[0],
-            argument(1, shift),
-            argument(2, shift),
-            (texture >> 24) as f64,
-        )) << shift;
     }
-    result |= if stage[3] == 1 {
-        diffuse & 0xff00_0000
+    #[inline(always)]
+    fn op_u32(op: u32, a: u32, b: u32, alpha: u32) -> u32 {
+        match op {
+            2 => a,
+            3 => b,
+            4 => (a * b + 127) / 255,
+            7 => (a + b).min(255),
+            13 => (a * alpha + b * (255 - alpha) + 127) / 255,
+            _ => b,
+        }
+    }
+    let tex_alpha = texture >> 24;
+    let b = op_u32(
+        stage[0],
+        argument(stage, diffuse, texture, 1, 0),
+        argument(stage, diffuse, texture, 2, 0),
+        tex_alpha,
+    );
+    let g = op_u32(
+        stage[0],
+        argument(stage, diffuse, texture, 1, 8),
+        argument(stage, diffuse, texture, 2, 8),
+        tex_alpha,
+    );
+    let r = op_u32(
+        stage[0],
+        argument(stage, diffuse, texture, 1, 16),
+        argument(stage, diffuse, texture, 2, 16),
+        tex_alpha,
+    );
+    let a = if stage[3] == 1 {
+        diffuse >> 24
     } else {
-        byte(operation(
+        op_u32(
             stage[3],
-            argument(4, 24),
-            argument(5, 24),
-            (texture >> 24) as f64,
-        )) << 24
+            argument(stage, diffuse, texture, 4, 24),
+            argument(stage, diffuse, texture, 5, 24),
+            tex_alpha,
+        )
     };
-    result
-}
-fn operation(op: u32, a: f64, b: f64, alpha: f64) -> f64 {
-    match op {
-        2 => a,
-        3 => b,
-        4 => a * b / 255.0,
-        7 => (a + b).min(255.0),
-        13 => (a * alpha + b * (255.0 - alpha)) / 255.0,
-        _ => b,
-    }
+    (a << 24) | (r << 16) | (g << 8) | b
 }
 #[cfg(test)]
 #[path = "../../../tests/unit/graphics/d3d/texture.rs"]

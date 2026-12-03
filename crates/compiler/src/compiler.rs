@@ -1,6 +1,6 @@
 use crate::guestmem::GuestMem;
 use crate::pe::{self, PeInfo};
-use crate::translate::program::{translate_program, ModuleImage};
+use crate::translate::program::{translate_program_native, ModuleImage};
 use serde::Serialize;
 use std::fmt;
 
@@ -134,6 +134,7 @@ pub struct Compiler {
     executable: PeInfo,
     modules: Vec<(u32, PeInfo)>,
     relocation_spans: Vec<(u32, u32)>,
+    native_kernels: bool,
 }
 
 impl Compiler {
@@ -146,7 +147,15 @@ impl Compiler {
             executable: info,
             modules: Vec::new(),
             relocation_spans: Vec::new(),
+            native_kernels: false,
         })
+    }
+
+    /// Enable native host fast-path imports (`env.nativeKernel`) and relaxed
+    /// checkpoint intervals for AOT targets (e.g. R36H ARM64).
+    pub fn with_native_kernels(&mut self, enabled: bool) -> &mut Self {
+        self.native_kernels = enabled;
+        self
     }
 
     /// Map a DLL at its runtime load address before discovering its functions.
@@ -222,13 +231,14 @@ impl Compiler {
                 info,
             })
             .collect();
-        let program = translate_program(
+        let program = translate_program_native(
             &self.memory,
             0,
             self.executable.entry_va,
             &self.executable,
             roots,
             &modules,
+            self.native_kernels,
         )
         .map_err(|error| CompileError(error.to_string()))?;
         if program

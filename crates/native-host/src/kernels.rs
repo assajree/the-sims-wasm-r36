@@ -1,0 +1,483 @@
+//! Native ARM64/host fast-path implementations for `env.nativeKernel(op, a0, a1, a2) -> i32`.
+//!
+//! Each kernel mirrors the exact architectural side-effects (memory + x86 registers + flags)
+//! of the recognized Complete Collection routines in `crates/compiler/src/translate/kernels/`.
+//! If any guard fails (aliasing, out-of-bounds, unexpected alpha, insufficient budget),
+//! the kernel returns `0` without mutating any guest state so Wasm falls back safely.
+
+use crate::scheduler::ThreadStoreData;
+use wasmtime::{AsContextMut, Caller, Global, Val};
+
+const EAX: usize = 0;
+const ECX: usize = 1;
+const EDX: usize = 2;
+const EBX: usize = 3;
+const ESP: usize = 4;
+const EBP: usize = 5;
+const ESI: usize = 6;
+const EDI: usize = 7;
+const FLAGS: usize = 8;
+const TRAP_VA: usize = 11;
+
+const ZF: u32 = 0x40;
+const PF: u32 = 0x04;
+const SF: u32 = 0x80;
+
+const ALPHA: u32 = 0x6e5c0c;
+const SOURCE: u32 = 0x6e5c4c;
+const PREVIOUS: u32 = 0x6e5d0c;
+const BLEND: u32 = 0x6e5e5c;
+const DATA_BYTES: u32 = BLEND + 32768 - ALPHA;
+
+#[inline(always)]
+fn get_reg(regs: &[Global; 16], caller: &mut Caller<'_, ThreadStoreData>, idx: usize) -> u32 {
+    regs[idx].get(caller.as_context_mut()).unwrap_i32() as u32
+}
+
+#[inline(always)]
+fn set_reg(regs: &[Global; 16], caller: &mut Caller<'_, ThreadStoreData>, idx: usize, val: u32) {
+    let _ = regs[idx].set(caller.as_context_mut(), Val::I32(val as i32));
+}
+
+#[inline(always)]
+fn disjoint(a: u32, alen: u32, b: u32, blen: u32) -> bool {
+    let a_end = u64::from(a) + u64::from(alen);
+    let b_end = u64::from(b) + u64::from(blen);
+    a_end <= u64::from(b) || b_end <= u64::from(a)
+}
+
+#[inline(always)]
+fn within(addr: u32, len: u32, mem_len: usize) -> bool {
+    (u64::from(addr) + u64::from(len)) <= (mem_len as u64)
+}
+
+#[inline(always)]
+unsafe fn read_u16_le(base: *const u8, addr: u32) -> u32 {
+    let p = base.add(addr as usize);
+    u32::from(u16::from_le_bytes([*p, *p.add(1)]))
+}
+
+#[inline(always)]
+unsafe fn write_u16_le(base: *mut u8, addr: u32, val: u32) {
+    let b = (val as u16).to_le_bytes();
+    let p = base.add(addr as usize);
+    *p = b[0];
+    *p.add(1) = b[1];
+}
+
+#[inline(always)]
+unsafe fn read_u32_le(base: *const u8, addr: u32) -> u32 {
+    let p = base.add(addr as usize);
+    u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
+}
+
+#[inline(always)]
+unsafe fn write_u32_le(base: *mut u8, addr: u32, val: u32) {
+    let b = val.to_le_bytes();
+    let p = base.add(addr as usize);
+    *p = b[0];
+    *p.add(1) = b[1];
+    *p.add(2) = b[2];
+    *p.add(3) = b[3];
+}
+
+/// Bit-exact RGB565 channel blend matching `compositor.rs::channels()`.
+/// Returns `(res, out_a, out_b, out_t2)`.
+#[inline(always)]
+unsafe fn blend_channels(blend_ptr: *const u8, a: u32, b: u32, t1: u32) -> (u32, u32, u32, u32) {
+    let t2 = (((a >> 11) & 31) + t1) << 5;
+    let r = u32::from(*blend_ptr.add((t2 + ((b >> 11) & 31)) as usize));
+    let g_row = (((a >> 6) & 31) + t1) << 5;
+    let g = u32::from(*blend_ptr.add((g_row + ((b >> 6) & 31)) as usize));
+    let b_row = ((a & 31) + t1) << 5;
+    let out_b = b & 31;
+    let out_a = u32::from(*blend_ptr.add((b_row + out_b) as usize));
+    let res = (((r << 5) | g) << 6) | out_a;
+    (res, out_a, out_b, t2)
+}
+
+/// Dispatch `env.nativeKernel(op, budget, arg1, arg2) -> consumed_ticks (0 = fallback)`.
+pub fn handle_native_kernel(
+    caller: &mut Caller<'_, ThreadStoreData>,
+    op: i32,
+    budget: i32,
+    _arg1: i32,
+    _arg2: i32,
+) -> i32 {
+    let budget_u = budget as u32;
+    match op {
+        1 => compositor_565_full(caller, budget_u),
+        2 => compositor_alpha_full(caller, budget_u),
+        3 => compositor_alpha_masked(caller, budget_u),
+        4 => string_hash(caller, budget_u),
+        _ => 0,
+    }
+}
+
+/// `op = 1`: `0x499c44` (`0x499b54` all-blended 32-pixel RGB565 span).
+fn compositor_565_full(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
+    let regs = caller.data().regs();
+    let edi = get_reg(&regs, caller, EDI);
+    if edi != 31 {
+        return 0;
+    }
+    let edx = get_reg(&regs, caller, EDX);
+    if edx >= 64 || (edx & 1) != 0 {
+        return 0;
+    }
+    let count = (64 - edx) >> 1;
+    if count == 0 || count > budget {
+        return 0;
+    }
+    let ebp = get_reg(&regs, caller, EBP);
+    let esp = get_reg(&regs, caller, ESP);
+    if ebp < 24 || esp < 4 {
+        return 0;
+    }
+    let frame = ebp - 24;
+    let pushed = esp - 4;
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(ALPHA, DATA_BYTES, mem_len)
+        || !within(frame, 52, mem_len)
+        || !disjoint(frame, 52, ALPHA, DATA_BYTES)
+        || !within(pushed, 4, mem_len)
+        || !disjoint(pushed, 4, ALPHA, DATA_BYTES)
+        || !disjoint(pushed, 4, frame, 52)
+    {
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let dst_slot = ebp + 24;
+    let mut dst = unsafe { read_u32_le(base, dst_slot) };
+    let bytes = count * 2;
+    if !within(dst, bytes, mem_len)
+        || !disjoint(dst, bytes, ALPHA, DATA_BYTES)
+        || !disjoint(dst, bytes, frame, 52)
+        || !disjoint(dst, bytes, pushed, 4)
+    {
+        return 0;
+    }
+
+    // Validate all alpha values <= 255 before mutating guest state.
+    unsafe {
+        let mut idx = edx;
+        while idx < 64 {
+            if read_u16_le(base, ALPHA + idx) > 255 {
+                return 0;
+            }
+            idx += 2;
+        }
+
+        let blend_ptr = base.add(BLEND as usize);
+        let mut idx = edx;
+        let mut last_t1 = 0u32;
+        let mut last_b = 0u32;
+        let mut last_t2 = 0u32;
+        let mut last_res = 0u32;
+        while idx < 64 {
+            let alpha = read_u16_le(base, ALPHA + idx);
+            let t1 = (alpha >> 3) << 5;
+            if idx + 2 < 64 && t1 == 0 {
+                // alpha < 8: quantized weight 0 -> previous pixel directly (0 BLEND table misses)
+                let b = read_u16_le(base, PREVIOUS + idx);
+                write_u16_le(base, dst, b & 0xf7df);
+            } else {
+                let a = read_u16_le(base, SOURCE + idx);
+                let b = read_u16_le(base, PREVIOUS + idx);
+                let (res, _out_a, out_b, out_t2) = blend_channels(blend_ptr, a, b, t1);
+                write_u16_le(base, dst, res);
+                last_t1 = t1;
+                last_b = out_b;
+                last_t2 = out_t2;
+                last_res = res;
+            }
+            idx += 2;
+            dst = dst.wrapping_add(2);
+        }
+
+        write_u32_le(base, pushed, 31);
+        write_u32_le(base, frame, last_t1);
+        write_u32_le(base, dst_slot, dst);
+
+        set_reg(&regs, caller, EAX, dst.wrapping_sub(2));
+        set_reg(&regs, caller, ECX, last_b);
+        set_reg(&regs, caller, EBX, last_t2);
+        set_reg(&regs, caller, ESI, last_res);
+        set_reg(&regs, caller, EDX, 64);
+        set_reg(&regs, caller, FLAGS, ZF | PF);
+    }
+
+    count as i32
+}
+
+/// `op = 2`: `0x49892f` (`0x498830` all-blended 32-pixel span, 8-bit alpha).
+fn compositor_alpha_full(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
+    let regs = caller.data().regs();
+    let esi = get_reg(&regs, caller, ESI);
+    if esi >= 64 || (esi & 1) != 0 {
+        return 0;
+    }
+    let count = (64 - esi) >> 1;
+    if count == 0 || count > budget {
+        return 0;
+    }
+    let ebp = get_reg(&regs, caller, EBP);
+    if ebp < 12 {
+        return 0;
+    }
+    let frame = ebp - 12;
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(ALPHA, DATA_BYTES, mem_len)
+        || !within(frame, 44, mem_len)
+        || !disjoint(frame, 44, ALPHA, DATA_BYTES)
+    {
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let src_slot = ebp + 28;
+    let mut src = unsafe { read_u32_le(base, src_slot) };
+    let dst_off = unsafe { read_u32_le(base, ebp + 8) };
+    let mut dst = src.wrapping_add(dst_off);
+    let bytes = count * 2;
+
+    if !within(src, bytes, mem_len)
+        || !within(dst, bytes, mem_len)
+        || !disjoint(src, bytes, frame, 44)
+        || !disjoint(dst, bytes, frame, 44)
+        || !disjoint(dst, bytes, ALPHA, DATA_BYTES)
+        || !disjoint(dst, bytes, src, bytes)
+    {
+        return 0;
+    }
+
+    unsafe {
+        let blend_ptr = base.add(BLEND as usize);
+        let mut idx = esi;
+        let mut last_t1 = 0u32;
+        let mut last_b = 0u32;
+        let mut last_t2 = 0u32;
+        let mut last_res = 0u32;
+        while idx < 64 {
+            let alpha = u32::from(*base.add((ALPHA + idx) as usize));
+            let t1 = (alpha >> 3) << 5;
+            let a = read_u16_le(base, src);
+            let b = read_u16_le(base, PREVIOUS + idx);
+            let (res, _out_a, out_b, out_t2) = blend_channels(blend_ptr, a, b, t1);
+            write_u16_le(base, dst, res);
+            last_t1 = t1;
+            last_b = out_b;
+            last_t2 = out_t2;
+            last_res = res;
+            idx += 2;
+            src = src.wrapping_add(2);
+            dst = dst.wrapping_add(2);
+        }
+
+        write_u32_le(base, frame, last_t1);
+        write_u32_le(base, src_slot, src);
+
+        set_reg(&regs, caller, EAX, dst_off);
+        set_reg(&regs, caller, ECX, src.wrapping_sub(2));
+        set_reg(&regs, caller, EDX, last_b);
+        set_reg(&regs, caller, EBX, last_t2);
+        set_reg(&regs, caller, EDI, last_res);
+        set_reg(&regs, caller, ESI, 64);
+        set_reg(&regs, caller, FLAGS, ZF | PF);
+    }
+
+    count as i32
+}
+
+/// `op = 3`: `0x4989ff` (`0x498830` masked 32-pixel span, bit-skipping via `trailing_zeros`).
+fn compositor_alpha_masked(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
+    let regs = caller.data().regs();
+    let esi = get_reg(&regs, caller, ESI);
+    if esi >= 64 || (esi & 1) != 0 {
+        return 0;
+    }
+    let pixels = (64 - esi) >> 1;
+    let ticks = pixels * 2;
+    if ticks == 0 || ticks > budget {
+        return 0;
+    }
+    let ebp = get_reg(&regs, caller, EBP);
+    if ebp < 40 {
+        return 0;
+    }
+    let frame = ebp - 40;
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(ALPHA, DATA_BYTES, mem_len)
+        || !within(frame, 72, mem_len)
+        || !disjoint(frame, 72, ALPHA, DATA_BYTES)
+    {
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let bit_slot = ebp - 12;
+    let start_bit = esi >> 1;
+    let cur_bit = unsafe { read_u32_le(base, bit_slot) };
+    if cur_bit != (1u32 << start_bit) {
+        return 0;
+    }
+
+    let mask = unsafe { read_u32_le(base, ebp + 28) };
+    let src_slot = ebp - 8;
+    let src_start = unsafe { read_u32_le(base, src_slot) };
+    let dst_off = unsafe { read_u32_le(base, ebp + 8) };
+    let dst_start = src_start.wrapping_add(dst_off);
+    let bytes = pixels * 2;
+
+    if !within(src_start, bytes, mem_len)
+        || !within(dst_start, bytes, mem_len)
+        || !disjoint(src_start, bytes, frame, 72)
+        || !disjoint(dst_start, bytes, frame, 72)
+        || !disjoint(dst_start, bytes, ALPHA, DATA_BYTES)
+        || !disjoint(dst_start, bytes, src_start, bytes)
+    {
+        return 0;
+    }
+
+    let active_mask = mask >> start_bit;
+
+    unsafe {
+        // Validate alpha <= 255 for all selected pixels before mutating state.
+        let mut check_m = active_mask;
+        while check_m != 0 {
+            let rel = check_m.trailing_zeros();
+            let idx = esi + (rel << 1);
+            if read_u16_le(base, ALPHA + idx) > 255 {
+                return 0;
+            }
+            check_m &= check_m - 1;
+        }
+
+        if active_mask != 0 {
+            let blend_ptr = base.add(BLEND as usize);
+            let mut m = active_mask;
+            let mut last_t1 = 0u32;
+            let mut last_b = 0u32;
+            let mut last_t2 = 0u32;
+            let mut last_res = 0u32;
+            let mut last_src = 0u32;
+            while m != 0 {
+                let rel = m.trailing_zeros();
+                let off = rel << 1;
+                let idx = esi + off;
+                let alpha = read_u16_le(base, ALPHA + idx);
+                let t1 = (alpha >> 3) << 5;
+                let s_ptr = src_start.wrapping_add(off);
+                let a = read_u16_le(base, s_ptr);
+                let b = read_u16_le(base, PREVIOUS + idx);
+                let (res, _out_a, out_b, out_t2) = blend_channels(blend_ptr, a, b, t1);
+                write_u16_le(base, dst_start.wrapping_add(off), res);
+                last_t1 = t1;
+                last_b = out_b;
+                last_t2 = out_t2;
+                last_res = res;
+                last_src = s_ptr;
+                m &= m - 1;
+            }
+            write_u32_le(base, frame, last_t1);
+            set_reg(&regs, caller, ECX, last_src);
+            set_reg(&regs, caller, EDX, last_b);
+            set_reg(&regs, caller, EBX, last_t2);
+            set_reg(&regs, caller, EDI, last_res);
+        }
+
+        let high_bit_set = (mask & 0x8000_0000) != 0;
+        let last_eax = if high_bit_set { dst_off } else { mask };
+        let last_trap = if high_bit_set { 0x498a0b } else { 0x498a91 };
+        write_u32_le(base, src_slot, src_start.wrapping_add(bytes));
+        write_u32_le(base, bit_slot, 0);
+
+        set_reg(&regs, caller, EAX, last_eax);
+        set_reg(&regs, caller, ESI, 64);
+        set_reg(&regs, caller, FLAGS, ZF | PF);
+        set_reg(&regs, caller, TRAP_VA, last_trap);
+    }
+
+    ticks as i32
+}
+
+/// `op = 4`: `0x5b8dc7` (`0x5b8dba` signed-byte string hash — ~12% CPU in Neighborhood).
+fn string_hash(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
+    let regs = caller.data().regs();
+    let max_len = budget.min(4096);
+    if max_len < 2 {
+        return 0;
+    }
+
+    let mut ptr = get_reg(&regs, caller, EDX);
+    let mut hash = get_reg(&regs, caller, EAX);
+    let mut ch = get_reg(&regs, caller, ECX);
+
+    let mem = caller.data().memory();
+    let data = mem.data(caller.as_context_mut());
+    let mem_len = data.len();
+
+    // Clamp max_len to safe readable memory (need ptr + count + 1 <= mem_len).
+    if (ptr as usize) + 2 > mem_len {
+        return 0;
+    }
+    let avail = ((mem_len - 1) - (ptr as usize)).min(max_len as usize) as u32;
+    if avail < 2 {
+        return 0;
+    }
+
+    let base = data.as_ptr();
+    let mut shifted;
+    let mut next_byte;
+    let mut count = 0u32;
+
+    unsafe {
+        loop {
+            let sx = (ch as u8) as i8 as i32 as u32;
+            hash = hash.wrapping_add(sx).wrapping_mul(0x401);
+            next_byte = u32::from(*base.add((ptr as usize) + 1));
+            shifted = hash >> 6;
+            hash ^= shifted;
+            ptr = ptr.wrapping_add(1);
+            ch = (sx & !0xff) | next_byte;
+            count += 1;
+            if count >= avail || next_byte == 0 {
+                break;
+            }
+        }
+    }
+
+    // Match `flag_logic()` on `sign_byte(next_byte)`.
+    let nb = next_byte as u8;
+    let mut flags = 0u32;
+    if nb == 0 {
+        flags |= ZF;
+    }
+    if (nb & 0x80) != 0 {
+        flags |= SF;
+    }
+    if (nb.count_ones() & 1) == 0 {
+        flags |= PF;
+    }
+
+    set_reg(&regs, caller, EAX, hash);
+    set_reg(&regs, caller, ECX, ch);
+    set_reg(&regs, caller, EDX, ptr);
+    set_reg(&regs, caller, ESI, shifted);
+    set_reg(&regs, caller, FLAGS, flags);
+
+    count as i32
+}

@@ -126,6 +126,7 @@ fn run(args: &Args) -> Result<PathBuf> {
     println!("\n[1/3] Translating x86 PE binaries -> WebAssembly 1.0...");
     let t_wasm = Instant::now();
     let mut compiler = Compiler::new(&exe_bytes)?;
+    compiler.with_native_kernels(true);
 
     if let Some(mods) = profile["modules"].as_array() {
         for m in mods {

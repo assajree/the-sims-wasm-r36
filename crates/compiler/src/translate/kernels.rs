@@ -44,11 +44,107 @@ impl Kernel {
         address: u32,
         context: &super::emit::EmitCtx,
         depth: i32,
+        native_kernel: Option<u32>,
     ) -> Option<Seq> {
+        if let Some(nk) = native_kernel {
+            if let Some(code) = self.emit_native(address, context, depth, nk) {
+                return Some(code);
+            }
+        }
         match self {
             Self::Compositor565 => compositor::loop_kernel(address, context, depth),
             Self::StringHash => hash::emit(address, context, depth),
             Self::Geometry => None,
+        }
+    }
+
+    fn emit_native(
+        &self,
+        address: u32,
+        context: &super::emit::EmitCtx,
+        depth: i32,
+        nk_import: u32,
+    ) -> Option<Seq> {
+        let checkpointed = context.block_trace.is_some();
+        let emit_span_call = |op: i32, successor: i32| -> Seq {
+            let mut code = vec![Op::BLOCK, 0x40];
+            // Call env.nativeKernel(op, budget_or_max, 0, 0) -> consumed_ticks (0 = fallback)
+            code.extend(i32c(op));
+            if checkpointed {
+                code.extend(reg(super::scheduling::CHECKPOINT_BUDGET_GLOBAL));
+            } else {
+                code.extend(i32c(i32::MAX));
+            }
+            code.extend(i32c(0));
+            code.extend(i32c(0));
+            code.push(Op::CALL);
+            code.extend(crate::wasm::leb::uleb(nk_import));
+            code.extend(local_set(T1));
+            code.extend(local_get(T1));
+            code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+            if checkpointed {
+                code.extend(set_reg(
+                    super::scheduling::CHECKPOINT_BUDGET_GLOBAL,
+                    binary(
+                        reg(super::scheduling::CHECKPOINT_BUDGET_GLOBAL),
+                        binary(local_get(T1), i32c(1), Op::I32_SUB),
+                        Op::I32_SUB,
+                    ),
+                ));
+            }
+            code.extend(i32c(successor));
+            code.extend(local_set(super::layout::NEXT));
+            code.push(Op::BR);
+            code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
+            code.push(Op::END);
+            code
+        };
+
+        match self {
+            Self::Compositor565 => match address {
+                0x499c44 => Some(emit_span_call(1, *context.id.get(&0x499cd9)?)),
+                0x49892f => Some(emit_span_call(2, *context.id.get(&0x4989c4)?)),
+                0x4989ff => Some(emit_span_call(3, *context.id.get(&0x498aa3)?)),
+                _ => None,
+            },
+            Self::StringHash if address == 0x5b8dc7 => {
+                let repeat = *context.id.get(&0x5b8dc7)?;
+                let finish = *context.id.get(&0x5b8de1)?;
+                let mut code = vec![Op::BLOCK, 0x40];
+                code.extend(i32c(4));
+                if checkpointed {
+                    code.extend(reg(super::scheduling::CHECKPOINT_BUDGET_GLOBAL));
+                } else {
+                    code.extend(i32c(i32::MAX));
+                }
+                code.extend(i32c(0));
+                code.extend(i32c(0));
+                code.push(Op::CALL);
+                code.extend(crate::wasm::leb::uleb(nk_import));
+                code.extend(local_set(T1));
+                code.extend(local_get(T1));
+                code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+                if checkpointed {
+                    code.extend(set_reg(
+                        super::scheduling::CHECKPOINT_BUDGET_GLOBAL,
+                        binary(
+                            reg(super::scheduling::CHECKPOINT_BUDGET_GLOBAL),
+                            binary(local_get(T1), i32c(1), Op::I32_SUB),
+                            Op::I32_SUB,
+                        ),
+                    ));
+                }
+                code.extend(i32c(repeat));
+                code.extend(i32c(finish));
+                code.extend(binary(reg(abi::ECX), i32c(0xff), Op::I32_AND));
+                code.push(Op::SELECT);
+                code.extend(local_set(super::layout::NEXT));
+                code.push(Op::BR);
+                code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
+                code.push(Op::END);
+                Some(code)
+            }
+            _ => None,
         }
     }
 }

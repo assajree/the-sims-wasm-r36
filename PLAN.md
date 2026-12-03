@@ -79,14 +79,18 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 
 ---
 
-## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels
+## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels — ✅ IMPLEMENTED (M3.1 + M3.2 Deployed)
 
-* Profile CPU hot functions on physical R36H (`perf` or `--profile-boot` / host timer instrumentation).
-* *(Already done in Phase 1)* `.cwasm` is compiled with `OptLevel::Speed` (`-O2`) + `generate_address_map(false)` (`113.5 MiB`); **do not** switch to `-Os` (`SpeedAndSize` benchmarked ~1.5× slower).
-* Expose native host fast-paths for hottest guest routines (via `crates/compiler/src/translate/kernels.rs` → native Rust/ARM64 NEON imports):
-  1. `0x498830` & `0x499b54` (16-bit RGB565 alpha compositor — #1 CPU consumer at 78%+ guest share)
-  2. `crates/runtime/src/graphics/raster.rs` & `graphics/d3d/raster.rs` (NEON-accelerated span blitting & D3D3 triangle rasterizer)
-* Target: Smooth **25–30+ FPS** during residential gameplay and camera panning on RK3326.
+* [x] Profile CPU hot functions on physical R36H (`--profile-boot` 20s from `warmboot_v1.snap` @ Neighborhood 1).
+* [x] *(Already done in Phase 1)* `.cwasm` compiled with `OptLevel::Speed` (`-O2`) + `generate_address_map(false)` (`113.46 MiB`); **do not** switch to `-Os`.
+* [x] **M3.1 Native Rust Runtime Graphics (`crates/runtime/src/graphics/`)**:
+  * `d3d/texture.rs`: Const RGB565/555/4444 LUTs, power-of-2 bitmask wrap, pure-integer `combine()`.
+  * `d3d/raster.rs`, `d3d/draw.rs`, `d3d/vertices.rs`: Incremental edge stepping, precomputed `inv_area` / `u*rhw` / `v*rhw`, 16-bit integer Z-compare, row-wise `Target::clear()`, zero-alloc frustum fast-path, precomputed `DrawTransform` (`view_proj` + `normal_cofactors`). Reduced `D3DDevice_DrawIndexedPrimitive` from `1.590 ms/call` → **`0.913 ms/call`** (**`1.74×` faster, `-42.6%`**).
+  * `raster.rs`: ARM64 NEON 8-pixel color-keyed 16-bit blit (`vld1q_u8`/`vceqq_u16`/`vbslq_u16`/`vst1q_u8`).
+* [x] **M3.2 Native Host Kernels (`env.nativeKernel`) & Checkpoint Tuning (`crates/compiler/` + `crates/native-host/src/kernels.rs`)**:
+  * Opt-in `Compiler::with_native_kernels(true)` (default `false` preserves 100% upstream test compatibility) with `BLOCK_INTERVAL_NATIVE = 32768` (**`8×`** fewer `env.blockTrace` polls: `29,580 → 3,758`).
+  * Bit-exact native host kernels for `0x499b54` (`op=1`, RGB565 full span + `alpha=0` fast-skip), `0x498830` (`op=2` full span, `op=3` masked span with `trailing_zeros()` bit-skipping), and `0x5b8dba` (`op=4`, `StringHash` — `~12%` Neighborhood CPU).
+* [ ] *(Optional M3.3)* In-lot residential gameplay & camera-pan profiling on R36H (since idle Neighborhood 1 is self-capped at ~5 FPS by the game); optimize `Surface_Lock`/`Surface_Unlock` partial-rect sync & `0x4bbfcc` isometric Z-span blitter if needed for 25–30+ FPS.
 
 ---
 

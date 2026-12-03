@@ -161,3 +161,14 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
   * Headless Docker `:ro` (`--lang Thai`): `UIGraphics/Other/setupth.bmp` auto-cropped to `800×600`, crisp Thai `DrawTextA` captions with proper combining vowels/tone marks, boots to Neighborhood 1 at **`272.2 MiB` RSS** (0 crashes).
   * ARM64 Cross-Compile (`build_cache/sims-r36h.aarch64`): **`6.2 MiB`** stripped, `ELF64 AArch64`, `NEEDED = [libgcc_s.so.1, libm.so.6, libc.so.6]`, `Max GLIBC = 2.34`, `0` Cranelift symbols.
   * Physical R36H (`ark@playos.local`): Deployed to `/roms/ports/sims/` with `SIMS_LANG="Thai"` + `fonts/NotoLoopedThai-{Regular,Bold}.ttf`; visually verified crisp Thai rendering on the 3.5" `640×480` display (note: default font size appears slightly small after `800×600 → 640×480` downscale — tunable via `SIMS_FONT_BOOST` or future scaling improvements).
+
+---
+
+## 6. Phase 3 Performance Profiling & ARM64 Optimization Measurements (Verified 2026-12-03)
+
+* **Physical R36H 20s Neighborhood 1 Profile (`warmboot_v1.snap` restore in `0.99s`)**:
+  * **Idle Neighborhood Frame Cap**: Idle Neighborhood 1 is self-paced by `Sims.exe` at ~5 FPS (`98–100` frames / `3,308` `Surface_Blt` calls per 20s), so CPU savings manifest as additional idle/wait headroom in Neighborhood and directly boost FPS during active Lot gameplay & camera panning.
+  * **`D3DDevice_DrawIndexedPrimitive`**: Improved from `2,042.6 ms` (`1.590 ms/call`, 1,285 calls) → **`1,187.1 ms`** (**`0.913 ms/call`**, 1,300 calls) — **`1.74×` faster (`-42.6%`)** via RGB565/555/4444 LUTs, integer `combine()`, incremental edge stepping, 16-bit Z-compare, zero-alloc frustum fast-path, and per-draw `DrawTransform` (`view_proj` + `normal_cofactors`).
+  * **`Surface_Blt` (16-bit source color-key)**: Accelerated with ARM64 NEON 8-pixel `vld1q_u8`/`vceqq_u16`/`vbslq_u16`/`vst1q_u8` (`0.108 → 0.100 ms/call`).
+  * **Guest `env.nativeKernel` + `BLOCK_INTERVAL_NATIVE = 32768`**: Reduced `env.blockTrace` polls **`8×`** (`29,580 → 3,758` hits/20s) and offloaded `0x499b54`, `0x498830` (full & masked `trailing_zeros`), and `0x5b8dba` (`StringHash`, ~12% Neighborhood CPU) to bit-exact native host kernels in `crates/native-host/src/kernels.rs` while preserving full `warmboot_v1.snap` compatibility.
+  * **Remaining Hotspots (Next Phase 3 Targets)**: `Surface_Lock` (`339 ms`) + `Surface_Unlock` (`563 ms`) full-surface copies, and guest isometric 2D Z-buffer span loop `0x4bbfcc..0x4bc2f0` (`~15%` Neighborhood samples).

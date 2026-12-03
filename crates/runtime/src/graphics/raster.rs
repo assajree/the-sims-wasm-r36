@@ -261,6 +261,8 @@ fn copy_pixels(
             let source = &source.pixels[src..src + len];
             if source_key.is_none() && destination_key.is_none() {
                 destination.copy_from_slice(source);
+            } else if let (Some(skey), None) = (source_key, destination_key) {
+                blit_16_src_key(destination, source, skey);
             } else {
                 for (dst, src) in destination
                     .as_chunks_mut::<2>()
@@ -302,6 +304,48 @@ fn copy_pixels(
             let value = convert(value, source.format.bytes(), bytes as u32, palette);
             pixels[offset..offset + bytes].copy_from_slice(&value.to_le_bytes()[..bytes]);
         }
+    }
+}
+
+#[inline]
+fn blit_16_src_key(destination: &mut [u8], source: &[u8], skey: u32) {
+    if skey > 0xffff {
+        destination.copy_from_slice(source);
+        return;
+    }
+    let key16 = skey as u16;
+    let pixels = destination.len().min(source.len()) / 2;
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vbslq_u16, vceqq_u16, vdupq_n_u16, vld1q_u8, vreinterpretq_u16_u8,
+            vreinterpretq_u8_u16, vst1q_u8,
+        };
+        unsafe {
+            let key_v = vdupq_n_u16(key16);
+            let src_ptr = source.as_ptr();
+            let dst_ptr = destination.as_mut_ptr();
+            while i + 8 <= pixels {
+                let off = i * 2;
+                let s = vreinterpretq_u16_u8(vld1q_u8(src_ptr.add(off)));
+                let d = vreinterpretq_u16_u8(vld1q_u8(dst_ptr.add(off)));
+                let eq = vceqq_u16(s, key_v);
+                let out = vbslq_u16(eq, d, s);
+                vst1q_u8(dst_ptr.add(off), vreinterpretq_u8_u16(out));
+                i += 8;
+            }
+        }
+    }
+    while i < pixels {
+        let off = i * 2;
+        let v = u16::from_le_bytes([source[off], source[off + 1]]);
+        if v != key16 {
+            destination[off] = source[off];
+            destination[off + 1] = source[off + 1];
+        }
+        i += 1;
     }
 }
 

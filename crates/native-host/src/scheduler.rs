@@ -444,7 +444,7 @@ impl SharedHost {
 }
 
 /// Per-thread Wasmtime `Store` state holding that thread's private register globals & entry points.
-struct ThreadStoreData {
+pub(crate) struct ThreadStoreData {
     host: Arc<SharedHost>,
     thread_id: u32,
     teb: u32,
@@ -460,12 +460,12 @@ struct ThreadStoreData {
 
 impl ThreadStoreData {
     #[inline]
-    fn memory(&self) -> Memory {
+    pub(crate) fn memory(&self) -> Memory {
         self.memory.expect("thread memory initialized")
     }
 
     #[inline]
-    fn regs(&self) -> [Global; 16] {
+    pub(crate) fn regs(&self) -> [Global; 16] {
         self.regs.expect("thread registers initialized")
     }
 }
@@ -590,12 +590,21 @@ fn create_thread_execution(
             handle_checkpoint(&mut caller, guest_va as u32)
         },
     );
+    let native_kernel_fn = Func::wrap(
+        &mut store,
+        |mut caller: Caller<'_, ThreadStoreData>, op: i32, a0: i32, a1: i32, a2: i32| -> i32 {
+            crate::kernels::handle_native_kernel(&mut caller, op, a0, a1, a2)
+        },
+    );
     linker
         .define(&store, "env", "dispatch", dispatch_fn)
         .map_err(|e| anyhow::anyhow!("define dispatch: {e:?}"))?;
     linker
         .define(&store, "env", "blockTrace", block_trace_fn)
         .map_err(|e| anyhow::anyhow!("define blockTrace: {e:?}"))?;
+    linker
+        .define(&store, "env", "nativeKernel", native_kernel_fn)
+        .map_err(|e| anyhow::anyhow!("define nativeKernel: {e:?}"))?;
 
     let instance: Instance = linker
         .instantiate(&mut store, &host.module)

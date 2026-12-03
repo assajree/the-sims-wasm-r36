@@ -15,6 +15,7 @@ mod display;
 mod files;
 mod host_memory;
 mod input;
+mod kernels;
 mod linker;
 mod profiler;
 mod scheduler;
