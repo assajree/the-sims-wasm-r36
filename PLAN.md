@@ -93,5 +93,8 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 ## Phase 4: playOS / PortMaster Packaging & Release Verification
 
 * [x] Create `/roms/ports/sims.sh` + `Sims_Config.sh` + `images/{sims,Sims_Config}-thumb.png` (512×512) + `sims.cfg`.
+* [ ] **Nostalgic Loading Marquee & Thai Captions (`crates/native-host/src/splash.rs`)**:
+  * Upgrade static loading captions to a smooth right-to-left scrolling **Marquee** bar at the bottom of the splash (authentic The Sims 1 behavior).
+  * When `--lang Thai`, render authentic Thai loading phrases (e.g. *"กำลังแต่งเสียงประสานไพเราะ"*, *"กำลังคำนวณมูลค่าของครอบครัว"*) and *"กด Start เพื่อข้าม"* via `ThaiTextRenderer` (`NotoLoopedThai-Regular.ttf`).
 * [ ] Update `.github/workflows/release.yml` to bundle `Sims_Config.sh`, `Sims_Config-thumb.png`, and `NotoLoopedThai-{Regular,Bold}.ttf` (alongside `sims.sh`, `sims-thumb.png`, `sims-r36h.aarch64`, `sims.cfg`) into `sims-r36h-<tag>.zip` (never bundling copyrighted `gamedata/` or `.wasm`/`.cwasm`).
 * [ ] Run full playOS E2E verification (launch from `playfe` → play → save → exit cleanly back to `playfe` within 0.1s, no orphan audio/input locks).
