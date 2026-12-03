@@ -1,16 +1,203 @@
 //! Input queue and SDL2 keyboard/mouse/R36H gamepad event mapper.
 //!
 //! Hardware mapping for R36H `GO-Super Gamepad` (`odroidgo3-joypad`):
-//! - `b0` = B (South / 304) -> Right Mouse Click
-//! - `b1` = A (East  / 305) -> Left Mouse Click
-//! - `b2` = X (North / 307) -> Space (switch Sim / rotate)
-//! - `b3` = Y (West  / 308) -> Toggle 1:1 Pixel Zoom preview
-//! - Left Stick -> Virtual Mouse Cursor
-//! - `Select + Start` (or `Esc` / window close) -> Clean quit
+//! - Left Stick (`a0/a1`)     -> Virtual Mouse Cursor (non-linear acceleration curve)
+//! - Right Stick (`a2/a3`)    -> Camera Pan (Arrow Keys: Up/Down/Left/Right)
+//! - `b1` = A (East  / 305)   -> Left Mouse Click (hold to drag)
+//! - `b0` = B (South / 304)   -> Right Mouse Click / Cancel
+//! - `b2` = X (North / 307)   -> Toggle Build Mode (`F3` <-> `F1` Live)
+//! - `b3` = Y (West  / 308)   -> Toggle Buy Mode (`F2` <-> `F1` Live)
+//! - `b4` = L1 / `b5` = R1    -> Game Speed Down (`3->2->1->P`) / Up (`P->1->2->3`)
+//! - `b6` = L2 / `b7` = R2    -> Wall Mode Down (`End`) / Up (`Home`)
+//! - `b8..b11` = D-Pad        -> Camera Panel (Up/Down = Zoom `+`/`-`, Left/Right = Rotate `,`/`.`)
+//! - `b12` = Select           -> `Space` (Switch Sim / Rotate Object)
+//! - `b13` = Start            -> `P` (Pause / Resume) & Skip Nostalgic Splash
+//! - `Select + Start`         -> Clean Quit
+//! - `b14` = L3               -> Floor Up/Down toggle (`PageUp` / `PageDown`)
+//! - `b15` = R3               -> Toggle 1:1 Pixel Zoom centered on cursor
 
 use crate::sdl2_ffi::*;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+
+const VK_ESCAPE: u32 = 0x1B;
+const VK_SPACE: u32 = 0x20;
+const VK_PRIOR: u32 = 0x21; // PageUp (Floor Up)
+const VK_NEXT: u32 = 0x22; // PageDown (Floor Down)
+const VK_END: u32 = 0x23; // Walls Down
+const VK_HOME: u32 = 0x24; // Walls Up
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_1: u32 = 0x31;
+const VK_2: u32 = 0x32;
+const VK_3: u32 = 0x33;
+const VK_P: u32 = 0x50;
+const VK_F1: u32 = 0x70;
+const VK_F2: u32 = 0x71;
+const VK_F3: u32 = 0x72;
+const VK_OEM_PLUS: u32 = 0xBB; // Zoom In
+const VK_OEM_COMMA: u32 = 0xBC; // Rotate Left
+const VK_OEM_MINUS: u32 = 0xBD; // Zoom Out
+const VK_OEM_PERIOD: u32 = 0xBE; // Rotate Right
+
+const HAT_UP: u8 = 0x01;
+const HAT_RIGHT: u8 = 0x02;
+const HAT_DOWN: u8 = 0x04;
+const HAT_LEFT: u8 = 0x08;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadAction {
+    BuildMode,
+    BuyMode,
+    ModeCycle,
+    SpeedDown,
+    SpeedUp,
+    WallDown,
+    WallUp,
+    FloorToggle,
+    Zoom1x1,
+    SwitchSim,
+    PlayPause,
+    RotateLeft,
+    RotateRight,
+    ZoomIn,
+    ZoomOut,
+    Escape,
+    None,
+}
+
+impl PadAction {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "build_mode" => Some(Self::BuildMode),
+            "buy_mode" => Some(Self::BuyMode),
+            "mode_cycle" => Some(Self::ModeCycle),
+            "speed_down" => Some(Self::SpeedDown),
+            "speed_up" => Some(Self::SpeedUp),
+            "wall_down" => Some(Self::WallDown),
+            "wall_up" => Some(Self::WallUp),
+            "floor_toggle" => Some(Self::FloorToggle),
+            "zoom_1x1" => Some(Self::Zoom1x1),
+            "switch_sim" | "space" => Some(Self::SwitchSim),
+            "play_pause" | "pause" => Some(Self::PlayPause),
+            "rotate_left" => Some(Self::RotateLeft),
+            "rotate_right" => Some(Self::RotateRight),
+            "zoom_in" => Some(Self::ZoomIn),
+            "zoom_out" => Some(Self::ZoomOut),
+            "escape" | "esc" => Some(Self::Escape),
+            "none" | "off" | "disabled" => Some(Self::None),
+            _ => Option::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PadBindings {
+    pub x: PadAction,
+    pub y: PadAction,
+    pub l1: PadAction,
+    pub r1: PadAction,
+    pub l2: PadAction,
+    pub r2: PadAction,
+    pub l3: PadAction,
+    pub r3: PadAction,
+    pub select: PadAction,
+    pub start: PadAction,
+}
+
+impl Default for PadBindings {
+    fn default() -> Self {
+        Self {
+            x: PadAction::BuildMode,
+            y: PadAction::BuyMode,
+            l1: PadAction::SpeedDown,
+            r1: PadAction::SpeedUp,
+            l2: PadAction::WallDown,
+            r2: PadAction::WallUp,
+            l3: PadAction::FloorToggle,
+            r3: PadAction::Zoom1x1,
+            select: PadAction::SwitchSim,
+            start: PadAction::PlayPause,
+        }
+    }
+}
+
+impl PadBindings {
+    pub fn load(path: Option<&std::path::Path>) -> Self {
+        let mut cfg = Self::default();
+        let Some(p) = path else {
+            return cfg;
+        };
+        let Ok(content) = std::fs::read_to_string(p) else {
+            return cfg;
+        };
+        let mut applied = 0usize;
+        for line in content.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let Some(act) = PadAction::parse(v) else {
+                continue;
+            };
+            match k.trim().to_ascii_uppercase().as_str() {
+                "X" => {
+                    cfg.x = act;
+                    applied += 1;
+                }
+                "Y" => {
+                    cfg.y = act;
+                    applied += 1;
+                }
+                "L1" => {
+                    cfg.l1 = act;
+                    applied += 1;
+                }
+                "R1" => {
+                    cfg.r1 = act;
+                    applied += 1;
+                }
+                "L2" => {
+                    cfg.l2 = act;
+                    applied += 1;
+                }
+                "R2" => {
+                    cfg.r2 = act;
+                    applied += 1;
+                }
+                "L3" => {
+                    cfg.l3 = act;
+                    applied += 1;
+                }
+                "R3" => {
+                    cfg.r3 = act;
+                    applied += 1;
+                }
+                "SELECT" => {
+                    cfg.select = act;
+                    applied += 1;
+                }
+                "START" => {
+                    cfg.start = act;
+                    applied += 1;
+                }
+                _ => {}
+            }
+        }
+        if applied > 0 {
+            println!(
+                "[input] loaded {applied} custom button binding(s) from {}",
+                p.display()
+            );
+        }
+        cfg
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum InputEvent {
@@ -37,6 +224,19 @@ impl InputQueue {
         }
     }
 
+    pub fn tap_key(&self, vk: u32) {
+        self.push(InputEvent::Key {
+            vk,
+            down: true,
+            repeat: false,
+        });
+        self.push(InputEvent::Key {
+            vk,
+            down: false,
+            repeat: false,
+        });
+    }
+
     pub fn drain_all(&self) -> Vec<InputEvent> {
         self.events
             .lock()
@@ -50,18 +250,125 @@ pub struct SdlInputState {
     joystick: *mut SDL_Joystick,
     cursor_x: f32,
     cursor_y: f32,
+    cursor_speed: f32,
     stick_lx: f32,
     stick_ly: f32,
+    pan_left: bool,
+    pan_right: bool,
+    pan_up: bool,
+    pan_down: bool,
+    last_hat: u8,
     mouse_buttons: u32,
+    /// `true` => B (`b0`) = Left Click, A (`b1`) = Right Click; `false` => A (`b1`) = Left Click, B (`b0`) = Right Click.
+    ok_is_b: bool,
     btn_select: bool,
     btn_start: bool,
+    select_combo_used: bool,
+    start_combo_used: bool,
     start_just_pressed: bool,
+    /// `0=Pause, 1=Speed1, 2=Speed2, 3=Speed3`
+    game_speed: u8,
+    /// Last non-paused play speed (`1`, `2`, or `3`) restored when resuming via Start.
+    last_play_speed: u8,
+    /// `0=Live (F1), 1=Buy (F2), 2=Build (F3)`
+    ui_mode: u8,
+    /// `false=Floor 1 (next press PageUp), true=Floor 2 (next press PageDown)`
+    upper_floor: bool,
+    bindings: PadBindings,
     pub zoom_1x1: bool,
     pub linear_filter: bool,
 }
 
+/// Resolve whether `B` (`b0`) or `A` (`b1`) acts as OK / Left Mouse Click.
+///
+/// Priority (when `mode == "auto"`):
+/// 1. playOS `playfe`: `/home/ark/.config/playfe/playfe.cfg`
+///    - `swap_ab=true`  => A (`b1`) = OK / Left Click
+///    - `swap_ab=false` or unset => B (`b0`) = OK / Left Click
+/// 2. ArkOS / EmulationStation: `/var/cache/Switch_AB` or `es_settings.cfg` (`InvertButtons`)
+///    - active => B (`b0`) = OK / Left Click; normal => A (`b1`) = OK / Left Click
+/// 3. Fallback: B (`b0`) = OK / Left Click.
+fn resolve_ok_is_b(mode: &str) -> (bool, &'static str) {
+    let m = mode.trim().to_ascii_lowercase();
+    match m.as_str() {
+        "a" | "true" | "1" => return (false, "override=a"),
+        "b" | "false" | "0" => return (true, "override=b"),
+        _ => {}
+    }
+
+    // Priority 1: playOS playfe.cfg
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ark".to_owned());
+    let playfe_candidates = [
+        "/home/ark/.config/playfe/playfe.cfg".to_owned(),
+        format!("{home}/.config/playfe/playfe.cfg"),
+    ];
+    for path in &playfe_candidates {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("swap_ab") {
+                        let val = v.trim().trim_matches('"').to_ascii_lowercase();
+                        return if val == "true" || val == "1" {
+                            (false, "playfe.cfg swap_ab=true")
+                        } else {
+                            (true, "playfe.cfg swap_ab=false")
+                        };
+                    }
+                }
+            }
+            return (true, "playfe.cfg swap_ab=unset");
+        }
+    }
+
+    // Priority 2: ArkOS / EmulationStation
+    if std::path::Path::new("/var/cache/Switch_AB").exists() {
+        return (true, "/var/cache/Switch_AB");
+    }
+    let es_candidates = [
+        "/home/ark/.emulationstation/es_settings.cfg".to_owned(),
+        format!("{home}/.emulationstation/es_settings.cfg"),
+    ];
+    for path in &es_candidates {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for line in content.lines() {
+                if line.contains("InvertButtons") {
+                    if line.to_ascii_lowercase().contains("value=\"true\"") {
+                        return (true, "es_settings.cfg InvertButtons=true");
+                    } else {
+                        return (false, "es_settings.cfg InvertButtons=false");
+                    }
+                }
+            }
+            return (false, "es_settings.cfg default");
+        }
+    }
+
+    // Fallback: B (b0) = OK / Left Click
+    (true, "fallback")
+}
+
 impl SdlInputState {
-    pub fn new(sdl: Arc<SdlLib>, linear_filter: bool) -> Self {
+    pub fn new(
+        sdl: Arc<SdlLib>,
+        linear_filter: bool,
+        cursor_speed: f32,
+        swap_ab_mode: &str,
+        controls_cfg: Option<&std::path::Path>,
+    ) -> Self {
+        let bindings = PadBindings::load(controls_cfg);
+        let (ok_is_b, ab_src) = resolve_ok_is_b(swap_ab_mode);
+        println!(
+            "[input] A/B mapping: {} ({ab_src})",
+            if ok_is_b {
+                "B(b0)=LeftClick, A(b1)=RightClick"
+            } else {
+                "A(b1)=LeftClick, B(b0)=RightClick"
+            }
+        );
         let mut joystick = std::ptr::null_mut();
         unsafe {
             let count = (sdl.num_joysticks)();
@@ -85,14 +392,201 @@ impl SdlInputState {
             joystick,
             cursor_x: 400.0,
             cursor_y: 300.0,
+            cursor_speed: cursor_speed.clamp(120.0, 1200.0),
             stick_lx: 0.0,
             stick_ly: 0.0,
+            pan_left: false,
+            pan_right: false,
+            pan_up: false,
+            pan_down: false,
+            last_hat: 0,
             mouse_buttons: 0,
+            ok_is_b,
             btn_select: false,
             btn_start: false,
+            select_combo_used: false,
+            start_combo_used: false,
             start_just_pressed: false,
+            game_speed: 1,
+            last_play_speed: 1,
+            ui_mode: 0,
+            upper_floor: false,
+            bindings,
             zoom_1x1: false,
             linear_filter,
+        }
+    }
+
+    fn set_pan_key(queue: &InputQueue, state: &mut bool, active: bool, vk: u32) {
+        if *state != active {
+            *state = active;
+            queue.push(InputEvent::Key {
+                vk,
+                down: active,
+                repeat: false,
+            });
+        }
+    }
+
+    fn emit_game_speed(&self, queue: &InputQueue) {
+        let vk = match self.game_speed {
+            0 => VK_P,
+            1 => VK_1,
+            2 => VK_2,
+            _ => VK_3,
+        };
+        queue.tap_key(vk);
+    }
+
+    /// Execute a remappable `PadAction` (for both press/release hold actions and tap actions).
+    fn trigger_action(&mut self, action: PadAction, down: bool, is_tap: bool, queue: &InputQueue) {
+        match action {
+            PadAction::None => {}
+            PadAction::RotateLeft => {
+                if is_tap {
+                    queue.tap_key(VK_OEM_COMMA);
+                } else {
+                    queue.push(InputEvent::Key {
+                        vk: VK_OEM_COMMA,
+                        down,
+                        repeat: false,
+                    });
+                }
+            }
+            PadAction::RotateRight => {
+                if is_tap {
+                    queue.tap_key(VK_OEM_PERIOD);
+                } else {
+                    queue.push(InputEvent::Key {
+                        vk: VK_OEM_PERIOD,
+                        down,
+                        repeat: false,
+                    });
+                }
+            }
+            PadAction::ZoomIn => {
+                if is_tap {
+                    queue.tap_key(VK_OEM_PLUS);
+                } else {
+                    queue.push(InputEvent::Key {
+                        vk: VK_OEM_PLUS,
+                        down,
+                        repeat: false,
+                    });
+                }
+            }
+            PadAction::ZoomOut => {
+                if is_tap {
+                    queue.tap_key(VK_OEM_MINUS);
+                } else {
+                    queue.push(InputEvent::Key {
+                        vk: VK_OEM_MINUS,
+                        down,
+                        repeat: false,
+                    });
+                }
+            }
+            PadAction::WallDown => {
+                if is_tap {
+                    queue.tap_key(VK_END);
+                } else {
+                    queue.push(InputEvent::Key {
+                        vk: VK_END,
+                        down,
+                        repeat: false,
+                    });
+                }
+            }
+            PadAction::WallUp => {
+                if is_tap {
+                    queue.tap_key(VK_HOME);
+                } else {
+                    queue.push(InputEvent::Key {
+                        vk: VK_HOME,
+                        down,
+                        repeat: false,
+                    });
+                }
+            }
+            _ => {
+                if !down && !is_tap {
+                    return;
+                }
+                match action {
+                    PadAction::BuildMode => {
+                        if self.ui_mode == 2 {
+                            self.ui_mode = 0;
+                            queue.tap_key(VK_F1);
+                        } else {
+                            self.ui_mode = 2;
+                            queue.tap_key(VK_F3);
+                        }
+                    }
+                    PadAction::BuyMode => {
+                        if self.ui_mode == 1 {
+                            self.ui_mode = 0;
+                            queue.tap_key(VK_F1);
+                        } else {
+                            self.ui_mode = 1;
+                            queue.tap_key(VK_F2);
+                        }
+                    }
+                    PadAction::ModeCycle => {
+                        self.ui_mode = (self.ui_mode + 1) % 3;
+                        let vk = match self.ui_mode {
+                            0 => VK_F1,
+                            1 => VK_F2,
+                            _ => VK_F3,
+                        };
+                        queue.tap_key(vk);
+                    }
+                    PadAction::SpeedDown => {
+                        if self.game_speed > 0 {
+                            self.game_speed -= 1;
+                            if self.game_speed >= 1 {
+                                self.last_play_speed = self.game_speed;
+                            }
+                            self.emit_game_speed(queue);
+                        }
+                    }
+                    PadAction::SpeedUp => {
+                        if self.game_speed < 3 {
+                            self.game_speed += 1;
+                            self.last_play_speed = self.game_speed;
+                            self.emit_game_speed(queue);
+                        }
+                    }
+                    PadAction::FloorToggle => {
+                        self.upper_floor = !self.upper_floor;
+                        queue.tap_key(if self.upper_floor { VK_PRIOR } else { VK_NEXT });
+                    }
+                    PadAction::Zoom1x1 => {
+                        self.zoom_1x1 = !self.zoom_1x1;
+                    }
+                    PadAction::SwitchSim => {
+                        queue.tap_key(VK_SPACE);
+                    }
+                    PadAction::PlayPause => {
+                        if self.ui_mode != 0 {
+                            self.ui_mode = 0;
+                            queue.tap_key(VK_F1);
+                            self.game_speed = self.last_play_speed.clamp(1, 3);
+                            self.emit_game_speed(queue);
+                        } else if self.game_speed == 0 {
+                            self.game_speed = self.last_play_speed.clamp(1, 3);
+                            self.emit_game_speed(queue);
+                        } else {
+                            self.last_play_speed = self.game_speed;
+                            self.game_speed = 0;
+                            queue.tap_key(VK_P);
+                        }
+                    }
+                    PadAction::Escape => {
+                        queue.tap_key(VK_ESCAPE);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -156,63 +650,147 @@ impl SdlInputState {
                     SDL_JOYAXISMOTION => {
                         let (axis, val) = ev.joy_axis();
                         let norm = (val as f32) / 32767.0;
-                        let dead = if norm.abs() < 0.15 { 0.0 } else { norm };
                         match axis {
-                            0 => self.stick_lx = dead,
-                            1 => self.stick_ly = dead,
+                            0 => self.stick_lx = norm,
+                            1 => self.stick_ly = norm,
+                            2 => {
+                                Self::set_pan_key(queue, &mut self.pan_left, norm < -0.30, VK_LEFT);
+                                Self::set_pan_key(
+                                    queue,
+                                    &mut self.pan_right,
+                                    norm > 0.30,
+                                    VK_RIGHT,
+                                );
+                            }
+                            3 => {
+                                Self::set_pan_key(queue, &mut self.pan_up, norm < -0.30, VK_UP);
+                                Self::set_pan_key(queue, &mut self.pan_down, norm > 0.30, VK_DOWN);
+                            }
                             _ => {}
+                        }
+                    }
+                    SDL_JOYHATMOTION => {
+                        let (hat, val) = ev.joy_hat();
+                        if hat == 0 {
+                            let prev = self.last_hat;
+                            self.last_hat = val;
+                            for (bit, vk) in [
+                                (HAT_UP, VK_OEM_PLUS),
+                                (HAT_DOWN, VK_OEM_MINUS),
+                                (HAT_LEFT, VK_OEM_COMMA),
+                                (HAT_RIGHT, VK_OEM_PERIOD),
+                            ] {
+                                let was = (prev & bit) != 0;
+                                let now = (val & bit) != 0;
+                                if was != now {
+                                    queue.push(InputEvent::Key {
+                                        vk,
+                                        down: now,
+                                        repeat: false,
+                                    });
+                                }
+                            }
                         }
                     }
                     SDL_JOYBUTTONDOWN | SDL_JOYBUTTONUP => {
                         let down = ev.event_type() == SDL_JOYBUTTONDOWN;
                         let btn = ev.joy_button();
                         match btn {
-                            // GO-Super Gamepad: b0=B (right click), b1=A (left click)
+                            // GO-Super Gamepad: b0=B, b1=A (Left/Right Click follows OS OK/Cancel setting)
                             0 => {
+                                let bit = if self.ok_is_b { 1 } else { 2 };
                                 if down {
-                                    self.mouse_buttons |= 2;
+                                    self.mouse_buttons |= bit;
                                 } else {
-                                    self.mouse_buttons &= !2;
+                                    self.mouse_buttons &= !bit;
                                 }
                                 mouse_dirty = true;
                             }
                             1 => {
+                                let bit = if self.ok_is_b { 2 } else { 1 };
                                 if down {
-                                    self.mouse_buttons |= 1;
+                                    self.mouse_buttons |= bit;
                                 } else {
-                                    self.mouse_buttons &= !1;
+                                    self.mouse_buttons &= !bit;
                                 }
                                 mouse_dirty = true;
                             }
-                            2 => {
-                                // X -> Space
+                            2 => self.trigger_action(self.bindings.x, down, false, queue),
+                            3 => self.trigger_action(self.bindings.y, down, false, queue),
+                            4 => self.trigger_action(self.bindings.l1, down, false, queue),
+                            5 => self.trigger_action(self.bindings.r1, down, false, queue),
+                            6 => self.trigger_action(self.bindings.l2, down, false, queue),
+                            7 => self.trigger_action(self.bindings.r2, down, false, queue),
+                            // R36H GO-Super Gamepad D-Pad buttons (Camera panel: Up/Down=Zoom, Left/Right=Rotate)
+                            8 => {
                                 queue.push(InputEvent::Key {
-                                    vk: 0x20,
+                                    vk: VK_OEM_PLUS,
                                     down,
                                     repeat: false,
                                 });
                             }
-                            3 => {
-                                // Y -> toggle 1:1 Zoom preview
+                            9 => {
+                                queue.push(InputEvent::Key {
+                                    vk: VK_OEM_MINUS,
+                                    down,
+                                    repeat: false,
+                                });
+                            }
+                            10 => {
+                                queue.push(InputEvent::Key {
+                                    vk: VK_OEM_COMMA,
+                                    down,
+                                    repeat: false,
+                                });
+                            }
+                            11 => {
+                                queue.push(InputEvent::Key {
+                                    vk: VK_OEM_PERIOD,
+                                    down,
+                                    repeat: false,
+                                });
+                            }
+                            12 => {
+                                // Select -> remappable action on release unless combo with Start (Quit)
                                 if down {
-                                    self.zoom_1x1 = !self.zoom_1x1;
+                                    self.btn_select = true;
+                                    if self.btn_start {
+                                        self.select_combo_used = true;
+                                        self.start_combo_used = true;
+                                        quit = true;
+                                    }
+                                } else {
+                                    self.btn_select = false;
+                                    if !self.select_combo_used {
+                                        self.trigger_action(self.bindings.select, false, true, queue);
+                                    }
+                                    self.select_combo_used = false;
                                 }
                             }
-                            8 | 12 => {
-                                // Select
-                                self.btn_select = down;
-                            }
-                            9 | 13 => {
-                                // Start
-                                if down && !self.btn_start {
-                                    self.start_just_pressed = true;
+                            13 => {
+                                // Start -> remappable action on release unless combo with Select (Quit);
+                                //          also skips Nostalgic Splash immediately on press.
+                                if down {
+                                    if !self.btn_start {
+                                        self.start_just_pressed = true;
+                                    }
+                                    self.btn_start = true;
+                                    if self.btn_select {
+                                        self.select_combo_used = true;
+                                        self.start_combo_used = true;
+                                        quit = true;
+                                    }
+                                } else {
+                                    self.btn_start = false;
+                                    if !self.start_combo_used {
+                                        self.trigger_action(self.bindings.start, false, true, queue);
+                                    }
+                                    self.start_combo_used = false;
                                 }
-                                self.btn_start = down;
                             }
+                            14 => self.trigger_action(self.bindings.l3, down, false, queue),
+                            15 => self.trigger_action(self.bindings.r3, down, false, queue),
                             _ => {}
-                        }
-                        if self.btn_select && self.btn_start {
-                            quit = true;
                         }
                     }
                     _ => {}
@@ -220,10 +798,19 @@ impl SdlInputState {
             }
         }
 
-        if self.stick_lx != 0.0 || self.stick_ly != 0.0 {
-            let speed = 420.0 * dt_secs;
-            self.cursor_x = (self.cursor_x + self.stick_lx * speed).clamp(0.0, 799.0);
-            self.cursor_y = (self.cursor_y + self.stick_ly * speed).clamp(0.0, 599.0);
+        // Non-linear acceleration curve for Left Stick virtual mouse cursor:
+        // gentle tilt gives fine pixel precision; full tilt sweeps rapidly across the screen.
+        let mag = (self.stick_lx * self.stick_lx + self.stick_ly * self.stick_ly).sqrt();
+        if mag > 0.14 {
+            let clamped = mag.min(1.0);
+            let t = ((clamped - 0.14) / 0.86).clamp(0.0, 1.0);
+            let gain = 0.25 * t + 0.75 * t * t;
+            let zoom_scale = if self.zoom_1x1 { 0.70 } else { 1.0 };
+            let step = self.cursor_speed * gain * zoom_scale * dt_secs;
+            let nx = self.stick_lx / mag;
+            let ny = self.stick_ly / mag;
+            self.cursor_x = (self.cursor_x + nx * step).clamp(0.0, 799.0);
+            self.cursor_y = (self.cursor_y + ny * step).clamp(0.0, 599.0);
             mouse_dirty = true;
         }
 
@@ -282,6 +869,10 @@ fn sdl_sym_to_vk(sym: i32) -> Option<u32> {
         0x20 => Some(0x20),                       // Space
         0x7f => Some(0x2e),                       // Delete
         0x4000_003a..=0x4000_0045 => Some(0x70 + (sym - 0x4000_003a) as u32), // F1..F12
+        0x4000_004b => Some(0x21),                // PageUp
+        0x4000_004e => Some(0x22),                // PageDown
+        0x4000_004a => Some(0x24),                // Home
+        0x4000_004d => Some(0x23),                // End
         0x4000_004f => Some(0x27),                // Right
         0x4000_0050 => Some(0x25),                // Left
         0x4000_0051 => Some(0x28),                // Down

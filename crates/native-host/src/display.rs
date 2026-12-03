@@ -293,6 +293,10 @@ pub struct SdlGlesDisplay {
     texture: u32,
     cursor_tex: u32,
     cursor_tex_version: u64,
+    fps_tex: u32,
+    fps_tex_w: u32,
+    fps_tex_h: u32,
+    fps_text: String,
     u_uv_rect: i32,
     tex_w: u32,
     tex_h: u32,
@@ -377,7 +381,7 @@ impl SdlGlesDisplay {
             gl.string(GL_VERSION)
         );
 
-        let (program, a_pos, a_uv, vbo, cursor_vbo, texture, cursor_tex, u_uv_rect) =
+        let (program, a_pos, a_uv, vbo, cursor_vbo, texture, cursor_tex, fps_tex, u_uv_rect) =
             init_gles_pipeline(&gl, linear_filter)?;
 
         Ok(Self {
@@ -393,6 +397,10 @@ impl SdlGlesDisplay {
             texture,
             cursor_tex,
             cursor_tex_version: 0,
+            fps_tex,
+            fps_tex_w: 0,
+            fps_tex_h: 0,
+            fps_text: String::new(),
             u_uv_rect,
             tex_w: 0,
             tex_h: 0,
@@ -529,8 +537,94 @@ impl SdlGlesDisplay {
             self.draw_cursor_overlay(cur, uv_rect, draw_w, draw_h, frame.width, frame.height);
         }
 
+        if !self.fps_text.is_empty() && self.fps_tex_w > 0 && self.fps_tex_h > 0 {
+            self.draw_fps_overlay(draw_w, draw_h);
+        }
+
         unsafe {
             (self.sdl.gl_swap_window)(self.window);
+        }
+    }
+
+    /// Update the top-right hardware-composited FPS badge texture (only uploads when text changes).
+    pub fn set_fps_overlay(&mut self, text: Option<&str>) {
+        let Some(s) = text else {
+            self.fps_text.clear();
+            return;
+        };
+        if self.fps_text == s {
+            return;
+        }
+        self.fps_text.clear();
+        self.fps_text.push_str(s);
+
+        let (w, h, rgba) = render_osd_badge(s);
+        self.fps_tex_w = w;
+        self.fps_tex_h = h;
+        unsafe {
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.fps_tex);
+            (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+            (self.gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as i32,
+                w as i32,
+                h as i32,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                rgba.as_ptr() as *const c_void,
+            );
+        }
+    }
+
+    fn draw_fps_overlay(&mut self, draw_w: i32, draw_h: i32) {
+        let dw = draw_w.max(1) as f32;
+        let dh = draw_h.max(1) as f32;
+        let scale = 2.0f32;
+        let bw = self.fps_tex_w as f32 * scale;
+        let bh = self.fps_tex_h as f32 * scale;
+        let x1 = dw - 6.0;
+        let x0 = x1 - bw;
+        let y0 = 6.0;
+        let y1 = y0 + bh;
+
+        let ndc_x0 = (x0 / dw) * 2.0 - 1.0;
+        let ndc_x1 = (x1 / dw) * 2.0 - 1.0;
+        let ndc_y0 = 1.0 - (y0 / dh) * 2.0;
+        let ndc_y1 = 1.0 - (y1 / dh) * 2.0;
+
+        #[rustfmt::skip]
+        let verts: [f32; 16] = [
+            ndc_x0, ndc_y1, 0.0, 1.0,
+            ndc_x1, ndc_y1, 1.0, 1.0,
+            ndc_x0, ndc_y0, 0.0, 0.0,
+            ndc_x1, ndc_y0, 1.0, 0.0,
+        ];
+
+        let stride = (4 * std::mem::size_of::<f32>()) as i32;
+        let uv_offset = (2 * std::mem::size_of::<f32>()) as *const c_void;
+
+        unsafe {
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.fps_tex);
+            (self.gl.enable)(GL_BLEND);
+            (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (self.gl.uniform_4f)(self.u_uv_rect, 0.0, 0.0, 1.0, 1.0);
+            (self.gl.bind_buffer)(GL_ARRAY_BUFFER, self.cursor_vbo);
+            (self.gl.buffer_sub_data)(
+                GL_ARRAY_BUFFER,
+                0,
+                std::mem::size_of_val(&verts) as isize,
+                verts.as_ptr() as *const c_void,
+            );
+            if self.a_pos >= 0 {
+                (self.gl.vertex_attrib_pointer)(self.a_pos as u32, 2, GL_FLOAT, 0, stride, std::ptr::null());
+            }
+            if self.a_uv >= 0 {
+                (self.gl.vertex_attrib_pointer)(self.a_uv as u32, 2, GL_FLOAT, 0, stride, uv_offset);
+            }
+            (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (self.gl.disable)(GL_BLEND);
         }
     }
 
@@ -624,6 +718,7 @@ impl Drop for SdlGlesDisplay {
         unsafe {
             (self.gl.delete_textures)(1, &self.texture);
             (self.gl.delete_textures)(1, &self.cursor_tex);
+            (self.gl.delete_textures)(1, &self.fps_tex);
             (self.gl.delete_buffers)(1, &self.vbo);
             (self.gl.delete_buffers)(1, &self.cursor_vbo);
             (self.gl.delete_program)(self.program);
@@ -657,7 +752,7 @@ fn compile_shader(gl: &Gles2, kind: u32, src: &str) -> Result<u32> {
 fn init_gles_pipeline(
     gl: &Gles2,
     linear_filter: bool,
-) -> Result<(u32, i32, i32, u32, u32, u32, u32, i32)> {
+) -> Result<(u32, i32, i32, u32, u32, u32, u32, u32, i32)> {
     let vs = compile_shader(gl, GL_VERTEX_SHADER, VERTEX_SHADER_SRC)?;
     let fs = compile_shader(gl, GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC)?;
     unsafe {
@@ -750,9 +845,77 @@ fn init_gles_pipeline(
         (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+        let mut fps_tex = 0u32;
+        (gl.gen_textures)(1, &mut fps_tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, fps_tex);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
         (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
         (gl.clear)(GL_COLOR_BUFFER_BIT);
 
-        Ok((prog, a_pos, a_uv, vbo, cursor_vbo, tex, cursor_tex, u_uv_rect))
+        Ok((prog, a_pos, a_uv, vbo, cursor_vbo, tex, cursor_tex, fps_tex, u_uv_rect))
+    }
+}
+
+/// Tiny crisp 5x7 bitmap font renderer for the GPU FPS badge (zero external deps).
+fn render_osd_badge(text: &str) -> (u32, u32, Vec<u8>) {
+    let chars: Vec<char> = text.chars().collect();
+    let pad_x = 3usize;
+    let pad_y = 2usize;
+    let w = (chars.len() * 6).saturating_sub(1) + pad_x * 2;
+    let h = 7 + pad_y * 2;
+    let mut rgba = vec![0u8; w * h * 4];
+
+    // Semi-transparent dark backdrop (60% opacity).
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = 0;
+        px[1] = 0;
+        px[2] = 0;
+        px[3] = 153;
+    }
+
+    for (ci, &ch) in chars.iter().enumerate() {
+        let rows = glyph_5x7(ch);
+        let ox = pad_x + ci * 6;
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5usize {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    let x = ox + rx;
+                    let y = pad_y + ry;
+                    if x < w && y < h {
+                        let o = (y * w + x) * 4;
+                        rgba[o] = 255;
+                        rgba[o + 1] = 240;
+                        rgba[o + 2] = 64;
+                        rgba[o + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    (w as u32, h as u32, rgba)
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        _ => [0; 7],
     }
 }

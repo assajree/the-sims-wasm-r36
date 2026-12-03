@@ -51,16 +51,24 @@ trap restore_clocks EXIT
 sync
 echo 3 | $SUDO tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
 
-# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE, SIMS_CURSOR_SCALE, SIMS_SPLASH_SECONDS, SIMS_FONT_BOOST)
+# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE, SIMS_CURSOR_SCALE, SIMS_CURSOR_SPEED, SIMS_SWAP_AB, SIMS_SHOW_FPS, SIMS_SPLASH_SECONDS, SIMS_FONT_BOOST)
 SIMS_LANG="USEnglish"
 SIMS_FILTER="linear"
 SIMS_AUDIO_RATE="44100"
 SIMS_CURSOR_SCALE="1.0"
+SIMS_CURSOR_SPEED="480"
+SIMS_SWAP_AB="auto"
+SIMS_SHOW_FPS="0"
 SIMS_SPLASH_SECONDS="30"
 SIMS_FONT_BOOST="0"
 if [ -f "$GAMEDIR/sims.cfg" ]; then
     # shellcheck disable=SC1091
     source "$GAMEDIR/sims.cfg"
+fi
+
+EXTRA_ARGS=()
+if [ "$SIMS_SHOW_FPS" = "1" ] || [ "$SIMS_SHOW_FPS" = "true" ]; then
+    EXTRA_ARGS+=(--show-fps)
 fi
 
 echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"
@@ -77,6 +85,10 @@ echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"
     --filter "$SIMS_FILTER" \
     --audio-rate "$SIMS_AUDIO_RATE" \
     --cursor-scale "$SIMS_CURSOR_SCALE" \
+    --cursor-speed "$SIMS_CURSOR_SPEED" \
+    --swap-ab "$SIMS_SWAP_AB" \
+    --controls-cfg "$GAMEDIR/controls.cfg" \
+    "${EXTRA_ARGS[@]}" \
     >> "$LOG_FILE" 2>&1
 
 EXIT_CODE=$?

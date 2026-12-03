@@ -23,7 +23,7 @@ Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G3
 | :--- | :---: | :---: |
 | **Boot to Neighborhood** | ~235 s | **~4.5 s** (~52× faster) |
 | **Resident Memory (RSS)** | ~352 MiB | **~299 MiB** (`0 MB` swap) |
-| **Native Host Binary** | `5.4 MiB` (`aarch64`, 0 Cranelift symbols) | `5.4 MiB` |
+| **Native Host Binary** | `6.4 MiB` (`aarch64`, 0 Cranelift symbols) | `6.4 MiB` |
 | **Precompiled Guest AOT** | `113.5 MiB` (`OptLevel::Speed`, no addrmap) | `113.5 MiB` (mmap-loaded) |
 | **Cursor Overlay** | Hardware-composited **60 FPS** GLES2 `.cur` | All 46 Win32 `.cur` handles preserved |
 
@@ -31,7 +31,9 @@ Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G3
 * **Architecture-Independent Warm-Start Snapshot (`x86_64` ↔ `ARM64`)**: Serializes 32-bit guest RAM (coalesced non-zero 4 KiB runs), 16 Wasm register globals, `sims_runtime::{Process, Kernel}`, and all loaded `.cur` handles. Resumes mid-function via `sims_guest.blocks.bin` + `runAt` with no Wasm stack serialization.
 * **Zero-Cold-Boot After Saving**: Tolerates the ~3.6 KiB `UserData/options.iff` tail that `Sims.exe` appends on in-game Exit (via append-only prefix CRC32) and automatically refreshes `warmboot_v1.snap` ~2.5 s after real house saves.
 * **Configurable Nostalgic Splash**: During warm-start, plays the classic `800×600` *Makin' Magic* loading screen (`setup.bmp` / `setupth.bmp`) with `Music/Modes/Load/loadloop.wav` and cycling classic captions for `SIMS_SPLASH_SECONDS` (default `30 s`, press `Start` to skip immediately, or set `0` for instant entry).
-* **60 FPS Screen-Pixel 1:1 Cursor Overlay**: Intercepts `user32.dll!LoadCursorFromFileA` / `SetCursor` / `ShowCursor` and composites crisp `GL_NEAREST` `.cur` sprites on the GPU at 60 FPS independently of guest render rate, supporting both `0.8×` fit (`800×600 → 640×480`) and `1:1` pixel zoom.
+* **60 FPS Screen-Pixel 1:1 Cursor Overlay & GPU FPS OSD**: Intercepts `user32.dll!LoadCursorFromFileA` / `SetCursor` / `ShowCursor` and composites crisp `GL_NEAREST` `.cur` sprites on the GPU at 60 FPS independently of guest render rate, supporting both `0.8×` fit (`800×600 → 640×480`) and `1:1` pixel zoom, plus an optional top-right GPU FPS badge (`SIMS_SHOW_FPS="1"`).
+* **Native Thai Localization (`SIMS_LANGUAGE=Thai`)**: Full `CP874` (TIS-620) & Thai locale (`0x41e`) support with a zero-sysroot pure-Rust GDI `DrawTextA` shaper/rasterizer (`rustybuzz` + `ab_glyph_rasterizer` + `NotoLoopedThai`), rendering Thai vowels and tone marks cleanly without C FreeType dependencies.
+* **On-Device Config TUI (`Sims_Config.sh`)**: Native `/dev/tty1` `dialog` + `gptokeyb` configurator sitting beside `sims.sh` for switching presets, remapping any gamepad button (`controls.cfg`), tuning `sims.cfg`, and clearing snapshots.
 * **Zero-Sysroot Native Host**: Dynamically loads `libSDL2-2.0.so.0` via `dlopen` and GLES 2.0 via `SDL_GL_GetProcAddress`, keeping `NEEDED` libraries minimal (`libc`, `libm`, `libgcc_s`).
 * **Strict Read-Only Game Data**: Original game files are never modified; all saves, registry writes, VFS caches, and snapshots are isolated inside `saves/`. Loose 1080p widescreen patch overrides under `UIGraphics/` are automatically ignored so the engine uses clean native `800×600` assets from `UIGraphics.far`.
 
@@ -72,14 +74,18 @@ You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This 
 ```text
 /roms/ports/
 ├── sims.sh                             # Main launcher (chmod 755, Unix LF)
+├── Sims_Config.sh                      # On-device TUI Config & Gamepad Remapper
 ├── images/
-│   └── sims-thumb.png                  # 512x512 Cover Art for playfe
+│   ├── sims-thumb.png                  # 512x512 Cover Art for playfe
+│   └── Sims_Config-thumb.png           # 512x512 Cover Art for Sims_Config
 └── sims/
     ├── sims-r36h.aarch64               # Native ARM64 Rust host (Wasmtime 51 runtime-only)
     ├── sims_guest.aarch64.cwasm        # Precompiled AOT ARM64 guest binary
     ├── sims_guest.meta.json            # Compact linker & module metadata
     ├── sims_guest.blocks.bin           # Compact function block table for Warm-Start resume
     ├── sims.cfg                        # User configuration
+    ├── controls.cfg                    # Optional custom gamepad bindings (from Sims_Config.sh)
+    ├── fonts/                          # Optional NotoLoopedThai-{Regular,Bold}.ttf for Thai UI
     ├── saves/                          # Auto-created isolated writable overlay & snapshots
     └── gamedata/                       # Your copy of The Sims: Complete Collection (read-only)
         ├── Sims.exe
@@ -93,33 +99,45 @@ You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This 
         └── UserData*/
 ```
 
-### Configuration (`ports/sims/sims.cfg`)
+### Configuration (`ports/sims/sims.cfg` & `Sims_Config.sh`)
 
-Edit `/roms/ports/sims/sims.cfg` to customize launcher behavior:
+You can configure everything directly on the R36H via **Sims_Config** in `playfe`, or edit `/roms/ports/sims/sims.cfg`:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `SIMS_LANG` | `USEnglish` | Game language (`USEnglish`, `UKEnglish`, etc.; native `Thai` planned for Phase 2) |
+| `SIMS_LANG` | `USEnglish` | Game language (`USEnglish` or `Thai`) |
 | `SIMS_FILTER` | `linear` | GLES2 scaling filter for `800×600 → 640×480` (`linear` or `nearest`) |
 | `SIMS_AUDIO_RATE` | `44100` | ALSA audio output sample rate (Hz) |
 | `SIMS_CURSOR_SCALE` | `1.0` | Screen-Pixel 1:1 cursor scale multiplier |
+| `SIMS_CURSOR_SPEED` | `480` | Left Analog Stick max virtual mouse speed (px/sec) |
+| `SIMS_SWAP_AB` | `auto` | A/B click mapping (`auto` follows playOS/ArkOS OK button, `a`, or `b`) |
 | `SIMS_SPLASH_SECONDS` | `30` | Nostalgic loading splash duration on warm-start (`0` = instant, press `Start` to skip) |
+| `SIMS_FONT_BOOST` | `0` | Optional Thai GDI font size boost (`0`, `1`, `2`, ...) |
+| `SIMS_SHOW_FPS` | `0` | Show top-right GPU-composited Guest FPS badge (`0` = off, `1` = on) |
 
 ---
 
-## Controls (`GO-Super Gamepad`)
+## Controls (`GO-Super Gamepad` — Default Preset)
+
+*(All buttons below can be customized anytime using **Sims_Config.sh** → `controls.cfg`.)*
 
 | Input | Action |
 | :--- | :--- |
-| **Left Analog Stick** | Move virtual mouse cursor |
-| **A** (`b1`) | Left Mouse Click |
-| **B** (`b0`) | Right Mouse Click |
-| **X** (`b2`) | `Space` (Switch Sim / Rotate object) |
-| **Y** (`b3`) | Toggle **1:1 Pixel Zoom** centered on cursor |
-| **Start** | Skip Nostalgic Splash screen |
+| **Left Analog Stick** | Move virtual mouse cursor (non-linear acceleration curve) |
+| **Right Analog Stick** | Camera pan (`Up` / `Down` / `Left` / `Right`) |
+| **D-Pad Up / Down** | Camera Zoom In / Out (`+` / `-`) |
+| **D-Pad Left / Right** | Rotate Camera Left / Right (`,` / `.`) |
+| **OK (`A` or `B`, OS auto)** | Left Mouse Click (hold to drag) |
+| **Back (opposite of OK)** | Right Mouse Click / Cancel |
+| **X** (`b2`) | Toggle Build Mode (`F3` ↔ `F1` Live) |
+| **Y** (`b3`) | Toggle Buy Mode (`F2` ↔ `F1` Live) |
+| **L1 / R1** (`b4` / `b5`) | Game Speed Down (`3→2→1→P`) / Up (`P→1→2→3`) |
+| **L2 / R2** (`b6` / `b7`) | Wall Mode Down (`End`) / Up (`Home`) |
+| **L3** (`b14`) | Toggle Floor Up / Down (`PageUp` / `PageDown`) |
+| **R3** (`b15`) | Toggle **1:1 Pixel Zoom** centered on cursor |
+| **Select** (`b12`) | `Space` (Switch Sim / Rotate object) |
+| **Start** (`b13`) | Smart Play/Pause (`P` ↔ last speed; returns to Live from Buy/Build) & Skip Splash |
 | **Select + Start** | Clean quit |
-
-*(Full handheld control mapping—right-stick camera pan, `L2` precision slow-aim, `L1`/`R1` zoom/rotate, D-Pad speed & mode hotkeys—is scheduled in Phase 2.)*
 
 ---
 
@@ -197,7 +215,7 @@ See [`PLAN.md`](PLAN.md) and [`KNOWLEDGE.md`](KNOWLEDGE.md) for full engineering
 
 - [x] **Phase 0**: Validate x86 → WASM 1.0 → Wasmtime 51 ARM64 AOT pipeline on RK3326 Cortex-A35.
 - [x] **Phase 1**: Native ARM64 host MVP — KMSDRM GLES2, 44.1 kHz ALSA audio, 60 FPS `.cur` overlay, boot profiler, read-only `mmap` I/O, Warm-Start Snapshot (`~235s → 4.5s`), post-save auto-refresh, and Nostalgic Splash.
-- [ ] **Phase 2**: Complete handheld gamepad controls (right-stick pan, `L2` precision aim, D-Pad speed/modes) & **Native Thai (`CP874` + FreeType/shaping)** rendering.
+- [x] **Phase 2**: Complete handheld gamepad controls (right-stick pan, D-Pad camera, OS A/B auto-swap, `Sims_Config.sh` TUI remapper, GPU FPS OSD) & **Native Thai (`CP874` + `rustybuzz` GDI `DrawTextA`)** rendering.
 - [ ] **Phase 3**: RK3326 in-game FPS optimization & ARM64 NEON blitter/alpha kernels.
 - [ ] **Phase 4**: Clean playOS/PortMaster packaging & release polish.
 

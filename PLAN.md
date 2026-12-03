@@ -4,7 +4,7 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 
 > **Phase 0 Status: COMPLETE** (`build_cache/sims_guest.wasm` + `build_cache/sims_guest.aarch64.cwasm` + `build_cache/sims_guest.json` verified and ready).
 > **Phase 1 Status: COMPLETE** (Verified on x86_64 headless + physical R36H `playOS` Kernel `4.4.189`: `Mali-G31` KMSDRM GLES2 + `44100 Hz` ALSA audio + `GO-Super Gamepad` → Neighborhood 1 at **`320.6 MiB` RSS**, `0 MB` swap, baseline **`3.4 – 7.0 FPS`**, plus lossless `800×600` Makin' Magic splash auto-crop, warm-start snapshot `~4.5s`, and 60 FPS `.cur` cursor overlay).
-> **Phase 2.2 Status: COMPLETE** (Native Thai `CP874` + Locale `0x41e` + Multi-Slot GDI `SelectObject`/`DIBSection` + pure-Rust `rustybuzz`/`ab_glyph_rasterizer` `NotoLoopedThai` verified both headless and live on physical R36H).
+> **Phase 2 Status: COMPLETE** (2.1 Full R36H `GO-Super Gamepad` controls with acceleration curve, camera pan, D-Pad camera panel, wall/mode/speed/floor/1:1 zoom shortcuts + 2.2 Native Thai `CP874` / `0x41e` / pure-Rust `rustybuzz` GDI `DrawTextA` verified live on physical R36H).
 
 ---
 
@@ -47,18 +47,23 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 
 *(Prioritized early per user decision so Thai text legibility on the 3.5" 640×480 screen can be verified before performance tuning.)*
 
-### 2.1 Gamepad-to-Mouse & Handheld UX (`crates/native-host/src/input.rs` + `display.rs`)
-* **Left Analog Stick**: Virtual mouse cursor with acceleration curve; hold **`L2`** for precision slow-aim mode.
-* **Right Analog Stick**: Camera pan (emulates right-button drag or arrow keys).
-* **Face Buttons (`GO-Super Gamepad`: `b0`=B, `b1`=A, `b2`=X, `b3`=Y)**:
-  * `A` (`b1`) = Left Mouse Click (hold to drag walls/floors)
-  * `B` (`b0`) = Right Mouse Click / Cancel (or hold + stick to pan)
-  * `X` (`b2`) = Space (switch Sim) / Rotate object in Buy/Build
-  * `Y` (`b3`) = Toggle **1:1 Pixel Zoom Magnifier** centered around cursor (critical for reading small text and clicking small pie-menu / buy icons on 3.5" display!)
-* **Shoulders & D-Pad**:
-  * `L1` / `R1` = Zoom in/out (`+`/`-`) or Rotate camera (`<`/`>`)
-  * `D-Pad Left/Right` = Game speed (`1`/`2`/`3`), `D-Pad Down` = Pause (`P`), `D-Pad Up` = Cycle Live/Buy/Build (`F1`/`F2`/`F3`)
-  * `Select + Start` = Clean quit / Save prompt or on-screen quick menu.
+### 2.1 Gamepad-to-Mouse & Handheld UX (`crates/native-host/src/input.rs` + `display.rs`) — ✅ IMPLEMENTED
+* [x] **Left Analog Stick (`a0/a1`)**: Virtual mouse cursor with non-linear acceleration curve (`0.25*t + 0.75*t²`, `0.7×` precision scale in 1:1 Zoom, tunable via `SIMS_CURSOR_SPEED`).
+* [x] **Right Analog Stick (`a2/a3`)**: Camera pan (`Arrow Keys`: Up/Down/Left/Right).
+* [x] **Face Buttons (`GO-Super Gamepad`: `b0`=B, `b1`=A, `b2`=X, `b3`=Y)**:
+  * `OK` (`A` or `B`, auto-detected from `playfe.cfg` `swap_ab` / ArkOS `es_settings.cfg` / `Switch_AB`, override via `SIMS_SWAP_AB`) = Left Mouse Click (hold to drag walls/floors)
+  * `Back` (opposite of `OK`) = Right Mouse Click / Cancel
+  * `X` (`b2`) = Toggle Build Mode (`F3` ↔ `F1` Live)
+  * `Y` (`b3`) = Toggle Buy Mode (`F2` ↔ `F1` Live)
+* [x] **Shoulders, Sticks, D-Pad & Center**:
+  * `D-Pad` (`b8..b11` + `SDL_JOYHATMOTION`) = Camera panel: Up/Down = Zoom (`+`/`-`), Left/Right = Rotate (`,`/`.`)
+  * `L1` / `R1` (`b4` / `b5`) = Game Speed Down (`3→2→1→P`) / Up (`P→1→2→3`)
+  * `L2` / `R2` (`b6` / `b7`) = Wall Mode Down (`End`) / Up (`Home`)
+  * `L3` (`b14`) = Floor Up / Down toggle (`PageUp` / `PageDown`)
+  * `R3` (`b15`) = Toggle **1:1 Pixel Zoom Magnifier** centered around cursor
+  * `Select` (`b12`) = `Space` (switch Sim / rotate object)
+  * `Start` (`b13`) = Toggle Play/Pause in Live Mode (`P` ↔ last speed `1/2/3`), or return to Live + Play (`F1` + last speed) from Buy/Build Mode; also skips Nostalgic Splash
+  * `Select + Start` = Clean quit (with combo guard so single-button actions never misfire)
 
 ### 2.2 Native Thai Language Support (`SIMS_LANGUAGE=Thai`) — ✅ IMPLEMENTED (Headless Verified)
 * [x] **Step 1 (`crates/runtime/src/kernel/text.rs` & `startup.rs`)**: Added complete `CP874` (TIS-620 / Windows-874) decode/encode tables for `MultiByteToWideChar` / `WideCharToMultiByte` + dynamic `GetACP`/`GetOEMCP`/`GetCPInfo`/`IsValidCodePage` (`874` & `1252`).
