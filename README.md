@@ -2,7 +2,7 @@
   <img src="ports/images/sims-thumb.png" alt="The Sims 1 R36H/R36S Native ARM64 Port" width="220" />
   <h1>The Sims 1: The Complete Collection — R36H / R36S Native ARM64 Port</h1>
   <p>
-    <strong>Native ARM64 AOT port of <em>The Sims 1: The Complete Collection (v1.9.1.0)</em> for RK3326 handheld consoles (R36H / R36S running playOS)</strong><br />
+    <strong>Native ARM64 AOT port of <em>The Sims 1: The Complete Collection (v1.9.1.0)</em> for RK3326 handheld consoles (R36H / R36S running dArkOS / ArkOS / PlayOS)</strong><br />
     Built on top of <a href="https://github.com/NickStarlight/the-sims-wasm">NickStarlight/the-sims-wasm</a> (WTFPL)
   </p>
 </div>
@@ -17,7 +17,7 @@ Instead of emulating x86 at runtime (Box86/Wine) or running a heavy browser engi
 
 ## Key Highlights & Benchmarks (Physical R36H)
 
-Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G31 MP2, 1 GB DDR3L, playOS Kernel 4.4.189)**:
+Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G31 MP2, 1 GB DDR3L, PlayOS Kernel 4.4.189)**:
 
 | Metric | Cold Boot (Initial) | Warm-Start Snapshot (Subsequent Launches) |
 | :--- | :---: | :---: |
@@ -48,12 +48,12 @@ Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G3
 | **GPU** | ARM Mali-G31 MP2 (OpenGL ES 2.0 / EGL KMSDRM) |
 | **RAM** | 1 GB DDR3L |
 | **Display** | 3.5" IPS, `640×480` (4:3) |
-| **OS** | playOS (Debian 13 Trixie `arm64`, Linux Kernel `4.4.189`) |
+| **OS** | dArkOS / ArkOS / PlayOS (`aarch64` Linux, Kernel `4.4.189`) |
 | **Gamepad** | `GO-Super Gamepad` (`odroidgo3-joypad`) |
 
 ---
 
-## Installation & Setup (R36H / playOS)
+## Installation & Setup (R36H / R36S)
 
 ### Requirements
 You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This repository does **not** distribute `Sims.exe`, game DLLs, asset archives, or precompiled `.wasm` / `.cwasm` binaries derived from copyrighted executables.
@@ -67,7 +67,7 @@ You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This 
    * **Windows**: Drag & drop your `The Sims` folder onto `sims-builder-win-x86_64.exe` (or run `sims-builder-win-x86_64.exe "C:\Path\To\The Sims" .\out`).
    * **Linux**: `./sims-builder-linux-x86_64 "/path/to/The Sims" ./out`
 4. Copy the 3 generated files (`sims_guest.aarch64.cwasm`, `sims_guest.meta.json`, `sims_guest.blocks.bin`) into `/roms/ports/sims/`.
-5. Copy your original game data into `/roms/ports/sims/gamedata/` and launch **sims** from `playfe`.
+5. Copy your original game data into `/roms/ports/sims/gamedata/` and launch **sims** from the **Ports** menu.
 
 ### Directory Layout on SD Card (`/roms/ports/`)
 
@@ -76,7 +76,7 @@ You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This 
 ├── sims.sh                             # Main launcher (chmod 755, Unix LF)
 ├── Sims_Config.sh                      # On-device TUI Config & Gamepad Remapper
 ├── images/
-│   ├── sims-thumb.png                  # 512x512 Cover Art for playfe
+│   ├── sims-thumb.png                  # 512x512 Cover Art for the Ports menu
 │   └── Sims_Config-thumb.png           # 512x512 Cover Art for Sims_Config
 └── sims/
     ├── sims-r36h.aarch64               # Native ARM64 Rust host (Wasmtime 51 runtime-only)
@@ -101,7 +101,7 @@ You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This 
 
 ### Configuration (`ports/sims/sims.cfg` & `Sims_Config.sh`)
 
-You can configure everything directly on the R36H via **Sims_Config** in `playfe`, or edit `/roms/ports/sims/sims.cfg`:
+You can configure everything directly on the R36H via **Sims_Config** in the **Ports** menu, or edit `/roms/ports/sims/sims.cfg`:
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
@@ -110,7 +110,7 @@ You can configure everything directly on the R36H via **Sims_Config** in `playfe
 | `SIMS_AUDIO_RATE` | `44100` | ALSA audio output sample rate (Hz) |
 | `SIMS_CURSOR_SCALE` | `1.0` | Screen-Pixel 1:1 cursor scale multiplier |
 | `SIMS_CURSOR_SPEED` | `480` | Left Analog Stick max virtual mouse speed (px/sec) |
-| `SIMS_SWAP_AB` | `auto` | A/B click mapping (`auto` follows playOS/ArkOS OK button, `a`, or `b`) |
+| `SIMS_SWAP_AB` | `auto` | A/B click mapping (`auto` follows OS OK button on dArkOS / ArkOS / PlayOS, `a`, or `b`) |
 | `SIMS_SPLASH_SECONDS` | `30` | Nostalgic loading splash duration on warm-start (`0` = instant, press `Start` to skip) |
 | `SIMS_FONT_BOOST` | `0` | Optional Thai GDI font size boost (`0`, `1`, `2`, ...) |
 | `SIMS_SHOW_FPS` | `0` | Show top-right GPU-composited Guest FPS badge (`0` = off, `1` = on) |
@@ -153,7 +153,7 @@ Offline Build (x86_64 Linux Host + Docker)
                     ▼  Wasmtime 51 AOT (--target aarch64-unknown-linux-gnu, -O2)
       sims_guest.aarch64.cwasm (113.5 MiB) + sims_guest.meta.json + sims_guest.blocks.bin
 
-Runtime on R36H (ARM64 / playOS, 1 GB RAM)
+Runtime on R36H (ARM64 / dArkOS, ArkOS, PlayOS — 1 GB RAM)
       sims-r36h.aarch64 (5.4 MiB, Wasmtime 51 runtime-only, 0 Cranelift)
          ├── SharedGuestMemory (single 4 GiB mmap shared across cooperative guest threads)
          ├── sims_runtime (native Rust Win32 / DirectDraw / D3D3 / DirectSound / Registry / VFS)
@@ -169,7 +169,7 @@ Runtime on R36H (ARM64 / playOS, 1 GB RAM)
 | `crates/compiler` | Upstream Rust x86 PE → WebAssembly static translator (coarser yield intervals tuned for AOT) |
 | `crates/runtime` | Upstream Rust Win32/DDraw/D3D3/Audio runtime + snapshot serialization & zero-copy I/O |
 | `crates/native-host` | Standalone R36H native Linux/ARM64 host crate (`[workspace]` isolated from upstream root `Cargo.toml`) |
-| `ports/` | R36H playOS/PortMaster launcher script (`sims.sh`), default `sims.cfg`, and `playfe` thumbnail |
+| `ports/` | R36H / PortMaster launcher scripts (`sims.sh`, `Sims_Config.sh`), default `sims.cfg`, and Ports menu cover art |
 | `docker/` | Debian 12 Bookworm (`rust:1.88-slim`) ARM64 cross-compilation Dockerfile and build script |
 | `PLAN.md` / `KNOWLEDGE.md` | Phased engineering roadmap and reverse-engineering / empirical findings |
 
@@ -177,7 +177,7 @@ Runtime on R36H (ARM64 / playOS, 1 GB RAM)
 
 ## Building from Source
 
-Builds are self-contained inside Docker (`rust:1.88-slim`, glibc 2.36 — compatible with playOS Debian 13 glibc 2.41).
+Builds are self-contained inside Docker (`rust:1.88-slim`, glibc 2.36 — compatible with ARM64 Linux distributions using glibc ≥ 2.36).
 
 ### 1. Translate Game Binaries & Cross-AOT to ARM64
 Provide a read-only mount to your copy of *The Sims: Complete Collection*:
@@ -217,7 +217,7 @@ See [`PLAN.md`](PLAN.md) and [`KNOWLEDGE.md`](KNOWLEDGE.md) for full engineering
 - [x] **Phase 1**: Native ARM64 host MVP — KMSDRM GLES2, 44.1 kHz ALSA audio, 60 FPS `.cur` overlay, boot profiler, read-only `mmap` I/O, Warm-Start Snapshot (`~235s → 4.5s`), post-save auto-refresh, and Nostalgic Splash.
 - [x] **Phase 2**: Complete handheld gamepad controls (right-stick pan, D-Pad camera, OS A/B auto-swap, `Sims_Config.sh` TUI remapper, GPU FPS OSD) & **Native Thai (`CP874` + `rustybuzz` GDI `DrawTextA`)** rendering.
 - [ ] **Phase 3**: RK3326 in-game FPS optimization & ARM64 NEON blitter/alpha kernels.
-- [ ] **Phase 4**: Clean playOS/PortMaster packaging & release polish.
+- [ ] **Phase 4**: Clean dArkOS / ArkOS / PlayOS (PortMaster) packaging & release polish.
 
 ---
 
