@@ -100,6 +100,7 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 * [ ] **Controls Fixes (`crates/native-host/src/input.rs` + `ports/Sims_Config.sh`)**:
   * Fix `Select` (`b12` / `SwitchSim` `VK_SPACE`) doing nothing in-game (verify `b12` event vs `tap_key` same-frame `down`/`up` timing against `GetAsyncKeyState` / `PeekMessageA`).
   * Swap `L2` / `R2` default wall bindings: **`L2` = Walls Up (`Home`)**, **`R2` = Walls Down (`End`)** (update `PadBindings::default()` and `Sims_Config.sh` presets/defaults).
+  * Fix `Start` (`PlayPause`): reliably return to Live Mode (`F1`) when in Buy/Build Mode and toggle Play/Pause (`P` ↔ last speed `1/2/3`) without same-frame key drop.
 * [ ] **Nostalgic Loading Marquee & Thai Captions (`crates/native-host/src/splash.rs`)**:
   * Upgrade static loading captions to a smooth right-to-left scrolling **Marquee** bar at the bottom of the splash (authentic The Sims 1 behavior).
   * When `--lang Thai`, render authentic Thai loading phrases (e.g. *"กำลังแต่งเสียงประสานไพเราะ"*, *"กำลังคำนวณมูลค่าของครอบครัว"*) and *"กด Start เพื่อข้าม"* via `ThaiTextRenderer` (`NotoLoopedThai-Regular.ttf`).
