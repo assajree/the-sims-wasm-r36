@@ -1,5 +1,5 @@
-//! CP1252 composite conversion uses Unicode's composition data, with Windows fallback policy.
-use super::encode_unit;
+//! CP1252 and CP874 composite conversion uses Unicode's composition data, with Windows fallback policy.
+use super::encode_unit_cp;
 use unicode_normalization::char::{compose, is_combining_mark};
 
 const COMPOSITE: u32 = 0x200;
@@ -15,7 +15,12 @@ pub(crate) fn valid_flags(flags: u32) -> bool {
         && (policy == 0 || flags & COMPOSITE != 0)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn encode(units: &[u16], flags: u32, default: u8) -> (Vec<u8>, bool) {
+    encode_cp(units, flags, default, 1252)
+}
+
+pub(super) fn encode_cp(units: &[u16], flags: u32, default: u8, codepage: u32) -> (Vec<u8>, bool) {
     let mut output = Vec::new();
     let mut used_default = false;
     let mut pending = None;
@@ -24,7 +29,9 @@ pub(super) fn encode(units: &[u16], flags: u32, default: u8) -> (Vec<u8>, bool) 
     {
         if flags & COMPOSITE != 0 && is_combining_mark(ch) {
             if let Some(base) = pending {
-                if let Some(composed) = compose(base, ch).filter(|ch| encoded(*ch).is_some()) {
+                if let Some(composed) =
+                    compose(base, ch).filter(|ch| encoded(*ch, codepage).is_some())
+                {
                     pending = Some(composed);
                     continue;
                 }
@@ -42,20 +49,22 @@ pub(super) fn encode(units: &[u16], flags: u32, default: u8) -> (Vec<u8>, bool) 
             }
         }
         if let Some(previous) = pending.replace(ch) {
-            push(&mut output, previous, default, &mut used_default);
+            push(&mut output, previous, default, codepage, &mut used_default);
         }
     }
     if let Some(previous) = pending {
-        push(&mut output, previous, default, &mut used_default);
+        push(&mut output, previous, default, codepage, &mut used_default);
     }
     (output, used_default)
 }
 
-fn encoded(ch: char) -> Option<u8> {
-    u16::try_from(u32::from(ch)).ok().and_then(encode_unit)
+fn encoded(ch: char, codepage: u32) -> Option<u8> {
+    u16::try_from(u32::from(ch))
+        .ok()
+        .and_then(|u| encode_unit_cp(u, codepage))
 }
-fn push(output: &mut Vec<u8>, ch: char, default: u8, used_default: &mut bool) {
-    output.push(encoded(ch).unwrap_or_else(|| {
+fn push(output: &mut Vec<u8>, ch: char, default: u8, codepage: u32, used_default: &mut bool) {
+    output.push(encoded(ch, codepage).unwrap_or_else(|| {
         *used_default = true;
         default
     }));

@@ -13,6 +13,7 @@ default = []
 jit = ["wasmtime/cranelift", "wasmtime/all-arch"]
 
 [dependencies]
+ab_glyph_rasterizer = "0.1"
 anyhow = "1"
 base64 = "0.23.1"
 clap = { version = "4", features = ["derive"] }
@@ -20,6 +21,7 @@ crc32fast = "1"
 libc = "0.2"
 png = "0.17"
 postcard = { version = "1", features = ["use-std"] }
+rustybuzz = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sims-compiler = { path = "../compiler" }

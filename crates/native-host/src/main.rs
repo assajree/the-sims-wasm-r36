@@ -21,6 +21,7 @@ mod scheduler;
 mod sdl2_ffi;
 mod snapshot;
 mod splash;
+mod thai_font;
 
 use crate::audio::{AudioRingBuffer, SdlAudioOutput};
 use crate::cursor::CursorState;
@@ -132,6 +133,14 @@ struct Args {
     /// Nostalgic Makin' Magic splash duration in seconds when warm-starting from snapshot (0 = instant, press Start to skip).
     #[arg(long, default_value_t = 0)]
     splash_seconds: u64,
+
+    /// Optional directory containing `NotoLoopedThai-Regular.ttf` for Thai GDI DrawTextA rendering.
+    #[arg(long)]
+    font_dir: Option<PathBuf>,
+
+    /// Optional pixel size boost (e.g. `1` or `2`) for Thai GDI fonts on 3.5" 640x480 displays.
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    font_size_boost: i32,
 }
 
 fn load_guest_module(engine: &Engine, path: &Path) -> Result<Module> {
@@ -290,6 +299,18 @@ fn main() -> Result<()> {
 
     let mut storage = SaveStorage::open(&args.save_dir)?;
     storage.restore(&mut kernel, &args.lang)?;
+    if args.lang.eq_ignore_ascii_case("Thai") {
+        kernel.set_locale(0x41e, 874);
+        if let Some(renderer) =
+            crate::thai_font::ThaiTextRenderer::load(args.font_dir.as_deref(), args.font_size_boost)
+        {
+            kernel.set_text_renderer(Some(renderer));
+        } else {
+            eprintln!(
+                "[thai-font] WARNING: NotoLoopedThai-Regular.ttf not found; Thai GDI text will not rasterize"
+            );
+        }
+    }
 
     // 5. Map PE images, command line, TEB, func table, and resolve IAT imports.
     let command_line = if args.no_thread_init {

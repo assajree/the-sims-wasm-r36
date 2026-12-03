@@ -1,4 +1,4 @@
-//! Bounded Windows-1252 conversions, including NUL-terminated sizing calls.
+//! Bounded Windows-1252 and Windows-874 (Thai/TIS-620) conversions, including NUL-terminated sizing calls.
 use crate::{Error, GuestMemory, Process, Result};
 mod composite;
 mod legacy;
@@ -18,6 +18,28 @@ pub(super) fn decode_byte(byte: u8) -> u16 {
     }
 }
 
+pub(crate) fn decode_byte_cp(byte: u8, codepage: u32) -> u16 {
+    if codepage == 874 {
+        match byte {
+            0x00..=0x7f => u16::from(byte),
+            0x80 => 0x20ac,
+            0x85 => 0x2026,
+            0x91 => 0x2018,
+            0x92 => 0x2019,
+            0x93 => 0x201c,
+            0x94 => 0x201d,
+            0x95 => 0x2022,
+            0x96 => 0x2013,
+            0x97 => 0x2014,
+            0xa0 => 0x00a0,
+            0xa1..=0xda | 0xdf..=0xfb => 0x0e00 + u16::from(byte - 0xa0),
+            _ => u16::from(byte),
+        }
+    } else {
+        decode_byte(byte)
+    }
+}
+
 pub(super) fn encode_unit(unit: u16) -> Option<u8> {
     if unit < 0x80 || (0xa0..=0xff).contains(&unit) {
         Some(unit as u8)
@@ -27,6 +49,39 @@ pub(super) fn encode_unit(unit: u16) -> Option<u8> {
             .position(|value| *value == unit)
             .map(|index| index as u8 + 0x80)
     }
+}
+
+pub(crate) fn encode_unit_cp(unit: u16, codepage: u32) -> Option<u8> {
+    if codepage == 874 {
+        match unit {
+            0x0000..=0x007f => Some(unit as u8),
+            0x00a0 => Some(0xa0),
+            0x0e01..=0x0e3a | 0x0e3f..=0x0e5b => Some((unit - 0x0e00 + 0xa0) as u8),
+            0x20ac => Some(0x80),
+            0x2026 => Some(0x85),
+            0x2018 => Some(0x91),
+            0x2019 => Some(0x92),
+            0x201c => Some(0x93),
+            0x201d => Some(0x94),
+            0x2022 => Some(0x95),
+            0x2013 => Some(0x96),
+            0x2014 => Some(0x97),
+            _ => None,
+        }
+    } else {
+        encode_unit(unit)
+    }
+}
+
+pub(crate) fn decode_bytes_to_string(bytes: &[u8], codepage: u32) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let u = decode_byte_cp(b, codepage);
+        if let Some(ch) = char::from_u32(u32::from(u)) {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Bulk-read bounded text, falling back to one code unit at mapping boundaries.
@@ -78,13 +133,19 @@ pub(super) fn convert<M: GuestMemory>(
     process: &mut Process<M>,
     args: &[u32],
     wide: bool,
+    default_acp: u32,
 ) -> Result<u32> {
-    if !matches!(args[0], 0 | 1252) {
-        return Err(Error::Host(
-            "text conversion currently supports Windows-1252".into(),
-        ));
-    }
-    // CP1252 maps each byte directly to its precomposed Unicode character.
+    let codepage = match args[0] {
+        0 => default_acp,
+        874 | 1252 => args[0],
+        _ => {
+            return Err(Error::Host(format!(
+                "text conversion currently supports Windows-1252 and Windows-874 (got {})",
+                args[0]
+            )));
+        }
+    };
+    // CP1252 and CP874 map each byte directly to its precomposed Unicode character.
     // MB_PRECOMPOSED is the default; every byte has a mapping, including controls,
     // so MB_ERR_INVALID_CHARS cannot encounter an invalid byte sequence here.
     if (wide && !composite::valid_flags(args[1])) || (!wide && args[1] & !0x09 != 0) {
@@ -106,7 +167,7 @@ pub(super) fn convert<M: GuestMemory>(
             let mut dst = [0u8; 256];
             process.read(args[2], &mut src[..count])?;
             for (i, &b) in src[..count].iter().enumerate() {
-                let u = decode_byte(b).to_le_bytes();
+                let u = decode_byte_cp(b, codepage).to_le_bytes();
                 dst[i * 2] = u[0];
                 dst[i * 2 + 1] = u[1];
             }
@@ -125,7 +186,7 @@ pub(super) fn convert<M: GuestMemory>(
             let mut all_simple = true;
             for i in 0..count {
                 let unit = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
-                if let Some(b) = encode_unit(unit) {
+                if let Some(b) = encode_unit_cp(unit, codepage) {
                     dst[i] = b;
                 } else {
                     all_simple = false;
@@ -162,12 +223,12 @@ pub(super) fn convert<M: GuestMemory>(
         b'?'
     };
     let (output, used_default) = if wide {
-        composite::encode(&units, args[1], default)
+        composite::encode_cp(&units, args[1], default, codepage)
     } else {
         (
             units
                 .into_iter()
-                .flat_map(|unit| decode_byte(unit as u8).to_le_bytes())
+                .flat_map(|unit| decode_byte_cp(unit as u8, codepage).to_le_bytes())
                 .collect(),
             false,
         )

@@ -12,6 +12,9 @@ pub(super) struct ColorRef(u32);
 impl ColorRef {
     pub const BLACK: Self = Self(0);
     pub const WHITE: Self = Self(0x00ff_ffff);
+    pub fn raw(self) -> u32 {
+        self.0
+    }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum ColorAttribute {

@@ -21,7 +21,7 @@ use std::path::Path;
 use std::time::Instant;
 
 const SNAP_MAGIC: &[u8; 12] = b"SIMS1SNAP01\0";
-const SNAP_VERSION: u32 = 2;
+const SNAP_VERSION: u32 = 3;
 const PAGE_SIZE: usize = 4096;
 
 /// O(1) lookup from any x86 basic-block VA to `(func_va, block_id)` for `RESUME_NEXT` + `runAt`.

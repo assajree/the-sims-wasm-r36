@@ -20,9 +20,16 @@ const ALPHA: u16 = 0x100;
 const DEFINED: u16 = 0x200;
 
 fn classify(unit: u16) -> Result<u16> {
+    if (0x0e01..=0x0e5b).contains(&unit) {
+        return Ok(match unit {
+            0x0e50..=0x0e59 => DEFINED | DIGIT,
+            0x0e3f | 0x0e4f | 0x0e5a | 0x0e5b => DEFINED | PUNCT,
+            _ => DEFINED | ALPHA,
+        });
+    }
     if unit > 0xff && text::encode_unit(unit).is_none() {
         return Err(Error::Host(format!(
-            "CTYPE1 classification outside supported Latin character set: U+{unit:04X}"
+            "CTYPE1 classification outside supported character set: U+{unit:04X}"
         )));
     }
     let ch = char::from_u32(u32::from(unit)).ok_or(Error::InvalidRange)?;
@@ -55,15 +62,24 @@ impl Kernel {
         args: &[u32],
     ) -> Result<u32> {
         let wide = call == Call::GetStringTypeW;
-        let args = if wide {
-            args
+        let (codepage, args) = if wide {
+            (1252u32, args)
         } else {
-            if !matches!(args[0], 0 | 0x400 | 0x800 | 0x409) {
-                return Err(Error::Host(
-                    "GetStringTypeA supports the English Windows-1252 locale".into(),
-                ));
+            let locale = args[0] & 0xffff;
+            if !matches!(locale, 0 | 0x400 | 0x800 | 0x409 | 0x41e) {
+                return Err(Error::Host(format!(
+                    "GetStringTypeA unsupported locale {:#x}",
+                    args[0]
+                )));
             }
-            &args[1..]
+            let cp = if locale == 0x41e
+                || (matches!(locale, 0 | 0x400 | 0x800) && self.ansi_codepage == 874)
+            {
+                874
+            } else {
+                1252
+            };
+            (cp, &args[1..])
         };
         if args[0] != 1 {
             return Err(Error::Host(format!(
@@ -90,7 +106,7 @@ impl Kernel {
             let unit = if wide {
                 u16::from_le_bytes(bytes)
             } else {
-                text::decode_byte(bytes[0])
+                text::decode_byte_cp(bytes[0], codepage)
             };
             output.extend(classify(unit)?.to_le_bytes());
             if terminated && unit == 0 {

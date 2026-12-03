@@ -46,16 +46,40 @@ pub(crate) struct User {
     time: u32,
     last_tick: u32,
     positions: position::Positions,
+    #[serde(default = "default_ansi_codepage")]
+    ansi_codepage: u32,
+    #[serde(skip)]
+    text_renderer: Option<std::sync::Arc<dyn crate::gdi::TextRenderer>>,
 }
+
+fn default_ansi_codepage() -> u32 {
+    1252
+}
+
 impl User {
     pub(crate) fn with_display(display: crate::display::Display) -> Self {
         Self {
             display,
+            ansi_codepage: 1252,
             ..Self::default()
         }
     }
     pub(crate) fn set_display(&mut self, display: crate::display::Display) {
         self.display = display;
+    }
+    pub(crate) fn set_ansi_codepage(&mut self, codepage: u32) {
+        self.ansi_codepage = codepage;
+    }
+    pub(crate) fn set_text_renderer(
+        &mut self,
+        renderer: Option<std::sync::Arc<dyn crate::gdi::TextRenderer>>,
+    ) {
+        self.text_renderer = renderer;
+    }
+    pub(crate) fn text_renderer(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::gdi::TextRenderer>> {
+        self.text_renderer.clone()
     }
     pub(crate) fn take_error(&mut self) -> Option<u32> {
         self.error.take()

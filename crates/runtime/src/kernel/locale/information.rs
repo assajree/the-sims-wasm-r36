@@ -66,7 +66,12 @@ impl Kernel {
         }
         // NOUSEROVERRIDE and USE_CP_ACP are equivalent for this fixed CP1252 locale.
         let kind = args[1] & 0xffff;
-        let locale = args[0] & 0xffff;
+        let raw_locale = args[0] & 0xffff;
+        let locale = if matches!(raw_locale, 0x400 | 0x800) {
+            self.lcid
+        } else {
+            raw_locale
+        };
         let language = super::data::LANGUAGES
             .iter()
             .find(|(id, _)| *id == locale)
@@ -76,11 +81,23 @@ impl Kernel {
                     .find(|(id, _)| *id == locale & 0x3ff)
             })
             .map(|(_, name)| *name);
-        let value = match (language, kind) {
-            (Some(name), 0x1001 | 2 | 4) => Some((name.to_owned(), None)),
-            (Some(_), 1) => Some((format!("{locale:08x}"), Some(locale))),
-            (Some(_), 9) => Some((format!("{:04x}", locale & 0x3ff), Some(locale & 0x3ff))),
-            _ => super::profile::value(kind).map(|(text, number)| (text.to_owned(), number)),
+        let value = if locale == 0x41e {
+            match kind {
+                0x1004 | 0x000b => Some(("874".to_owned(), Some(874))),
+                0x0059 => Some(("th".to_owned(), None)),
+                0x005a => Some(("TH".to_owned(), None)),
+                0x0001 => Some(("0000041e".to_owned(), Some(0x41e))),
+                0x0009 => Some(("001e".to_owned(), Some(0x1e))),
+                0x1001 | 2 | 4 => Some(("Thai".to_owned(), None)),
+                _ => super::profile::value(kind).map(|(text, number)| (text.to_owned(), number)),
+            }
+        } else {
+            match (language, kind) {
+                (Some(name), 0x1001 | 2 | 4) => Some((name.to_owned(), None)),
+                (Some(_), 1) => Some((format!("{locale:08x}"), Some(locale))),
+                (Some(_), 9) => Some((format!("{:04x}", locale & 0x3ff), Some(locale & 0x3ff))),
+                _ => super::profile::value(kind).map(|(text, number)| (text.to_owned(), number)),
+            }
         };
         let Some((text, number)) = value else {
             return Ok(self.fail(87));

@@ -94,11 +94,11 @@ Repository: `NickStarlight/the-sims-wasm` (License: **WTFPL**).
 * **File I/O**: Lazy `FileReader` callback (`process.add_file_reader` equivalent in `crates/runtime/src/files/`) — on Linux, map directly to `std::fs::File` (`pread`) so 3.4 GiB of `.far` files consume near-zero RAM.
 * **Scheduling (No JSPI on Native)**: Browser uses `WebAssembly.Suspending` (JSPI) only because JS workers cannot block. On Native Rust/Wasmtime, `Sleep`/`WaitForSingleObject`/`EnterCriticalSection` can either run cooperatively via host yields or real OS threads/condvars synced with `crates/runtime/src/kernel/scheduling.rs`.
 
-### 2.3 Exact Thai Localization Blockers in Upstream `crates/runtime` (for Phase 2)
-Upstream currently enforces English Windows-1252 in **3 exact locations**:
-1. `crates/runtime/src/kernel/text.rs`: Only decodes/encodes `CP1252` — needs `CP874` (TIS-620) table when active codepage/language is Thai (`0x41e` / `874`).
-2. `crates/runtime/src/kernel/locale.rs`: `GetStringTypeA` rejects any locale outside `0 | 0x400 | 0x800 | 0x409` — must accept `0x41e` (`Thai`, already listed at `crates/runtime/src/kernel/locale/data.rs:31`) and classify Thai Unicode `U+0E01..U+0E5B` properly.
-3. `crates/runtime/src/gdi/compatibility.rs` & `crates/runtime/src/user/text_measure.rs`: `CreateFontA` returns an empty stub handle and `DrawTextA` only computes `8×16` bounding boxes without drawing pixels into the selected DIBSection. For Thai (`cTSDBFontThai`), must track `LOGFONT` height/weight/charset in `gdi::objects::Object::Font` and rasterize Thai strings (with proper combining vowel/tone mark shaping via FreeType + HarfBuzz or `cosmic-text` using `NotoLoopedThai`) directly into the active DIB bitmap!
+### 2.3 Thai Localization Blockers in Upstream `crates/runtime` (Resolved in Phase 2.2)
+Upstream originally enforced English Windows-1252 in **3 exact locations** (all resolved on branch `r36h-port`):
+1. `crates/runtime/src/kernel/text.rs` & `startup.rs`: Added complete `CP874` (TIS-620 / Windows-874) decode/encode tables and dynamic `ansi_codepage` (`874`/`1252`) across `MultiByteToWideChar`, `WideCharToMultiByte`, `GetACP`, `GetOEMCP`, `IsValidCodePage`, and `GetCPInfo`.
+2. `crates/runtime/src/kernel/locale.rs`, `mapping.rs`, `information.rs`: Added `0x41e` (`Thai`) support in `GetStringTypeA/W` (classifying Thai Unicode `U+0E01..U+0E5B`), `LCMapStringW`, `GetUserDefaultLCID`, and `GetLocaleInfoA/W`.
+3. `crates/runtime/src/gdi/` & `crates/runtime/src/user/text_measure.rs`: Split `Gdi::Context` `SelectObject` into per-object-kind slots (`selected_bitmap`, `selected_font`, `selected_brush`, `selected_pen`), stored full `CreateFontA` `FontSpec`, added top-down/bottom-up `1/4/8/16/24/32bpp` `Bitmap::blit_text`, and exposed a pluggable `#[serde(skip)]` `TextRenderer` trait implemented in `crates/native-host/src/thai_font.rs` (`rustybuzz` + `ab_glyph_rasterizer` + `NotoLoopedThai-{Regular,Bold}.ttf`).
 
 ### 2.4 Performance Hotspots & Existing Kernels
 * Upstream Chrome desktop benchmark (`benchmarks/README.md`): Camera-pan = **`36.8 FPS`** (`p95 = 61.8 ms`), **`78.56%`** CPU self-time in translated guest code, **`3.99%`** in `sims-runtime`.
@@ -149,3 +149,15 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
 | **Physical R36H** (`playOS` Kernel `4.4.189`, RK3326) | Display / Audio / Gamepad | `SDL2 KMSDRM` `Mali-G31` (`GLES 3.2 v1.r13p0`), `44100 Hz 2ch f32` ALSA, `GO-Super Gamepad` |
 | **Physical R36H** (`playOS`, live Neighborhood 1) | Pre-entry / Steady RSS / Swap | Pre-entry **`4.74s`** (`160.5 MiB`), Neighborhood RSS **`320.6 MiB`** (**`0 MB` swap**, `564 MB` available) |
 | **Physical R36H** (`playOS`, live Neighborhood 1) | Baseline FPS (pre-Phase 3 NEON) | **`3.4 – 7.0 FPS`** (`275,986` yields during boot/idle — primary Phase 3 optimization target) |
+
+---
+
+## 5. Phase 2.2 Native Thai Localization Measurements (Verified 2026-12-03)
+
+* **Zero-Sysroot Pure-Rust Shaper/Rasterizer**: `crates/native-host/src/thai_font.rs` uses `rustybuzz` (`0.20`, OpenType GSUB/GPOS Thai mark positioning) + `ab_glyph_rasterizer` (`0.1`) with `NotoLoopedThai-Regular.ttf` / `Bold.ttf` — zero C FreeType/HarfBuzz dependencies, zero new Cargo deps in upstream `crates/runtime`.
+* **Snapshot Compatibility**: `TextRenderer` is `#[serde(skip)]` and preserved across `Kernel::restore_snapshot()`; `SNAP_VERSION` bumped `2 → 3` due to new `Kernel` (`ansi_codepage`, `lcid`) and `Gdi` (`selected_*`, `FontSpec`, `Bitmap`) fields.
+* **Verified Test Matrix**:
+  * `cargo test -p sims-runtime`: **`218/218`** unit tests (including `CP874` roundtrip & Thai `CTYPE1`) + **`19/19`** integration tests pass.
+  * Headless Docker `:ro` (`--lang Thai`): `UIGraphics/Other/setupth.bmp` auto-cropped to `800×600`, crisp Thai `DrawTextA` captions with proper combining vowels/tone marks, boots to Neighborhood 1 at **`272.2 MiB` RSS** (0 crashes).
+  * ARM64 Cross-Compile (`build_cache/sims-r36h.aarch64`): **`6.2 MiB`** stripped, `ELF64 AArch64`, `NEEDED = [libgcc_s.so.1, libm.so.6, libc.so.6]`, `Max GLIBC = 2.34`, `0` Cranelift symbols.
+  * Physical R36H (`ark@playos.local`): Deployed to `/roms/ports/sims/` with `SIMS_LANG="Thai"` + `fonts/NotoLoopedThai-{Regular,Bold}.ttf`; visually verified crisp Thai rendering on the 3.5" `640×480` display (note: default font size appears slightly small after `800×600 → 640×480` downscale — tunable via `SIMS_FONT_BOOST` or future scaling improvements).

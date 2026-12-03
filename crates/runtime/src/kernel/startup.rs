@@ -63,12 +63,12 @@ impl Kernel {
                 }
             }
             Call::SetHandleCount => args[0],
-            Call::GetACP => 1252,
-            Call::GetOEMCP => 850,
-            Call::GetUserDefaultLCID => 0x409,
-            Call::IsValidCodePage => u32::from(matches!(args[0], 0 | 1252)),
+            Call::GetACP => self.ansi_codepage,
+            Call::GetOEMCP => if self.ansi_codepage == 874 { 874 } else { 850 },
+            Call::GetUserDefaultLCID => self.lcid,
+            Call::IsValidCodePage => u32::from(matches!(args[0], 0 | 874 | 1252)),
             Call::GetCPInfo => {
-                if !matches!(args[0], 0 | 1252) {
+                if !matches!(args[0], 0 | 874 | 1252) {
                     return Ok(self.fail(87));
                 }
                 let mut info = [0; 20];
@@ -85,7 +85,7 @@ impl Kernel {
                 if wide && !text::valid_wide_flags(args[1]) {
                     return Ok(self.fail(1004));
                 }
-                let count = text::convert(process, args, wide)?;
+                let count = text::convert(process, args, wide, self.ansi_codepage)?;
                 if count == 0 {
                     self.fail(122);
                 }

@@ -1,9 +1,21 @@
-//! Stock object identities and Win32 logical metadata; no font rasterization claims.
+//! Stock object identities and Win32 logical metadata.
 use super::Gdi;
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+pub(crate) struct FontSpec {
+    pub height: i32,
+    pub width: i32,
+    pub weight: i32,
+    pub italic: bool,
+    pub underline: bool,
+    pub charset: u32,
+    pub face_name: String,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(super) enum Object {
     Bitmap(super::bitmap::Bitmap),
-    Font,
+    Font(FontSpec),
     Palette(Vec<[u8; 4]>),
     Brush { style: u32, color: u32 },
     Pen { style: u32, color: u32 },
@@ -27,7 +39,7 @@ impl Object {
     fn record(self) -> Vec<u8> {
         let words = match self {
             Self::Bitmap(bitmap) => return bitmap.record(),
-            Self::Font => return Vec::new(),
+            Self::Font(_) => return Vec::new(),
             Self::Palette(entries) => return (entries.len() as u16).to_le_bytes().to_vec(),
             Self::Brush { style, color } => vec![style, color, 0],
             Self::Pen { style, color } => vec![style, 1, 0, color],
@@ -61,11 +73,14 @@ impl Gdi {
         if handle & 0xff00_0000 == 0x0e00_0000 {
             return true;
         }
-        if self
-            .contexts
-            .values()
-            .any(|dc| dc.palette == handle || dc.selected == handle)
-        {
+        if self.contexts.values().any(|dc| {
+            dc.palette == handle
+                || dc.selected == handle
+                || dc.selected_bitmap == handle
+                || dc.selected_font == handle
+                || dc.selected_brush == handle
+                || dc.selected_pen == handle
+        }) {
             return false;
         }
         self.objects.remove(&handle);

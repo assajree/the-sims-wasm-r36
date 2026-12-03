@@ -6,7 +6,9 @@ description: >-
   (`rust:*-slim`) and Wasmtime 51. Use when compiling Rust in Docker, matching
   Wasmtime AOT runtime-only features without Cranelift, configuring zero-sysroot
   SDL2/GLES2 KMSDRM + ALSA launchers, sharing linear memory across guest threads,
-  or smoke-testing builds on R36H over SSH.
+  adding zero-sysroot pure-Rust Win32 GDI Thai/Unicode text rendering (CP874 +
+  DrawTextA), running read-only Docker headless tests, or smoke-testing builds on
+  R36H over SSH.
 ---
 
 # R36H WASM-to-ARM64 AOT Porting Runbook
@@ -82,3 +84,16 @@ description: >-
   - Resume mid-function without Wasm stack serialization via `RESUME_NEXT` + compact `sims_guest.blocks.bin` (`blocksByFunc`) + `runAt` loop; store coalesced non-zero 4 KiB RAM runs for direct sequential restore (~4.5s total boot on R36H vs ~235s cold boot).
   - Re-link `Display`, `Events`, `Registry`, `Files` lazy readers, and `CursorState` handles on restore; carry `mono_offset_ms` so Win32/audio clocks stay monotonic.
   - **In-game Exit `options.iff` trap**: `Sims.exe` appends ~3.6 KiB `UserData/options.iff` to `save_journal.sms1` on exit. Validate journal compatibility via append-only prefix CRC32 (tolerating `<= 8–16 KiB` tails) and auto-refresh the snapshot ~2.5s after real house saves at a clean `PeekMessageA` boundary.
+
+## 9. Copyright-Safe GitHub Releases, Cross-Platform `sims-builder` & `playfe` Packaging
+- **Legal asset split**: Distribute only open-source port files (`sims-r36h-<tag>.zip`: `sims.sh`, `images/sims-thumb.png`, `sims/sims-r36h.aarch64`, `sims/sims.cfg`) and standalone PC compiler binaries (`sims-builder-win-x86_64.exe`, `sims-builder-linux-x86_64`) + `SHA256SUMS.txt`. **Never** distribute `.wasm`/`.cwasm` compiled from EA binaries.
+- **Native Windows `.exe` without Unix leaks**: Keeping `crates/native-host` without `src/lib.rs` lets `cargo build --release --features jit --bin compile_guest` build natively on `windows-latest` MSVC without compiling Linux-only `mmap`/`dlopen` code in `src/main.rs`. Support Windows folder drag-and-drop (`cfg!(windows) && args.len() == 2`).
+- **GitHub Actions CI (`.github/workflows/release.yml`)**: Build `sims-r36h.aarch64` on `ubuntu-22.04` (glibc 2.35 <= playOS 2.41) with an automated `0` Cranelift symbol check, and always escape backticks (`` \`...\` ``) inside unquoted `cat <<EOF` release-notes heredocs.
+- **No on-device AOT & `.cwasm` reuse**: Never run Cranelift AOT on 1 GB RAM RK3326 devices (1.2–2.0 GB peak -> OOM). Installs with identical `Sims.exe`/`gimex.dll`/`ijl10.dll` SHA256 (e.g. *Complete Collection* vs *8 in 1*) share the exact same `.cwasm`/`.meta.json`/`.blocks.bin`; just delete `saves/warmboot_v1.snap` and `saves/vfs_index_v1.json` when swapping `gamedata/`.
+- **`playfe` `<Stem>` matching**: Keep `<Stem>.sh`, `images/<Stem>-thumb.png`, and `<Stem>/` case-sensitively aligned (`sims.sh`, `images/sims-thumb.png`, `sims/`).
+
+## 10. Zero-Sysroot Pure-Rust Win32 GDI Thai Localization (`CP874` + `DrawTextA`) & Docker `:ro` Testing
+- **Codepage & Locale (`0x41e` / `CP874`)**: Keep `ansi_codepage` (default `1252`, Thai `874`) and `lcid` (default `0x409`, Thai `0x41e`) in `Kernel` and expose `set_locale(lcid, acp)`. Support `874` in `MultiByteToWideChar` / `WideCharToMultiByte` / `GetACP` / `GetOEMCP` / `IsValidCodePage` / `GetCPInfo`, and allow `0x41e` + `U+0E01..U+0E5B` in `GetStringTypeA/W`, `LCMapStringW`, and `GetLocaleInfoA/W`.
+- **Win32 GDI Multi-Slot `SelectObject` & `DIBSection` Blit**: Separate DC selection slots by object kind (`selected_bitmap`, `selected_font`, `selected_brush`, `selected_pen`) so `SelectObject(hdc, hfont)` never clobbers the active `HBITMAP`. Store `top_down = (biHeight < 0)`, `BI_BITFIELDS` masks, and palette entries in `Bitmap`, and blit glyph alpha coverage row-by-row for `1/4/8/16/24/32bpp` DIBs.
+- **Pluggable Pure-Rust Shaper/Rasterizer (Zero C Sysroot)**: Expose a `#[serde(skip)]` `TextRenderer` trait from the upstream runtime crate (zero new upstream Cargo deps; fallback to legacy measurement in unit tests; preserve across `restore_snapshot()` and bump `SNAP_VERSION` on struct changes). Implement it in the native host with `rustybuzz` (OpenType GSUB/GPOS Thai mark positioning) + `ab_glyph_rasterizer` + `NotoLoopedThai-{Regular,Bold}.ttf`, cluster-safe `DT_WORDBREAK`, and tunable `--font-size-boost` for 3.5" `640×480` screens (`NEEDED` stays `[libgcc_s.so.1, libm.so.6, libc.so.6]`).
+- **Read-Only Docker Headless Game Verification**: When game assets live outside the workspace (e.g. `/mnt/d/Game/...`), run x86_64 headless PNG verification inside Docker with `-v "/mnt/d/Game/The Sims:/gamedata:ro" -v /usr/share/fonts/truetype/noto:/fonts:ro` to guarantee strict read-only asset safety without requiring host sandbox bypasses.

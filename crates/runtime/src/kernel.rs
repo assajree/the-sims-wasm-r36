@@ -23,6 +23,7 @@ pub use scheduling::{ExecutionDescriptor, ReadyWait, ScheduleOutcome};
 mod startup;
 mod synchronization;
 mod text;
+pub(crate) use text::decode_bytes_to_string as decode_ansi_bytes;
 mod timing;
 mod version;
 mod wall_time;
@@ -73,6 +74,8 @@ pub struct KernelSnapshotRef<'a> {
     locale_name: Option<u32>,
     error_mode: u32,
     unhandled_exception_filter: u32,
+    ansi_codepage: u32,
+    lcid: u32,
 }
 
 #[derive(serde::Deserialize)]
@@ -103,6 +106,18 @@ pub struct KernelSnapshot {
     locale_name: Option<u32>,
     error_mode: u32,
     unhandled_exception_filter: u32,
+    #[serde(default = "default_ansi_codepage")]
+    ansi_codepage: u32,
+    #[serde(default = "default_lcid")]
+    lcid: u32,
+}
+
+fn default_ansi_codepage() -> u32 {
+    1252
+}
+
+fn default_lcid() -> u32 {
+    0x409
 }
 
 pub struct Kernel {
@@ -132,6 +147,8 @@ pub struct Kernel {
     locale_name: Option<u32>,
     error_mode: u32,
     unhandled_exception_filter: u32,
+    ansi_codepage: u32,
+    lcid: u32,
 }
 impl Default for Kernel {
     fn default() -> Self {
@@ -163,10 +180,26 @@ impl Default for Kernel {
             locale_name: None,
             error_mode: 0,
             unhandled_exception_filter: 0,
+            ansi_codepage: 1252,
+            lcid: 0x409,
         }
     }
 }
 impl Kernel {
+    /// Configure the active Win32 locale (LCID) and ANSI codepage (e.g. `0x41e`, `874` for Thai).
+    pub fn set_locale(&mut self, lcid: u32, ansi_codepage: u32) {
+        self.lcid = lcid;
+        self.ansi_codepage = ansi_codepage;
+        self.user.set_ansi_codepage(ansi_codepage);
+    }
+
+    /// Install a host-provided GDI text shaper/rasterizer for `DrawTextA` (used for Thai/Unicode).
+    pub fn set_text_renderer(
+        &mut self,
+        renderer: Option<std::sync::Arc<dyn crate::TextRenderer>>,
+    ) {
+        self.user.set_text_renderer(renderer);
+    }
     /// Use the loader's command-line buffer for GetCommandLineA as well as the
     /// translated entry point. Configure this before starting guest execution.
     pub fn set_command_line<M: GuestMemory>(
@@ -256,10 +289,13 @@ impl Kernel {
             locale_name: self.locale_name,
             error_mode: self.error_mode,
             unhandled_exception_filter: self.unhandled_exception_filter,
+            ansi_codepage: self.ansi_codepage,
+            lcid: self.lcid,
         }
     }
 
     pub fn restore_snapshot(&mut self, snap: KernelSnapshot) -> Result<()> {
+        let existing_renderer = self.user.text_renderer();
         self.exceptions = snap.exceptions;
         self.wall_time = snap.wall_time;
         self.executions = snap.executions;
@@ -273,6 +309,7 @@ impl Kernel {
         let shared_display = self.graphics.display_handle();
         self.user = snap.user;
         self.user.set_display(shared_display);
+        self.user.set_text_renderer(existing_renderer);
         self.callbacks = snap.callbacks;
         self.callback_owners = snap.callback_owners;
         self.registry = snap.registry;
@@ -288,6 +325,9 @@ impl Kernel {
         self.locale_name = snap.locale_name;
         self.error_mode = snap.error_mode;
         self.unhandled_exception_filter = snap.unhandled_exception_filter;
+        self.ansi_codepage = snap.ansi_codepage;
+        self.lcid = snap.lcid;
+        self.user.set_ansi_codepage(snap.ansi_codepage);
         Ok(())
     }
 

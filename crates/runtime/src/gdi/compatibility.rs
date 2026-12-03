@@ -41,20 +41,55 @@ impl Gdi {
             }
             "SelectObject" => {
                 let fallback = self.stock_object(4).map_err(|_| Error::InvalidAllocation)?;
+                enum Slot {
+                    Bitmap,
+                    Font,
+                    Brush,
+                    Pen,
+                    Other,
+                }
+                let slot = match self.objects.get(&a[1]) {
+                    Some(objects::Object::Bitmap(_)) => Slot::Bitmap,
+                    Some(objects::Object::Font(_)) => Slot::Font,
+                    Some(objects::Object::Brush { .. }) => Slot::Brush,
+                    Some(objects::Object::Pen { .. }) => Slot::Pen,
+                    _ => Slot::Other,
+                };
                 let Some(dc) = self.contexts.get_mut(&a[0]) else {
                     return Ok(0);
                 };
-                let previous = if dc.selected == 0 {
-                    fallback
-                } else {
-                    dc.selected
+                let target = match slot {
+                    Slot::Bitmap => &mut dc.selected_bitmap,
+                    Slot::Font => &mut dc.selected_font,
+                    Slot::Brush => &mut dc.selected_brush,
+                    Slot::Pen => &mut dc.selected_pen,
+                    Slot::Other => &mut dc.selected,
                 };
+                let previous = if *target == 0 { fallback } else { *target };
                 if a[1] != 0 {
-                    dc.selected = a[1];
+                    *target = a[1];
                 }
                 Ok(previous)
             }
-            "CreateFontA" => self.new_object(objects::Object::Font),
+            "CreateFontA" => {
+                let face_name = if a.get(13).copied().unwrap_or(0) != 0 {
+                    p.read_c_string(a[13], 64)
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let spec = objects::FontSpec {
+                    height: a.first().copied().unwrap_or(0) as i32,
+                    width: a.get(1).copied().unwrap_or(0) as i32,
+                    weight: a.get(4).copied().unwrap_or(400) as i32,
+                    italic: a.get(5).copied().unwrap_or(0) != 0,
+                    underline: a.get(6).copied().unwrap_or(0) != 0,
+                    charset: a.get(8).copied().unwrap_or(0),
+                    face_name,
+                };
+                self.new_object(objects::Object::Font(spec))
+            }
             "CreateSolidBrush" => self.new_object(objects::Object::Brush {
                 style: 0,
                 color: a[0],

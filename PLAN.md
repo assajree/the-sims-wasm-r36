@@ -3,7 +3,8 @@
 This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to bring **The Sims 1: Complete Collection (v1.9.1.0)** to **R36H / playOS** using **`Wasmtime AOT ARM64 (runtime-only)` + `crates/runtime` (Native Rust) + `crates/native-host` (SDL2/GLES2/ALSA/POSIX)**.
 
 > **Phase 0 Status: COMPLETE** (`build_cache/sims_guest.wasm` + `build_cache/sims_guest.aarch64.cwasm` + `build_cache/sims_guest.json` verified and ready).
-> **Phase 1 Status: COMPLETE** (Verified on x86_64 headless + physical R36H `playOS` Kernel `4.4.189`: `Mali-G31` KMSDRM GLES2 + `44100 Hz` ALSA audio + `GO-Super Gamepad` → Neighborhood 1 at **`320.6 MiB` RSS**, `0 MB` swap, baseline **`3.4 – 7.0 FPS`**, plus lossless `800×600` Makin' Magic splash auto-crop).
+> **Phase 1 Status: COMPLETE** (Verified on x86_64 headless + physical R36H `playOS` Kernel `4.4.189`: `Mali-G31` KMSDRM GLES2 + `44100 Hz` ALSA audio + `GO-Super Gamepad` → Neighborhood 1 at **`320.6 MiB` RSS**, `0 MB` swap, baseline **`3.4 – 7.0 FPS`**, plus lossless `800×600` Makin' Magic splash auto-crop, warm-start snapshot `~4.5s`, and 60 FPS `.cur` cursor overlay).
+> **Phase 2.2 Status: COMPLETE** (Native Thai `CP874` + Locale `0x41e` + Multi-Slot GDI `SelectObject`/`DIBSection` + pure-Rust `rustybuzz`/`ab_glyph_rasterizer` `NotoLoopedThai` verified both headless and live on physical R36H).
 
 ---
 
@@ -59,13 +60,13 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
   * `D-Pad Left/Right` = Game speed (`1`/`2`/`3`), `D-Pad Down` = Pause (`P`), `D-Pad Up` = Cycle Live/Buy/Build (`F1`/`F2`/`F3`)
   * `Select + Start` = Clean quit / Save prompt or on-screen quick menu.
 
-### 2.2 Native Thai Language Support (`SIMS_LANGUAGE=Thai`)
-* **Step 1 (`crates/runtime/src/kernel/text.rs`)**: Add complete `CP874` (TIS-620 / Windows-874) decode/encode table for `MultiByteToWideChar` / `WideCharToMultiByte` when codepage is `874` or active system ACP is Thai.
-* **Step 2 (`crates/runtime/src/kernel/locale.rs`)**: Allow locale `0x41e` (`Thai`) in `GetStringTypeA` / `GetACP` (`874`) / `GetLocaleInfoA` and classify Thai Unicode codepoints (`U+0E01..U+0E5B`).
-* **Step 3 (`crates/runtime/src/gdi/` & `user/text_measure.rs`)**:
-  * Store font metrics (`height`, `weight`, `charset`) in `gdi::objects::Object::Font` from `CreateFontA`.
-  * Implement real Thai text shaping & rasterization in `DrawTextA` (and `ExtTextOutA` / `TextOutA` if called by `cTSDBFontThai`) using `cosmic-text` or `rustybuzz` + `swash`/`freetype` with **`NotoLoopedThai-Regular.ttf`** (bundled in `ports/sims/fonts/`), blitting anti-aliased glyphs into the selected `DIBSection`.
-  * Add optional **font size boost** (e.g., `+1..2 px` or crisp hinting) tunable in `sims.cfg` so Thai vowels & tone marks remain legible when `800×600` downscales to `640×480` on a 3.5" screen.
+### 2.2 Native Thai Language Support (`SIMS_LANGUAGE=Thai`) — ✅ IMPLEMENTED (Headless Verified)
+* [x] **Step 1 (`crates/runtime/src/kernel/text.rs` & `startup.rs`)**: Added complete `CP874` (TIS-620 / Windows-874) decode/encode tables for `MultiByteToWideChar` / `WideCharToMultiByte` + dynamic `GetACP`/`GetOEMCP`/`GetCPInfo`/`IsValidCodePage` (`874` & `1252`).
+* [x] **Step 2 (`crates/runtime/src/kernel/locale.rs`, `mapping.rs`, `information.rs`)**: Added Thai locale `0x41e` support in `GetStringTypeA` (Thai Unicode `U+0E01..U+0E5B` CTYPE1 classification), `LCMapStringW`, `GetUserDefaultLCID`, and `GetLocaleInfoA/W` (`874` / `th` / `TH`).
+* [x] **Step 3 (`crates/runtime/src/gdi/`, `user/text_measure.rs`, `crates/native-host/src/thai_font.rs`)**:
+  * Split `Gdi::Context` `SelectObject` into per-type slots (bitmap/font/brush/pen), stored full `CreateFontA` `FontSpec`, added top-down/bottom-up + 1/4/8/16/24/32bpp `Bitmap::blit_text`, and exposed pluggable `TextRenderer` trait (zero new deps in `crates/runtime`).
+  * Implemented pure-Rust `ThaiTextRenderer` (`rustybuzz` + `ab_glyph_rasterizer`) loading `NotoLoopedThai-Regular.ttf` / `Bold.ttf` with OpenType GSUB/GPOS Thai vowel/tone-mark shaping, cluster-safe `DT_WORDBREAK`, and tunable `--font-size-boost` / `SIMS_FONT_BOOST` in `sims.cfg`.
+  * Verified headless `--lang Thai` boot on x86_64 (`setupth.bmp` 800×600 + crisp Thai loading strings + Neighborhood 1 @ `272 MiB` RSS) and cross-compiled `build_cache/sims-r36h.aarch64` (`6.2 MiB`, `GLIBC <= 2.34`, `0` Cranelift).
 
 **Phase 2 Definition of Done:**
 * Playable full household session on R36H using only gamepad (enter lot, move Sim, buy object, save, reload).

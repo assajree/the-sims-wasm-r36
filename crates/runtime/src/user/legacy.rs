@@ -48,7 +48,7 @@ impl User {
                 self.mark_dirty(a[0])?;
                 Ok(1)
             }
-            "DrawTextA" => super::text_measure::draw_text(process, a),
+            "DrawTextA" => super::text_measure::draw_text(self, process, a),
             _ => Err(Error::Host(format!(
                 "unknown migrated USER32 service {name}"
             ))),

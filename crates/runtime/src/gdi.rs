@@ -4,14 +4,24 @@ mod compatibility;
 mod objects;
 mod palette;
 mod state;
+pub mod text_render;
 use crate::display::Mode;
 pub(crate) use state::ColorAttribute;
+pub use text_render::{DrawTextOutput, DrawTextRequest, TextRenderer};
 use std::collections::BTreeMap;
 const MAX_CONTEXTS: usize = 4096;
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Context {
     compatible: bool,
     selected: u32,
+    #[serde(default)]
+    selected_bitmap: u32,
+    #[serde(default)]
+    selected_font: u32,
+    #[serde(default)]
+    selected_brush: u32,
+    #[serde(default)]
+    selected_pen: u32,
     surface: Option<u32>,
     window: u32,
     thread: u32,
@@ -47,6 +57,10 @@ impl Gdi {
             Context {
                 compatible: false,
                 selected: 0,
+                selected_bitmap: 0,
+                selected_font: 0,
+                selected_brush: 0,
+                selected_pen: 0,
                 surface: None,
                 window,
                 thread,
@@ -106,6 +120,22 @@ impl Gdi {
     }
     pub fn remove_window(&mut self, window: u32) {
         self.contexts.retain(|_, dc| dc.window != window);
+    }
+    pub(crate) fn draw_text_context(
+        &self,
+        hdc: u32,
+    ) -> Option<(Option<bitmap::Bitmap>, objects::FontSpec, u32, u32, bool)> {
+        let dc = self.contexts.get(&hdc)?;
+        let bmp = match self.objects.get(&dc.selected_bitmap) {
+            Some(objects::Object::Bitmap(b)) => Some(b.clone()),
+            _ => None,
+        };
+        let font = match self.objects.get(&dc.selected_font) {
+            Some(objects::Object::Font(f)) => f.clone(),
+            _ => objects::FontSpec::default(),
+        };
+        let bk_opaque = matches!(dc.background_mode, state::BackgroundMode::Opaque);
+        Some((bmp, font, dc.text_color.raw(), dc.background_color.raw(), bk_opaque))
     }
     pub fn caps(&self, handle: u32, index: u32, mode: Mode) -> std::result::Result<u32, u32> {
         if !self.contexts.contains_key(&handle) {

@@ -9,7 +9,7 @@ impl Kernel {
         process: &mut Process<M>,
         args: &[u32],
     ) -> Result<u32> {
-        if !matches!(args[0], 0 | 0x400 | 0x800 | 0x409 | 0x7f) {
+        if !matches!(args[0] & 0xffff, 0 | 0x400 | 0x800 | 0x409 | 0x41e | 0x7f) {
             return Err(Error::Host(format!(
                 "LCMapStringW locale {:#x} is unsupported",
                 args[0]
@@ -83,6 +83,9 @@ impl Kernel {
 }
 
 fn case(unit: u16, uppercase: bool) -> Result<u16> {
+    if (0x0e00..=0x0e7f).contains(&unit) {
+        return Ok(unit);
+    }
     if unit > 0xff && text::encode_unit(unit).is_none() {
         return Err(Error::Host(format!(
             "LCMapStringW case mapping outside supported Latin set: U+{unit:04X}"

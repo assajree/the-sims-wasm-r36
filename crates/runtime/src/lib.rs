@@ -18,6 +18,7 @@ mod user;
 
 pub use error::{Error, Result};
 pub use files::validate_save_journal;
+pub use gdi::{DrawTextOutput, DrawTextRequest, TextRenderer};
 pub use memory::{GuestMemory, SparseMemory, U32Update};
 pub use process::{Process, ProcessSnapshot, ProcessSnapshotRef};
 pub use regions::{Region, RegionKind};
