@@ -97,6 +97,9 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 ## Phase 4: playOS / PortMaster Packaging & Release Verification
 
 * [x] Create `/roms/ports/sims.sh` + `Sims_Config.sh` + `images/{sims,Sims_Config}-thumb.png` (512×512) + `sims.cfg`.
+* [ ] **Controls Fixes (`crates/native-host/src/input.rs` + `ports/Sims_Config.sh`)**:
+  * Fix `Select` (`b12` / `SwitchSim` `VK_SPACE`) doing nothing in-game (verify `b12` event vs `tap_key` same-frame `down`/`up` timing against `GetAsyncKeyState` / `PeekMessageA`).
+  * Swap `L2` / `R2` default wall bindings: **`L2` = Walls Up (`Home`)**, **`R2` = Walls Down (`End`)** (update `PadBindings::default()` and `Sims_Config.sh` presets/defaults).
 * [ ] **Nostalgic Loading Marquee & Thai Captions (`crates/native-host/src/splash.rs`)**:
   * Upgrade static loading captions to a smooth right-to-left scrolling **Marquee** bar at the bottom of the splash (authentic The Sims 1 behavior).
   * When `--lang Thai`, render authentic Thai loading phrases (e.g. *"กำลังแต่งเสียงประสานไพเราะ"*, *"กำลังคำนวณมูลค่าของครอบครัว"*) and *"กด Start เพื่อข้าม"* via `ThaiTextRenderer` (`NotoLoopedThai-Regular.ttf`).
