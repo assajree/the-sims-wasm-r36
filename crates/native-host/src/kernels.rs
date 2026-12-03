@@ -18,6 +18,7 @@ const ESI: usize = 6;
 const EDI: usize = 7;
 const FLAGS: usize = 8;
 const TRAP_VA: usize = 11;
+const ACTUAL_RETURN: usize = 14;
 
 const ZF: u32 = 0x40;
 const PF: u32 = 0x04;
@@ -110,6 +111,8 @@ pub fn handle_native_kernel(
         2 => compositor_alpha_full(caller, budget_u),
         3 => compositor_alpha_masked(caller, budget_u),
         4 => string_hash(caller, budget_u),
+        5 => rect_scan_index(caller),
+        6 => rect_scan_last_or_max(caller),
         _ => 0,
     }
 }
@@ -480,4 +483,167 @@ fn string_hash(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
     set_reg(&regs, caller, FLAGS, flags);
 
     count as i32
+}
+
+/// `op = 5`: `0x00469792` (`thiscall(ecx, [esp+4])`, `ret 4`).
+/// Scans 20-byte rect entries `[l, t, r, b, prio]` from `[ecx+0xc]..[ecx+0x10]`
+/// and returns the first intersecting index `(p - begin) / 20`, or `-1`.
+fn rect_scan_index(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let ecx = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().memory();
+    let data = mem.data(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(esp, 8, mem_len) || !within(ecx, 20, mem_len) {
+        return 0;
+    }
+    let base = data.as_ptr();
+    let (ret_addr, rect_ptr, begin, end) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp.wrapping_add(4)),
+            read_u32_le(base, ecx.wrapping_add(0x0c)),
+            read_u32_le(base, ecx.wrapping_add(0x10)),
+        )
+    };
+    if begin == end {
+        set_reg(&regs, caller, EAX, u32::MAX);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(8));
+        return 1;
+    }
+    if end < begin || (end - begin) % 20 != 0 || !within(begin, end - begin, mem_len) || !within(rect_ptr, 16, mem_len) {
+        return 0;
+    }
+
+    let result: u32 = unsafe {
+        let rl = read_u32_le(base, rect_ptr) as i32;
+        let rt = read_u32_le(base, rect_ptr + 4) as i32;
+        let rr = read_u32_le(base, rect_ptr + 8) as i32;
+        let rb = read_u32_le(base, rect_ptr + 12) as i32;
+
+        let mut p = begin;
+        let mut found = u32::MAX;
+        while p < end {
+            let pb = read_u32_le(base, p + 12) as i32;
+            if rt < pb {
+                let pt = read_u32_le(base, p + 4) as i32;
+                if rb > pt {
+                    let pr = read_u32_le(base, p + 8) as i32;
+                    if rl < pr {
+                        let pl = read_u32_le(base, p) as i32;
+                        if rr > pl {
+                            found = (p - begin) / 20;
+                            break;
+                        }
+                    }
+                }
+            }
+            p += 20;
+        }
+        found
+    };
+
+    set_reg(&regs, caller, EAX, result);
+    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+    set_reg(&regs, caller, ESP, esp.wrapping_add(8));
+    1
+}
+
+/// `op = 6`: `0x004697dd` (`thiscall(ecx, [esp+4])`, `ret 4`).
+/// Top in-lot hotspot (~12-16% guest CPU): scans two 20-byte dirty/sprite rect
+/// vectors (`[ecx+4]` and optional `[ecx+8]`), returning the first entry with
+/// `prio == 0x7fffffff` or the last intersecting entry pointer (`0` if none).
+fn rect_scan_last_or_max(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let ecx = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().memory();
+    let data = mem.data(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(esp, 8, mem_len) || !within(ecx, 12, mem_len) {
+        return 0;
+    }
+    let base = data.as_ptr();
+    let (ret_addr, rect_ptr, vec1, vec2) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp.wrapping_add(4)),
+            read_u32_le(base, ecx.wrapping_add(4)),
+            read_u32_le(base, ecx.wrapping_add(8)),
+        )
+    };
+    if !within(vec1, 8, mem_len) || !within(rect_ptr, 16, mem_len) {
+        return 0;
+    }
+    let (b1, e1) = unsafe { (read_u32_le(base, vec1), read_u32_le(base, vec1 + 4)) };
+    if b1 != e1 && (e1 < b1 || (e1 - b1) % 20 != 0 || !within(b1, e1 - b1, mem_len)) {
+        return 0;
+    }
+    let (b2, e2) = if vec2 != 0 {
+        if !within(vec2, 8, mem_len) {
+            return 0;
+        }
+        let pair = unsafe { (read_u32_le(base, vec2), read_u32_le(base, vec2 + 4)) };
+        if pair.0 != pair.1 && (pair.1 < pair.0 || (pair.1 - pair.0) % 20 != 0 || !within(pair.0, pair.1 - pair.0, mem_len)) {
+            return 0;
+        }
+        pair
+    } else {
+        (0, 0)
+    };
+
+    let result: u32 = unsafe {
+        let rl = read_u32_le(base, rect_ptr) as i32;
+        let rt = read_u32_le(base, rect_ptr + 4) as i32;
+        let rr = read_u32_le(base, rect_ptr + 8) as i32;
+        let rb = read_u32_le(base, rect_ptr + 12) as i32;
+
+        let mut last = 0u32;
+        let mut early = false;
+
+        let mut p = b1;
+        while p < e1 {
+            if rt < read_u32_le(base, p + 12) as i32
+                && rb > read_u32_le(base, p + 4) as i32
+                && rl < read_u32_le(base, p + 8) as i32
+                && rr > read_u32_le(base, p) as i32
+            {
+                last = p;
+                if read_u32_le(base, p + 16) == 0x7fff_ffff {
+                    early = true;
+                    break;
+                }
+            }
+            p += 20;
+        }
+
+        if !early && b2 < e2 {
+            let mut p = b2;
+            while p < e2 {
+                if rt < read_u32_le(base, p + 12) as i32
+                    && rb > read_u32_le(base, p + 4) as i32
+                    && rl < read_u32_le(base, p + 8) as i32
+                    && rr > read_u32_le(base, p) as i32
+                {
+                    last = p;
+                    if read_u32_le(base, p + 16) == 0x7fff_ffff {
+                        break;
+                    }
+                }
+                p += 20;
+            }
+        }
+        last
+    };
+
+    set_reg(&regs, caller, EAX, result);
+    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+    set_reg(&regs, caller, ESP, esp.wrapping_add(8));
+    1
 }

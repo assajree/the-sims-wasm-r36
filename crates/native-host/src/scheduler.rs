@@ -41,7 +41,8 @@ use wasmtime::{
     ValType,
 };
 
-const SLICE_MS: u64 = 2;
+/// Cooperative execution slice for main thread before polling host services (audio/events).
+const SLICE_MS: u64 = 8;
 const WAIT_POLL_MS: u64 = 5;
 
 #[derive(Debug)]

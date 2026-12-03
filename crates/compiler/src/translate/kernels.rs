@@ -12,6 +12,7 @@ pub(super) enum Kernel {
     Compositor565,
     StringHash,
     Geometry,
+    RectScan,
 }
 
 mod compositor;
@@ -54,7 +55,7 @@ impl Kernel {
         match self {
             Self::Compositor565 => compositor::loop_kernel(address, context, depth),
             Self::StringHash => hash::emit(address, context, depth),
-            Self::Geometry => None,
+            Self::Geometry | Self::RectScan => None,
         }
     }
 
@@ -107,6 +108,22 @@ impl Kernel {
                 0x4989ff => Some(emit_span_call(3, *context.id.get(&0x498aa3)?)),
                 _ => None,
             },
+            Self::RectScan => {
+                let op = match address {
+                    0x469792 => 5,
+                    0x4697dd => 6,
+                    _ => return None,
+                };
+                let mut code = vec![Op::BLOCK, 0x40];
+                code.extend(i32c(op));
+                code.extend(i32c(0));
+                code.extend(i32c(0));
+                code.extend(i32c(0));
+                code.push(Op::CALL);
+                code.extend(crate::wasm::leb::uleb(nk_import));
+                code.extend([Op::I32_EQZ, Op::BR_IF, 0, Op::RETURN, Op::END]);
+                Some(code)
+            }
             // Short strings in Sims 1 (8-15 chars) run faster in register-promoted
             // inline Wasm (`hash::emit`) than crossing the Wasmtime host boundary.
             _ => None,
@@ -120,6 +137,8 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x498830 => (1147, 0xe5767f4600a52773u64, Kernel::Compositor565),
         0x5b8dba => (57, 0x4a457b254a26e704u64, Kernel::StringHash),
         0x434ffd => (53, 0x0c9e770f3074dc7bu64, Kernel::Geometry),
+        0x469792 => (75, 0x4cabf73935d25dbcu64, Kernel::RectScan),
+        0x4697dd => (149, 0x8954b7d34140eb51u64, Kernel::RectScan),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;

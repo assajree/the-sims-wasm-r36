@@ -278,27 +278,36 @@ pub(super) fn triangle(s: &mut Target, p: &Options, vertices: [[f64; 7]; 3]) -> 
     let tl0 = top_left(b, c);
     let tl1 = top_left(c, a);
     let tl2 = top_left(a, b);
-    let inv_area = 1.0 / area;
+    let inv_area = (1.0 / area) as f32;
 
-    // Precompute edge step deltas: edge(p0, p1, x, y) = (p1.x - p0.x)*(y - p0.y) - (p1.y - p0.y)*(x - p0.x)
-    let de0_dx = -(c.y - b.y);
-    let de1_dx = -(a.y - c.y);
-    let de2_dx = -(b.y - a.y);
-    let de0_dy = c.x - b.x;
-    let de1_dy = a.x - c.x;
-    let de2_dy = b.x - a.x;
+    // Precompute f32 edge step deltas for fast Cortex-A35 inner loop.
+    let de0_dx = (-(c.y - b.y)) as f32;
+    let de1_dx = (-(a.y - c.y)) as f32;
+    let de2_dx = (-(b.y - a.y)) as f32;
+    let de0_dy = (c.x - b.x) as f32;
+    let de1_dy = (a.x - c.x) as f32;
+    let de2_dy = (b.x - a.x) as f32;
 
-    let mut row_e0 = edge(b, c, left as f64, top as f64);
-    let mut row_e1 = edge(c, a, left as f64, top as f64);
-    let mut row_e2 = edge(a, b, left as f64, top as f64);
+    let mut row_e0 = edge(b, c, left as f64, top as f64) as f32;
+    let mut row_e1 = edge(c, a, left as f64, top as f64) as f32;
+    let mut row_e2 = edge(a, b, left as f64, top as f64) as f32;
 
-    // Precompute perspective-weighted texture coordinates per vertex.
-    let au = a.u * a.rhw;
-    let bu = b.u * b.rhw;
-    let cu = c.u * c.rhw;
-    let av = a.v * a.rhw;
-    let bv = b.v * b.rhw;
-    let cv = c.v * c.rhw;
+    // Precompute perspective-weighted attributes in f32.
+    let az = a.z as f32;
+    let bz = b.z as f32;
+    let cz = c.z as f32;
+    let arhw = a.rhw as f32;
+    let brhw = b.rhw as f32;
+    let crhw = c.rhw as f32;
+    let au = (a.u * a.rhw) as f32;
+    let bu = (b.u * b.rhw) as f32;
+    let cu = (c.u * c.rhw) as f32;
+    let av = (a.v * a.rhw) as f32;
+    let bv = (b.v * b.rhw) as f32;
+    let cv = (c.v * c.rhw) as f32;
+    let ac = [a.color[0] as f32, a.color[1] as f32, a.color[2] as f32, a.color[3] as f32];
+    let bc = [b.color[0] as f32, b.color[1] as f32, b.color[2] as f32, b.color[3] as f32];
+    let cc = [c.color[0] as f32, c.color[1] as f32, c.color[2] as f32, c.color[3] as f32];
 
     let has_native_depth = s.native_depth.is_some();
     let z_enable = p.z_enable != 0;
@@ -321,11 +330,11 @@ pub(super) fn triangle(s: &mut Target, p: &Options, vertices: [[f64; 7]; 3]) -> 
                 let w0 = e0 * inv_area;
                 let w1 = e1 * inv_area;
                 let w2 = e2 * inv_area;
-                let z = a.z * w0 + b.z * w1 + c.z * w2;
+                let z = az * w0 + bz * w1 + cz * w2;
                 if (0.0..=1.0).contains(&z) {
                     let xu = x as u32;
                     let q16 = if has_native_depth {
-                        (z * 65535.0 + 0.5).floor() as u16
+                        (z * 65535.0 + 0.5) as u16
                     } else {
                         0
                     };
@@ -334,26 +343,30 @@ pub(super) fn triangle(s: &mut Target, p: &Options, vertices: [[f64; 7]; 3]) -> 
                     } else if has_native_depth {
                         compare_u16(p.z_func, q16, s.get_depth_u16(xu, yu))
                     } else {
-                        compare(p.z_func, z, s.get_depth(xu, yu))
+                        compare(p.z_func, z as f64, s.get_depth(xu, yu))
                     };
                     if depth_pass {
-                        let cr = a.color[0] * w0 + b.color[0] * w1 + c.color[0] * w2;
-                        let cg = a.color[1] * w0 + b.color[1] * w1 + c.color[1] * w2;
-                        let cb = a.color[2] * w0 + b.color[2] * w1 + c.color[2] * w2;
-                        let ca = a.color[3] * w0 + b.color[3] * w1 + c.color[3] * w2;
+                        let cr = (ac[0] * w0 + bc[0] * w1 + cc[0] * w2).clamp(0.0, 255.0) + 0.5;
+                        let cg = (ac[1] * w0 + bc[1] * w1 + cc[1] * w2).clamp(0.0, 255.0) + 0.5;
+                        let cb = (ac[2] * w0 + bc[2] * w1 + cc[2] * w2).clamp(0.0, 255.0) + 0.5;
+                        let ca = (ac[3] * w0 + bc[3] * w1 + cc[3] * w2).clamp(0.0, 255.0) + 0.5;
+                        let diffuse = ((ca as u32) << 24)
+                            | ((cr as u32) << 16)
+                            | ((cg as u32) << 8)
+                            | (cb as u32);
                         let packed_opt = if has_texture {
-                            let rhw = a.rhw * w0 + b.rhw * w1 + c.rhw * w2;
+                            let rhw = arhw * w0 + brhw * w1 + crhw * w2;
                             if rhw == 0.0 {
                                 None
                             } else {
                                 let inv_rhw = 1.0 / rhw;
                                 let u = (au * w0 + bu * w1 + cu * w2) * inv_rhw;
                                 let v = (av * w0 + bv * w1 + cv * w2) * inv_rhw;
-                                let tex = p.texture.as_ref().unwrap().sample(u, v);
-                                Some(texture::combine(&p.stage, math::pack_color([cr, cg, cb, ca]), tex))
+                                let tex = p.texture.as_ref().unwrap().sample(u as f64, v as f64);
+                                Some(texture::combine(&p.stage, diffuse, tex))
                             }
                         } else {
-                            Some(math::pack_color([cr, cg, cb, ca]))
+                            Some(diffuse)
                         };
                         if let Some(mut packed) = packed_opt {
                             let pass_alpha = if alpha_test {
@@ -369,7 +382,7 @@ pub(super) fn triangle(s: &mut Target, p: &Options, vertices: [[f64; 7]; 3]) -> 
                                 }
                                 s.write(xu, yu, packed);
                                 if z_write {
-                                    s.set_depth_quantized(xu, yu, z, q16);
+                                    s.set_depth_quantized(xu, yu, z as f64, q16);
                                 }
                                 pixels += 1;
                             }
