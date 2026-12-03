@@ -51,7 +51,9 @@ impl Graphics {
                     s.guest_pixels_current = true;
                 }
                 s.lock = None;
-                self.present(a[0])?;
+                if !readonly {
+                    self.present(a[0])?;
+                }
                 Ok(0)
             }
             "Surface_GetSurfaceDesc" => {
@@ -158,7 +160,8 @@ impl Graphics {
             a[2],
             &format::descriptor(s, size, s.guest_pixels, s.width, s.height),
         )?;
-        s.lock = Some(false);
+        let readonly = (a[3] & 0x10) != 0; // DDLOCK_READONLY
+        s.lock = Some(readonly);
         Ok(0)
     }
     fn attach<M: GuestMemory>(&mut self, p: &mut Process<M>, name: &str, a: &[u32]) -> Result<u32> {

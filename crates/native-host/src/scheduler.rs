@@ -1144,6 +1144,195 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
             host.calls_count.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+    } else if api.dll == "user32.dll" {
+        let fast_val = match api.name {
+            "OffsetRect" => {
+                let p = args[0];
+                if p == 0 {
+                    Some(0)
+                } else if let (Ok(l), Ok(t), Ok(r), Ok(b)) = (
+                    host.shared_mem.read_u32(p),
+                    host.shared_mem.read_u32(p.wrapping_add(4)),
+                    host.shared_mem.read_u32(p.wrapping_add(8)),
+                    host.shared_mem.read_u32(p.wrapping_add(12)),
+                ) {
+                    let dx = args[1];
+                    let dy = args[2];
+                    if host.shared_mem.write_u32(p, l.wrapping_add(dx)).is_ok()
+                        && host.shared_mem.write_u32(p.wrapping_add(4), t.wrapping_add(dy)).is_ok()
+                        && host.shared_mem.write_u32(p.wrapping_add(8), r.wrapping_add(dx)).is_ok()
+                        && host.shared_mem.write_u32(p.wrapping_add(12), b.wrapping_add(dy)).is_ok()
+                    {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            "InflateRect" => {
+                let p = args[0];
+                if p == 0 {
+                    Some(0)
+                } else if let (Ok(l), Ok(t), Ok(r), Ok(b)) = (
+                    host.shared_mem.read_u32(p),
+                    host.shared_mem.read_u32(p.wrapping_add(4)),
+                    host.shared_mem.read_u32(p.wrapping_add(8)),
+                    host.shared_mem.read_u32(p.wrapping_add(12)),
+                ) {
+                    let dx = args[1];
+                    let dy = args[2];
+                    if host.shared_mem.write_u32(p, l.wrapping_sub(dx)).is_ok()
+                        && host.shared_mem.write_u32(p.wrapping_add(4), t.wrapping_sub(dy)).is_ok()
+                        && host.shared_mem.write_u32(p.wrapping_add(8), r.wrapping_add(dx)).is_ok()
+                        && host.shared_mem.write_u32(p.wrapping_add(12), b.wrapping_add(dy)).is_ok()
+                    {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            "SetRect" => {
+                let p = args[0];
+                if p == 0 {
+                    Some(0)
+                } else if host.shared_mem.write_u32(p, args[1]).is_ok()
+                    && host.shared_mem.write_u32(p.wrapping_add(4), args[2]).is_ok()
+                    && host.shared_mem.write_u32(p.wrapping_add(8), args[3]).is_ok()
+                    && host.shared_mem.write_u32(p.wrapping_add(12), args[4]).is_ok()
+                {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            "SetRectEmpty" => {
+                let p = args[0];
+                if p == 0 {
+                    Some(0)
+                } else if host.shared_mem.write_u32(p, 0).is_ok()
+                    && host.shared_mem.write_u32(p.wrapping_add(4), 0).is_ok()
+                    && host.shared_mem.write_u32(p.wrapping_add(8), 0).is_ok()
+                    && host.shared_mem.write_u32(p.wrapping_add(12), 0).is_ok()
+                {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            "CopyRect" => {
+                let dst = args[0];
+                let src = args[1];
+                if dst == 0 || src == 0 {
+                    Some(0)
+                } else if let (Ok(l), Ok(t), Ok(r), Ok(b)) = (
+                    host.shared_mem.read_u32(src),
+                    host.shared_mem.read_u32(src.wrapping_add(4)),
+                    host.shared_mem.read_u32(src.wrapping_add(8)),
+                    host.shared_mem.read_u32(src.wrapping_add(12)),
+                ) {
+                    if host.shared_mem.write_u32(dst, l).is_ok()
+                        && host.shared_mem.write_u32(dst.wrapping_add(4), t).is_ok()
+                        && host.shared_mem.write_u32(dst.wrapping_add(8), r).is_ok()
+                        && host.shared_mem.write_u32(dst.wrapping_add(12), b).is_ok()
+                    {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            "IntersectRect" => {
+                let dst = args[0];
+                let s1 = args[1];
+                let s2 = args[2];
+                if dst == 0 || s1 == 0 || s2 == 0 {
+                    Some(0)
+                } else if let (Ok(l1), Ok(t1), Ok(r1), Ok(b1), Ok(l2), Ok(t2), Ok(r2), Ok(b2)) = (
+                    host.shared_mem.read_u32(s1),
+                    host.shared_mem.read_u32(s1.wrapping_add(4)),
+                    host.shared_mem.read_u32(s1.wrapping_add(8)),
+                    host.shared_mem.read_u32(s1.wrapping_add(12)),
+                    host.shared_mem.read_u32(s2),
+                    host.shared_mem.read_u32(s2.wrapping_add(4)),
+                    host.shared_mem.read_u32(s2.wrapping_add(8)),
+                    host.shared_mem.read_u32(s2.wrapping_add(12)),
+                ) {
+                    let l = (l1 as i32).max(l2 as i32);
+                    let t = (t1 as i32).max(t2 as i32);
+                    let r = (r1 as i32).min(r2 as i32);
+                    let b = (b1 as i32).min(b2 as i32);
+                    let non_empty = l < r && t < b;
+                    let (wl, wt, wr, wb) = if non_empty {
+                        (l as u32, t as u32, r as u32, b as u32)
+                    } else {
+                        (0, 0, 0, 0)
+                    };
+                    if host.shared_mem.write_u32(dst, wl).is_ok()
+                        && host.shared_mem.write_u32(dst.wrapping_add(4), wt).is_ok()
+                        && host.shared_mem.write_u32(dst.wrapping_add(8), wr).is_ok()
+                        && host.shared_mem.write_u32(dst.wrapping_add(12), wb).is_ok()
+                    {
+                        Some(u32::from(non_empty))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            "IsRectEmpty" => {
+                let p = args[0];
+                if p == 0 {
+                    Some(1)
+                } else if let (Ok(l), Ok(t), Ok(r), Ok(b)) = (
+                    host.shared_mem.read_u32(p),
+                    host.shared_mem.read_u32(p.wrapping_add(4)),
+                    host.shared_mem.read_u32(p.wrapping_add(8)),
+                    host.shared_mem.read_u32(p.wrapping_add(12)),
+                ) {
+                    Some(u32::from((l as i32) >= (r as i32) || (t as i32) >= (b as i32)))
+                } else {
+                    None
+                }
+            }
+            "PtInRect" => {
+                let p = args[0];
+                if p == 0 {
+                    Some(0)
+                } else if let (Ok(l), Ok(t), Ok(r), Ok(b)) = (
+                    host.shared_mem.read_u32(p),
+                    host.shared_mem.read_u32(p.wrapping_add(4)),
+                    host.shared_mem.read_u32(p.wrapping_add(8)),
+                    host.shared_mem.read_u32(p.wrapping_add(12)),
+                ) {
+                    let x = args[1] as i32;
+                    let y = args[2] as i32;
+                    Some(u32::from(
+                        x >= (l as i32) && x < (r as i32) && y >= (t as i32) && y < (b as i32),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(val) = fast_val {
+            let mut ctx = caller.as_context_mut();
+            let regs = ctx.data().regs();
+            let _ = regs[0].set(&mut ctx, Val::I32(val as i32));
+            let _ = regs[14].set(&mut ctx, Val::I32(return_addr as i32));
+            let new_esp = stack.wrapping_add(4 + api.stack_args * 4);
+            let _ = regs[4].set(&mut ctx, Val::I32(new_esp as i32));
+            host.calls_count.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
     }
 
     unsafe {

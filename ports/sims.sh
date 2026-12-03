@@ -59,6 +59,7 @@ SIMS_CURSOR_SCALE="1.0"
 SIMS_CURSOR_SPEED="480"
 SIMS_SWAP_AB="auto"
 SIMS_SHOW_FPS="0"
+SIMS_PROFILE="0"
 SIMS_SPLASH_SECONDS="30"
 SIMS_FONT_BOOST="0"
 if [ -f "$GAMEDIR/sims.cfg" ]; then
@@ -69,6 +70,9 @@ fi
 EXTRA_ARGS=()
 if [ "$SIMS_SHOW_FPS" = "1" ] || [ "$SIMS_SHOW_FPS" = "true" ]; then
     EXTRA_ARGS+=(--show-fps)
+fi
+if [ "$SIMS_PROFILE" = "1" ] || [ "$SIMS_PROFILE" = "true" ]; then
+    EXTRA_ARGS+=(--profile-boot)
 fi
 
 echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"
