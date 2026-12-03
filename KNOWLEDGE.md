@@ -193,3 +193,13 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
         1. `0x005b8dc7`: **`17.74%`** (`20,372` samples — `0x5b8dba` string hash loop).
         2. `0x00606xxx` – `0x00609xxx` cluster (`0x606784`, `0x6066a6`, `0x60666f`, `0x609589`, `0x606501`, `0x6068cd`, `0x6067e7`, `0x6094eb`, `0x60ab03`, `0x609529`, `0x609342`): **`~26.3%`** combined guest CPU during furnished-house scrolling.
         3. `kernel32.dll!EnterCriticalSection` (`1,220,753` calls, `10,467.4 ms` exec / `4,597.8 ms` wait).
+    * **M3.8 Empirical Results (Verified 2026-12-03 on Physical R36H, 113.94s focused house-panning profile)**:
+      * **Mid-Function Native Kernels (`op = 8` RLE8 Blitter `0x606395` / `0x6064b8→0x6068ff`, `op = 9` 1bpp Bitmap Font `0x60a98a` / `0x60aad3→0x60ab6c`)**, **Whole-Function Inline Wasm `0x5b8dba` (`Op::I32_LOAD8_S`)**, and **Uncontended `EnterCriticalSection`/`LeaveCriticalSection` Fast-Path**:
+        * `0x005b8dc7` (StringHash): `17.74%` → **`0.00%`** (eliminated from Top 25).
+        * `0x00609xxx` + `0x0060ab03` (Bitmap Font): `~9%` → **`0.00%`** (eliminated from Top 25).
+        * `kernel32.dll!EnterCriticalSection`: `1,220,753` calls → **`106` contended calls** (`99.99%` fast-pathed).
+        * `0x00606xxx` (RLE8 Blitter): `~17%` → **`3.69%`** (`0x606501` `2.66%` + `0x6067e7` `1.03%` fallback edge cases).
+      * **Verified Live R36H Gameplay**: Pause **`20–22 FPS`** (up from `16–18`), Buy **`16–18 FPS`** (up from `12–16`), Play **`2–12 FPS`** (up from `4–8`), furnished-house Panning **`2 FPS`**, RSS **`339.3 MiB`** (`0 MB` swap); regular-weight Thai Marquee and unconditional `VK_F1` on `Start` verified working. All `218 + 19` upstream `sims-runtime` tests pass untouched.
+      * **Remaining Top Panning Bottlenecks (M3.9 Targets — Focused 113.94s House-Pan Profile)**:
+        1. **Guest Software MP3 Decoder (`LBMPEG`: `0x62cxxx..0x631xxx` + `0x5f7cff`) + `_ftol` (`0x63604c`, `4.46%` calling `cpu_helper` 4× per float→int)**: **`~30–35%`** of Guest CPU (`0x63604c` `4.46%`, `0x62ccc1` `3.35%`, `0x62f82e` `2.92%`, `0x62c288` `2.87%`, `0x62ea6e` `2.84%`, `0x5f7cff` `2.65%`, `0x62f264` `1.42%`, `0x6311fe` `1.40%`, `0x62f217` `1.38%`, `0x6310b9` `1.31%`, `0x62e740` `1.16%`, `0x62f37d` `1.04%`).
+        2. **Remaining RLE8 fallback (`0x606501` `2.66%` + `0x6067e7` `1.03%` = `3.69%`)** & **Isometric/Bucket long tail** (`0x580a92`/`0x580aa6` `1.95%`, `0x49fbdb` `1.59%`, `0x4b14de` `1.35%`, `0x49dbe0`/`0x49db12` `2.15%`, `0x49ef5f` `1.04%`).

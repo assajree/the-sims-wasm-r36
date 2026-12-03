@@ -1133,6 +1133,22 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
                     None
                 }
             }
+            "EnterCriticalSection" => {
+                let acquired = unsafe {
+                    host.core_mut()
+                        .kernel
+                        .try_enter_critical_section_fast(tid, args[0])
+                };
+                if acquired { Some(1) } else { None }
+            }
+            "LeaveCriticalSection" => {
+                let released = unsafe {
+                    host.core_mut()
+                        .kernel
+                        .try_leave_critical_section_fast(tid, args[0])
+                };
+                if released { Some(0) } else { None }
+            }
             _ => None,
         };
         if let Some(val) = fast_val {

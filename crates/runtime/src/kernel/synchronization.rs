@@ -2,6 +2,42 @@
 use super::*;
 
 impl Kernel {
+    /// Uncontended fast-path for `EnterCriticalSection`.
+    /// Returns `true` if `tid` acquired (or re-entered) the lock immediately without suspension.
+    #[inline]
+    pub fn try_enter_critical_section_fast(&mut self, tid: u32, addr: u32) -> bool {
+        if let Some(lock) = self.locks.get_mut(&addr) {
+            if lock.owner.is_none() || lock.owner == Some(tid) {
+                if let Some(next_depth) = lock.depth.checked_add(1) {
+                    lock.owner = Some(tid);
+                    lock.depth = next_depth;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Uncontended fast-path for `LeaveCriticalSection`.
+    /// Returns `true` if `tid` released the lock with no waiters to wake.
+    #[inline]
+    pub fn try_leave_critical_section_fast(&mut self, tid: u32, addr: u32) -> bool {
+        if let Some(lock) = self.locks.get_mut(&addr) {
+            if lock.owner == Some(tid) && lock.depth > 0 {
+                if lock.depth > 1 {
+                    lock.depth -= 1;
+                    return true;
+                }
+                if lock.queue.is_empty() {
+                    lock.depth = 0;
+                    lock.owner = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Atomic relative to the single guest execution worker: this call never suspends.
     /// This is not a shared-memory host atomic and must change before parallel guest threads exist.
     pub(super) fn interlocked<M: GuestMemory>(

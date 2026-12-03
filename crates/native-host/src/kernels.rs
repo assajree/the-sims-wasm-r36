@@ -114,6 +114,8 @@ pub fn handle_native_kernel(
         5 => rect_scan_index(caller),
         6 => rect_scan_last_or_max(caller),
         7 => compositor_alpha_whole(caller),
+        8 => rle8_blit_rgb565(caller),
+        9 => bitmap_font_glyph_blit(caller),
         _ => 0,
     }
 }
@@ -827,5 +829,447 @@ fn compositor_alpha_whole(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
 
     set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
     set_reg(&regs, caller, ESP, esp.wrapping_add(0x20));
+    1
+}
+
+/// Fill `count` 16-bit RGB565 pixels at `dst` with `color` using 64-bit stores.
+#[inline(always)]
+unsafe fn fill_u16_span(mut dst: *mut u8, mut count: usize, color: u16) {
+    let pair = u32::from(color) | (u32::from(color) << 16);
+    let quad = u64::from(pair) | (u64::from(pair) << 32);
+    let q_bytes = quad.to_le_bytes();
+    while count >= 4 {
+        std::ptr::copy_nonoverlapping(q_bytes.as_ptr(), dst, 8);
+        dst = dst.add(8);
+        count -= 4;
+    }
+    let c_bytes = color.to_le_bytes();
+    while count > 0 {
+        *dst = c_bytes[0];
+        *dst.add(1) = c_bytes[1];
+        dst = dst.add(2);
+        count -= 1;
+    }
+}
+
+/// `op = 8`: `0x6064b8 -> 0x6068ff` inside `0x00606395` (RLE8 8-bit palettized -> 16-bit RGB565 blitter).
+/// Replaces the 4 scalar pixel loops (`0x606501`, `0x60666f`, `0x6066a6`, `0x606784`, `0x6067e7`, `0x6068cd`)
+/// with span-clipped native Rust + 64-bit run fills and stack-cached L1 RGB565 palette.
+fn rle8_blit_rgb565(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let ebp = get_reg(&regs, caller, EBP);
+    let ebx = get_reg(&regs, caller, EBX);
+    let edi = get_reg(&regs, caller, EDI);
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if ebp < 0x28 || !within(ebp - 0x28, 0x28, mem_len) || !within(edi, 0x24, mem_len) {
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let compression = unsafe { read_u32_le(base, edi.wrapping_add(0x1e)) };
+    if compression != 1 {
+        // Matches `cmp [edi+0x1e], 1; jne 0x6068ff` -> skip blit and jump straight to Unlock.
+        return 1;
+    }
+
+    let (clipped, mut row_ptr, stride_px, this_ptr, dst_origin, clip_l, clip_t, clip_r, clip_b) =
+        unsafe {
+            (
+                *base.add((ebp - 0x01) as usize),
+                read_u32_le(base, ebp - 0x08),
+                read_u32_le(base, ebp - 0x10) as i32,
+                read_u32_le(base, ebp - 0x14),
+                read_u32_le(base, ebp - 0x28),
+                read_u32_le(base, ebp - 0x0c) as i32,
+                read_u32_le(base, ebp - 0x18) as i32,
+                read_u32_le(base, ebp - 0x20) as i32,
+                read_u32_le(base, ebp - 0x1c) as i32,
+            )
+        };
+
+    if !within(this_ptr, 0x2c, mem_len) {
+        return 0;
+    }
+    let (pal_ptr, bmp_height, transp_idx) = unsafe {
+        (
+            read_u32_le(base, this_ptr.wrapping_add(0x08)),
+            read_u32_le(base, this_ptr.wrapping_add(0x24)) as i32,
+            read_u32_le(base, this_ptr.wrapping_add(0x28)),
+        )
+    };
+    if !within(pal_ptr, 256 * 4, mem_len) {
+        return 0;
+    }
+
+    // Cache 256-entry RGB565 palette on stack (512 bytes in L1).
+    let mut pal = [0u16; 256];
+    unsafe {
+        let p = base.add(pal_ptr as usize);
+        for (i, slot) in pal.iter_mut().enumerate() {
+            let off = i * 4;
+            *slot = u16::from_le_bytes([*p.add(off), *p.add(off + 1)]);
+        }
+    }
+
+    let mut src = ebx;
+    let stride_bytes = stride_px.wrapping_mul(2) as u32;
+    let has_transp = transp_idx != 0xffff_ffff;
+    let transp_u8 = transp_idx as u8;
+    let mut ops = 0u32;
+
+    if clipped == 0 {
+        let mut cur_dst = row_ptr;
+        loop {
+            ops += 1;
+            if ops > 1_000_000 || !within(src, 2, mem_len) {
+                return 0;
+            }
+            let (b0, b1) = unsafe { (*base.add(src as usize), *base.add((src + 1) as usize)) };
+            src = src.wrapping_add(2);
+
+            if b0 != 0 {
+                // Encoded run: `b0` pixels of palette index `b1`.
+                let n = usize::from(b0);
+                let byte_len = (n * 2) as u32;
+                if !has_transp || b1 != transp_u8 {
+                    if !within(cur_dst, byte_len, mem_len) {
+                        return 0;
+                    }
+                    unsafe {
+                        fill_u16_span(base.add(cur_dst as usize), n, pal[usize::from(b1)]);
+                    }
+                }
+                cur_dst = cur_dst.wrapping_add(byte_len);
+            } else {
+                match b1 {
+                    0 => {
+                        // End of line
+                        row_ptr = row_ptr.wrapping_add(stride_bytes);
+                        cur_dst = row_ptr;
+                    }
+                    1 => {
+                        // End of bitmap
+                        return 1;
+                    }
+                    2 => {
+                        // Delta (dx, dy)
+                        if !within(src, 2, mem_len) {
+                            return 0;
+                        }
+                        let (dx, dy) = unsafe {
+                            (
+                                i32::from(*base.add(src as usize)),
+                                i32::from(*base.add((src + 1) as usize)),
+                            )
+                        };
+                        src = src.wrapping_add(2);
+                        let dy_px = dy.wrapping_mul(stride_px);
+                        cur_dst = cur_dst.wrapping_add(dx.wrapping_add(dy_px).wrapping_mul(2) as u32);
+                        row_ptr = row_ptr.wrapping_add(dy_px.wrapping_mul(2) as u32);
+                    }
+                    n_u8 => {
+                        // Absolute mode: `n_u8` literal indices (+ pad byte if odd)
+                        let n = usize::from(n_u8);
+                        let pad = n & 1;
+                        if !within(src, (n + pad) as u32, mem_len)
+                            || !within(cur_dst, (n * 2) as u32, mem_len)
+                        {
+                            return 0;
+                        }
+                        unsafe {
+                            let sp = base.add(src as usize);
+                            let mut dp = base.add(cur_dst as usize);
+                            if !has_transp {
+                                for i in 0..n {
+                                    let c = pal[usize::from(*sp.add(i))].to_le_bytes();
+                                    *dp = c[0];
+                                    *dp.add(1) = c[1];
+                                    dp = dp.add(2);
+                                }
+                            } else {
+                                for i in 0..n {
+                                    let idx = *sp.add(i);
+                                    if idx != transp_u8 {
+                                        let c = pal[usize::from(idx)].to_le_bytes();
+                                        *dp = c[0];
+                                        *dp.add(1) = c[1];
+                                    }
+                                    dp = dp.add(2);
+                                }
+                            }
+                        }
+                        src = src.wrapping_add((n + pad) as u32);
+                        cur_dst = cur_dst.wrapping_add((n * 2) as u32);
+                    }
+                }
+            }
+        }
+    } else {
+        // Clipped path (`0x606649..0x6068fa`)
+        let mut x: i32 = 0;
+        let mut y: i32 = bmp_height.wrapping_sub(1);
+        let mut cur_dst = row_ptr;
+
+        loop {
+            ops += 1;
+            if ops > 1_000_000 || !within(src, 2, mem_len) {
+                return 0;
+            }
+            let (b0, b1) = unsafe { (*base.add(src as usize), *base.add((src + 1) as usize)) };
+            src = src.wrapping_add(2);
+
+            if b0 != 0 {
+                let n = i32::from(b0);
+                if y >= clip_t && y < clip_b {
+                    let lo = x.max(clip_l);
+                    let hi = x.wrapping_add(n).min(clip_r);
+                    if lo < hi {
+                        let vis = (hi - lo) as usize;
+                        let byte_len = (vis * 2) as u32;
+                        if !has_transp || b1 != transp_u8 {
+                            if !within(cur_dst, byte_len, mem_len) {
+                                return 0;
+                            }
+                            unsafe {
+                                fill_u16_span(base.add(cur_dst as usize), vis, pal[usize::from(b1)]);
+                            }
+                        }
+                        cur_dst = cur_dst.wrapping_add(byte_len);
+                    }
+                }
+                x = x.wrapping_add(n);
+            } else {
+                match b1 {
+                    0 => {
+                        // End of line
+                        if y >= clip_t && y < clip_b {
+                            row_ptr = row_ptr.wrapping_add(stride_bytes);
+                            cur_dst = row_ptr;
+                        }
+                        y = y.wrapping_sub(1);
+                        x = 0;
+                    }
+                    1 => {
+                        // End of bitmap
+                        return 1;
+                    }
+                    2 => {
+                        // Delta (dx, dy)
+                        if !within(src, 2, mem_len) {
+                            return 0;
+                        }
+                        let (dx, dy) = unsafe {
+                            (
+                                i32::from(*base.add(src as usize)),
+                                i32::from(*base.add((src + 1) as usize)),
+                            )
+                        };
+                        src = src.wrapping_add(2);
+                        x = x.wrapping_add(dx);
+                        y = y.wrapping_sub(dy);
+                        if y >= clip_t && y < clip_b {
+                            let row_off = y.wrapping_mul(stride_px).wrapping_add(clip_l).wrapping_mul(2);
+                            row_ptr = dst_origin.wrapping_add(row_off as u32);
+                            if x >= clip_l && x < clip_r {
+                                cur_dst = row_ptr.wrapping_add(x.wrapping_sub(clip_l).wrapping_mul(2) as u32);
+                            }
+                        }
+                    }
+                    n_u8 => {
+                        // Absolute mode
+                        let n = i32::from(n_u8);
+                        let n_u = n as usize;
+                        let pad = n_u & 1;
+                        if !within(src, (n_u + pad) as u32, mem_len) {
+                            return 0;
+                        }
+                        if y >= clip_t && y < clip_b {
+                            let lo = x.max(clip_l);
+                            let hi = x.wrapping_add(n).min(clip_r);
+                            if lo < hi {
+                                let start_i = (lo - x) as usize;
+                                let vis = (hi - lo) as usize;
+                                let byte_len = (vis * 2) as u32;
+                                if !within(cur_dst, byte_len, mem_len) {
+                                    return 0;
+                                }
+                                unsafe {
+                                    let sp = base.add((src as usize) + start_i);
+                                    let mut dp = base.add(cur_dst as usize);
+                                    if !has_transp {
+                                        for i in 0..vis {
+                                            let c = pal[usize::from(*sp.add(i))].to_le_bytes();
+                                            *dp = c[0];
+                                            *dp.add(1) = c[1];
+                                            dp = dp.add(2);
+                                        }
+                                    } else {
+                                        for i in 0..vis {
+                                            let idx = *sp.add(i);
+                                            if idx != transp_u8 {
+                                                let c = pal[usize::from(idx)].to_le_bytes();
+                                                *dp = c[0];
+                                                *dp.add(1) = c[1];
+                                            }
+                                            dp = dp.add(2);
+                                        }
+                                    }
+                                }
+                                cur_dst = cur_dst.wrapping_add(byte_len);
+                            }
+                        }
+                        x = x.wrapping_add(n);
+                        src = src.wrapping_add((n_u + pad) as u32);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `op = 9`: `0x60aad3 -> 0x60ab6c` inside `0x0060a98a` (1bpp Bitmap Font Glyph -> RGB565 blitter).
+/// Eliminates per-pixel calls to `0x6094eb` (`GetGlyphPixel`), `0x609342` (`GetGlyphBitmapPtr`),
+/// and `0x609589` (`IsDBCS`) — previously ~9% of in-lot guest CPU.
+fn bitmap_font_glyph_blit(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    const G_LANGUAGE: u32 = 0x6ff420;
+    let regs = caller.data().regs();
+    let ebp = get_reg(&regs, caller, EBP);
+    let ebx = get_reg(&regs, caller, EBX);
+    let esi = get_reg(&regs, caller, ESI);
+    let edi = get_reg(&regs, caller, EDI);
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if ebp < 0x2c
+        || !within(ebp - 0x2c, 0x48, mem_len)
+        || !within(G_LANGUAGE, 4, mem_len)
+        || !within(esi, 0x20, mem_len)
+        || !within(edi, 0x3c, mem_len)
+    {
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let lang = unsafe { read_u32_le(base, G_LANGUAGE) };
+    // Fall back on CJK DBCS languages (JP=15, SC=17, TC=18, KR=20); Thai (19) and English are single-byte.
+    if matches!(lang, 15 | 17 | 18 | 20) {
+        return 0;
+    }
+
+    let (cluster_idx, glyph_w, glyph_h, surf_w, surf_h, base_x, base_y, has_bg, bg_color) = unsafe {
+        (
+            read_u32_le(base, ebp - 0x04),
+            read_u32_le(base, ebp - 0x18) as i32,
+            read_u32_le(base, ebp - 0x14) as i32,
+            read_u32_le(base, ebp - 0x24) as i32,
+            read_u32_le(base, ebp - 0x28) as i32,
+            read_u32_le(base, ebp + 0x0c) as i32,
+            read_u32_le(base, ebp + 0x10) as i32,
+            *base.add((ebp + 0x18) as usize),
+            read_u16_le(base, ebp - 0x2c) as u16,
+        )
+    };
+
+    if glyph_w <= 0 || glyph_h <= 0 {
+        return 1;
+    }
+
+    let entry_addr = ebx.wrapping_add(cluster_idx);
+    if !within(entry_addr, 0x10, mem_len) {
+        return 0;
+    }
+    let (ch, dx, dy) = unsafe {
+        (
+            u32::from(*base.add((entry_addr + 0x08) as usize)),
+            i32::from(*base.add((entry_addr + 0x0b) as usize) as i8),
+            i32::from(*base.add((entry_addr + 0x0e) as usize) as i8),
+        )
+    };
+
+    let (fg_color, font_holder, dst_bits, dst_stride_px) = unsafe {
+        (
+            read_u16_le(base, esi.wrapping_add(0x14)) as u16,
+            read_u32_le(base, esi.wrapping_add(0x1c)),
+            read_u32_le(base, edi.wrapping_add(0x34)),
+            read_u32_le(base, edi.wrapping_add(0x38)) as i32,
+        )
+    };
+    if !within(font_holder, 4, mem_len) {
+        return 0;
+    }
+    let font = unsafe { read_u32_le(base, font_holder) };
+    if !within(font, 0x34, mem_len) {
+        return 0;
+    }
+
+    let (font_valid, glyph_table, font_w, font_h, glyph_stride, top_pad) = unsafe {
+        (
+            read_u32_le(base, font),
+            read_u32_le(base, font.wrapping_add(0x04)),
+            read_u32_le(base, font.wrapping_add(0x08)) as i32,
+            read_u32_le(base, font.wrapping_add(0x0c)) as i32,
+            read_u32_le(base, font.wrapping_add(0x20)),
+            read_u32_le(base, font.wrapping_add(0x2c)) as i32,
+        )
+    };
+    if font_valid == 0 || font_w <= 0 || font_h <= 0 {
+        return 1;
+    }
+
+    let ox = dx.wrapping_add(base_x);
+    let oy = dy.wrapping_add(base_y);
+    let gx0 = 0.max(-ox);
+    let gx1 = glyph_w.min(font_w).min(surf_w.wrapping_sub(ox));
+    let gy0 = 0.max(top_pad).max(-oy);
+    let gy1 = glyph_h.min(top_pad.wrapping_add(font_h)).min(surf_h.wrapping_sub(oy));
+    if gx0 >= gx1 || gy0 >= gy1 {
+        return 1;
+    }
+
+    let row_bytes = (font_w + 7) / 8;
+    let glyph_base = glyph_table.wrapping_add(glyph_stride.wrapping_mul(ch));
+    let glyph_needed = ((gy1 - top_pad) as u32).saturating_mul(row_bytes as u32);
+    if !within(glyph_base, glyph_needed, mem_len) {
+        return 0;
+    }
+
+    // Verify destination span bounds across all visible rows before writing.
+    let first_py = oy + gy0;
+    let last_py = oy + gy1 - 1;
+    let min_px = ox + gx0;
+    let max_px_end = ox + gx1;
+    let idx_a = i64::from(first_py) * i64::from(dst_stride_px);
+    let idx_b = i64::from(last_py) * i64::from(dst_stride_px);
+    let min_off = i64::from(dst_bits) + (idx_a.min(idx_b) + i64::from(min_px)) * 2;
+    let max_end = i64::from(dst_bits) + (idx_a.max(idx_b) + i64::from(max_px_end)) * 2;
+    if min_off < 0 || max_end < min_off || (max_end as u64) > (mem_len as u64) {
+        return 0;
+    }
+
+    let color_bytes = (if has_bg != 0 { bg_color } else { fg_color }).to_le_bytes();
+    unsafe {
+        for gy in gy0..gy1 {
+            let ry = gy - top_pad;
+            let src_row = base.add(glyph_base.wrapping_add((ry * row_bytes) as u32) as usize);
+            let py = oy + gy;
+            let dst_row = base.add(
+                dst_bits.wrapping_add(((py * dst_stride_px + ox) * 2) as u32) as usize,
+            );
+            for gx in gx0..gx1 {
+                let byte = *src_row.add((gx >> 3) as usize);
+                if (byte & (0x80u8 >> (gx & 7))) != 0 {
+                    let dp = dst_row.add((gx as usize) * 2);
+                    *dp = color_bytes[0];
+                    *dp.add(1) = color_bytes[1];
+                }
+            }
+        }
+    }
     1
 }

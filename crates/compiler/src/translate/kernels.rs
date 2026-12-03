@@ -13,6 +13,8 @@ pub(super) enum Kernel {
     StringHash,
     Geometry,
     RectScan,
+    Rle8Blit,
+    BitmapFont,
 }
 
 mod compositor;
@@ -55,7 +57,7 @@ impl Kernel {
         match self {
             Self::Compositor565 => compositor::loop_kernel(address, context, depth),
             Self::StringHash => hash::emit(address, context, depth),
-            Self::Geometry | Self::RectScan => None,
+            Self::Geometry | Self::RectScan | Self::Rle8Blit | Self::BitmapFont => None,
         }
     }
 
@@ -113,6 +115,23 @@ impl Kernel {
             code
         };
 
+        let emit_block_jump_call = |op: i32, successor: i32| -> Seq {
+            let mut code = vec![Op::BLOCK, 0x40];
+            code.extend(i32c(op));
+            code.extend(i32c(0));
+            code.extend(i32c(0));
+            code.extend(i32c(0));
+            code.push(Op::CALL);
+            code.extend(crate::wasm::leb::uleb(nk_import));
+            code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+            code.extend(i32c(successor));
+            code.extend(local_set(super::layout::NEXT));
+            code.push(Op::BR);
+            code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
+            code.push(Op::END);
+            code
+        };
+
         match self {
             Self::Compositor565 => match address {
                 0x499c44 => Some(emit_span_call(1, *context.id.get(&0x499cd9)?)),
@@ -129,8 +148,18 @@ impl Kernel {
                 };
                 Some(emit_whole_func_call(op))
             }
-            // Short strings in Sims 1 (8-15 chars) run faster in register-promoted
-            // inline Wasm (`hash::emit`) than crossing the Wasmtime host boundary.
+            Self::Rle8Blit => match address {
+                0x6064b8 => Some(emit_block_jump_call(8, *context.id.get(&0x6068ff)?)),
+                _ => None,
+            },
+            Self::BitmapFont => match address {
+                0x60aad3 => Some(emit_block_jump_call(9, *context.id.get(&0x60ab6c)?)),
+                _ => None,
+            },
+            Self::StringHash => match address {
+                0x5b8dba => Some(hash::emit_whole_native()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -144,6 +173,8 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x434ffd => (53, 0x0c9e770f3074dc7bu64, Kernel::Geometry),
         0x469792 => (75, 0x4cabf73935d25dbcu64, Kernel::RectScan),
         0x4697dd => (149, 0x8954b7d34140eb51u64, Kernel::RectScan),
+        0x606395 => (1409, 0x1c99698941b50ffbu64, Kernel::Rle8Blit),
+        0x60a98a => (632, 0x5e7331d82e6a9d83u64, Kernel::BitmapFont),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;

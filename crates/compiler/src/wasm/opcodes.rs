@@ -27,6 +27,7 @@ impl Op {
     pub const F32_LOAD: u8 = 0x2a;
     pub const F64_LOAD: u8 = 0x2b;
     pub const F64_PROMOTE_F32: u8 = 0xbb;
+    pub const I32_LOAD8_S: u8 = 0x2c;
     pub const I32_LOAD8_U: u8 = 0x2d;
     pub const I32_LOAD16_S: u8 = 0x2e;
     pub const I32_LOAD16_U: u8 = 0x2f;
