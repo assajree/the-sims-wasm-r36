@@ -66,6 +66,7 @@ description: >-
 
 ## 6. R36H 2-Stage Deployment & Non-Interactive SSH
 - **2-stage deploy**: Push only the native binary + `.cwasm` + compact metadata + PE executables first and run a 5s headless smoke test on R36H (`Module::deserialize_file` + entry) *before* transferring multi-GB game data. For 10,000+ small files, prefer SD card reader or uncompressed `tar` over raw LAN TCP instead of `rsync` over SSH.
+- **Check running process before deploy**: Before `scp`-ing binaries or `.cwasm` to R36H, check whether the target executable is still running (e.g. `pgrep -f <bin>`). If it is running, ask the user to exit the game first instead of overwriting files in-flight (prevents `ETXTBSY` `dest open ...: Failure` and protects memory-mapped `.cwasm` / save state).
 - **Without `sshpass`**: Use a temporary `0700` `SSH_ASKPASS` script with `SSH_ASKPASS_REQUIRE=force` and **`setsid -w`** (`-w` is mandatory so `setsid` waits for exit and captures stdout).
 
 ## 7. Hardware-Composited Win32 `.cur` Overlay on KMSDRM
@@ -97,3 +98,9 @@ description: >-
 - **Win32 GDI Multi-Slot `SelectObject` & `DIBSection` Blit**: Separate DC selection slots by object kind (`selected_bitmap`, `selected_font`, `selected_brush`, `selected_pen`) so `SelectObject(hdc, hfont)` never clobbers the active `HBITMAP`. Store `top_down = (biHeight < 0)`, `BI_BITFIELDS` masks, and palette entries in `Bitmap`, and blit glyph alpha coverage row-by-row for `1/4/8/16/24/32bpp` DIBs.
 - **Pluggable Pure-Rust Shaper/Rasterizer (Zero C Sysroot)**: Expose a `#[serde(skip)]` `TextRenderer` trait from the upstream runtime crate (zero new upstream Cargo deps; fallback to legacy measurement in unit tests; preserve across `restore_snapshot()` and bump `SNAP_VERSION` on struct changes). Implement it in the native host with `rustybuzz` (OpenType GSUB/GPOS Thai mark positioning) + `ab_glyph_rasterizer` + `NotoLoopedThai-{Regular,Bold}.ttf`, cluster-safe `DT_WORDBREAK`, and tunable `--font-size-boost` for 3.5" `640×480` screens (`NEEDED` stays `[libgcc_s.so.1, libm.so.6, libc.so.6]`).
 - **Read-Only Docker Headless Game Verification**: When game assets live outside the workspace (e.g. `/mnt/d/Game/...`), run x86_64 headless PNG verification inside Docker with `-v "/mnt/d/Game/The Sims:/gamedata:ro" -v /usr/share/fonts/truetype/noto:/fonts:ro` to guarantee strict read-only asset safety without requiring host sandbox bypasses.
+
+## 11. OS-Aware Gamepad Mapping, GPU FPS OSD & Companion Config TUI
+- **OS-Aware A/B Mouse Mapping (`GO-Super Gamepad`: `b0`=B, `b1`=A)**: Mirror `playfe`'s OK/Cancel convention in native SDL2 hosts (`playfe.cfg` `swap_ab=true` -> A=Left Click, `false`/unset -> B=Left Click; fallback to `/var/cache/Switch_AB` / `es_settings.cfg` `InvertButtons`), with a `--swap-ab auto|a|b` config override.
+- **Combo-Guarded Center Buttons**: Trigger `Select`/`Start` single-button actions on key *release* only when not consumed by `Select+Start` clean quit.
+- **Zero-Overhead GPU FPS OSD**: Render a tiny 5×7 RGBA badge texture only when the formatted FPS string changes (e.g. every `500 ms`) and alpha-blend on GLES2 (`GL_NEAREST`, `GL_SRC_ALPHA / GL_ONE_MINUS_SRC_ALPHA`).
+- **Companion `<Stem>_Config.sh` TUI**: Pair the port with a pure-ASCII `dialog --menu` + `gptokeyb` configurator (`controls.cfg` + `*.cfg` + snapshot reset) and matching `512×512` `images/<Stem>_Config-thumb.png` for `playfe`.
