@@ -81,8 +81,8 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 
 ## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels
 
-* Profile CPU hot functions on physical R36H (`perf` or lightweight host timer instrumentation).
-* Recompile `.cwasm` with `-C address-map=n` (shaves ~23 MiB off `.cwasm` footprint) and test `-O opt-level=2` vs `-O opt-level=s` (smaller I-cache footprint often runs faster on Cortex-A35's 32 KB L1I!).
+* Profile CPU hot functions on physical R36H (`perf` or `--profile-boot` / host timer instrumentation).
+* *(Already done in Phase 1)* `.cwasm` is compiled with `OptLevel::Speed` (`-O2`) + `generate_address_map(false)` (`113.5 MiB`); **do not** switch to `-Os` (`SpeedAndSize` benchmarked ~1.5× slower).
 * Expose native host fast-paths for hottest guest routines (via `crates/compiler/src/translate/kernels.rs` → native Rust/ARM64 NEON imports):
   1. `0x498830` & `0x499b54` (16-bit RGB565 alpha compositor — #1 CPU consumer at 78%+ guest share)
   2. `crates/runtime/src/graphics/raster.rs` & `graphics/d3d/raster.rs` (NEON-accelerated span blitting & D3D3 triangle rasterizer)
@@ -92,6 +92,6 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 
 ## Phase 4: playOS / PortMaster Packaging & Release Verification
 
-* Create `/roms/ports/sims.sh` launcher + `images/sims-thumb.png` (512×512).
-* Bundle `sims-r36h.aarch64`, `sims_guest.aarch64.cwasm`, `sims.cfg`, `NotoLoopedThai-Regular.ttf` into `/roms/ports/sims/` with clean user instructions for supplying their own `gamedata/` (excluding 1080p overrides automatically at runtime).
-* Run full playOS E2E verification (launch from `playfe` → play → save → exit cleanly back to `playfe` within 0.1s, no orphan audio/input locks).
+* [x] Create `/roms/ports/sims.sh` + `Sims_Config.sh` + `images/{sims,Sims_Config}-thumb.png` (512×512) + `sims.cfg`.
+* [ ] Update `.github/workflows/release.yml` to bundle `Sims_Config.sh`, `Sims_Config-thumb.png`, and `NotoLoopedThai-{Regular,Bold}.ttf` (alongside `sims.sh`, `sims-thumb.png`, `sims-r36h.aarch64`, `sims.cfg`) into `sims-r36h-<tag>.zip` (never bundling copyrighted `gamedata/` or `.wasm`/`.cwasm`).
+* [ ] Run full playOS E2E verification (launch from `playfe` → play → save → exit cleanly back to `playfe` within 0.1s, no orphan audio/input locks).
