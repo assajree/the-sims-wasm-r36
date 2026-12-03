@@ -1,12 +1,47 @@
 //! Primitive assembly and viewport clearing ported from the working D3D renderer.
 use super::*;
+
+#[derive(Default)]
+pub(super) struct DrawScratch {
+    vtx_bytes: Vec<u8>,
+    idx_bytes: Vec<u8>,
+    indices: Vec<usize>,
+    lights: Vec<math::Light>,
+    points: Vec<[f64; 10]>,
+}
+
+struct TexSnap {
+    pixels: Rc<Vec<u8>>,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bpp: u32,
+    masks: [u32; 4],
+    source_key: Option<(u32, u32)>,
+    palette: Option<[[u8; 4]; 256]>,
+}
+
 impl Graphics {
     pub(super) fn d3d_draw<M: GuestMemory>(
         &mut self,
-        p: &Process<M>,
+        p: &mut Process<M>,
         a: &[u32],
         indexed: bool,
         legacy: bool,
+    ) -> Result<u32> {
+        let mut scratch = std::mem::take(&mut self.d3d.scratch);
+        let result = self.d3d_draw_with_scratch(p, a, indexed, legacy, &mut scratch);
+        self.d3d.scratch = scratch;
+        result
+    }
+
+    fn d3d_draw_with_scratch<M: GuestMemory>(
+        &mut self,
+        p: &mut Process<M>,
+        a: &[u32],
+        indexed: bool,
+        legacy: bool,
+        scratch: &mut DrawScratch,
     ) -> Result<u32> {
         let id = self.d3d.device_id(a[0]).ok_or(Error::InvalidAllocation)?;
         let device = &self.d3d.devices[&id];
@@ -42,24 +77,28 @@ impl Graphics {
             .checked_mul(stride)
             .filter(|size| *size <= MAX_BYTES)
             .ok_or(Error::InvalidRange)?;
-        let mut bytes = vec![0; size];
-        p.read(a[3], &mut bytes)?;
+        scratch.vtx_bytes.resize(size, 0);
+        p.read(a[3], &mut scratch.vtx_bytes)?;
         if count as usize > MAX_BYTES / 2 {
             return Ok(INVALID);
         }
-        let indices: Vec<usize> = if indexed {
-            let mut bytes = vec![0; count as usize * 2];
-            p.read(a[5], &mut bytes)?;
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| u16::from_le_bytes(*b) as usize)
-                .collect()
+        scratch.indices.clear();
+        scratch.indices.reserve(count as usize);
+        if indexed {
+            scratch.idx_bytes.resize(count as usize * 2, 0);
+            p.read(a[5], &mut scratch.idx_bytes)?;
+            scratch.indices.extend(
+                scratch
+                    .idx_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b) as usize),
+            );
         } else {
-            (0..count as usize).collect()
-        };
-        if indices.iter().any(|i| *i >= a[4] as usize) {
+            scratch.indices.extend(0..count as usize);
+        }
+        if scratch.indices.iter().any(|i| *i >= a[4] as usize) {
             return Ok(INVALID);
         }
         let material = self
@@ -68,20 +107,29 @@ impl Graphics {
             .values()
             .find(|m| Some(m.handle) == device.light_states.get(1))
             .map(vertices::material);
-        let lights: Vec<_> = view
-            .lights
-            .iter()
-            .filter_map(|id| self.d3d.lights.get(id))
-            .map(vertices::light)
-            .collect();
-        if !transformed && lights.iter().any(|l| l.enabled && l.kind > 4) {
+        scratch.lights.clear();
+        scratch.lights.extend(
+            view.lights
+                .iter()
+                .filter_map(|id| self.d3d.lights.get(id))
+                .map(vertices::light),
+        );
+        if !transformed && scratch.lights.iter().any(|l| l.enabled && l.kind > 4) {
             return Ok(NOT_IMPLEMENTED);
         }
         let xform = vertices::DrawTransform::new(device);
-        let points: Vec<_> = bytes
-            .chunks_exact(stride)
-            .map(|b| vertices::decode(b, fvf, &xform, &view, material.as_ref(), &lights))
-            .collect();
+        scratch.points.clear();
+        scratch.points.reserve(a[4] as usize);
+        for b in scratch.vtx_bytes.chunks_exact(stride) {
+            scratch.points.push(vertices::decode(
+                b,
+                fvf,
+                &xform,
+                &view,
+                material.as_ref(),
+                &scratch.lights,
+            ));
+        }
         let tex_surf_id = self
             .d3d
             .textures
@@ -92,18 +140,35 @@ impl Graphics {
             self.sync_surface_from_guest(p, tid)?;
         }
         let device = &self.d3d.devices[&id];
-        let texture = tex_surf_id.and_then(|tid| self.surfaces.get(&tid)).cloned();
-        let palette = texture
-            .as_ref()
-            .and_then(|t| self.palettes.get(&t.palette))
-            .map(|p| p.entries);
-        if texture.as_ref().is_some_and(|t| {
-            !texture::supported(t)
-                || (t.format.bits == 8 && palette.is_none())
-                || device.texture_states.get(16) != device.texture_states.get(17)
-        }) {
-            return Ok(NOT_IMPLEMENTED);
-        }
+        let tex_snap = if let Some(tid) = tex_surf_id {
+            if let Some(t) = self.surfaces.get(&tid) {
+                let palette = if t.format.bits == 8 {
+                    self.palettes.get(&t.palette).map(|p| p.entries)
+                } else {
+                    None
+                };
+                if !texture::supported(t)
+                    || (t.format.bits == 8 && palette.is_none())
+                    || device.texture_states.get(16) != device.texture_states.get(17)
+                {
+                    return Ok(NOT_IMPLEMENTED);
+                }
+                Some(TexSnap {
+                    pixels: Rc::clone(&t.pixels),
+                    width: t.width,
+                    height: t.height,
+                    pitch: t.pitch,
+                    bpp: t.format.bits,
+                    masks: texture::masks(t),
+                    source_key: t.source_key,
+                    palette,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let get = |k| device.render.get(k).unwrap_or(0);
         let stage = |k| device.texture_states.get(k).unwrap_or(0);
         let options = raster::Options {
@@ -132,14 +197,14 @@ impl Graphics {
                 stage(6),
                 device.texture_factor,
             ],
-            texture: texture.as_ref().map(|t| texture::TextureSampler {
+            texture: tex_snap.as_ref().map(|t| texture::TextureSampler {
                 pixels: &t.pixels,
                 width: t.width,
                 height: t.height,
                 pitch: t.pitch,
-                bpp: t.format.bits,
-                masks: texture::masks(t),
-                palette: palette.as_ref().map(|p| p.as_slice()),
+                bpp: t.bpp,
+                masks: t.masks,
+                palette: t.palette.as_ref().map(|p| p.as_slice()),
                 color_key: if device.color_key { t.source_key } else { None },
                 address_u: stage(13),
                 address_v: stage(14),
@@ -151,7 +216,9 @@ impl Graphics {
         let update = a[if indexed { 7 } else { 5 }] & 8 == 0;
         let proj = view.projection();
         let mut triangles = 0u32;
-        self.with_d3d_target(p, id, |target| {
+        let points = &scratch.points;
+        let indices = &scratch.indices;
+        self.with_d3d_target(p, id, tex_surf_id, |target| {
             let mut update_bounds = |pts: &[[f64; 7]]| {
                 if update {
                     if let Some(bounds) = extents.as_mut() {
@@ -241,8 +308,9 @@ impl Graphics {
 
     pub(super) fn with_d3d_target<M: GuestMemory>(
         &mut self,
-        p: &Process<M>,
+        p: &mut Process<M>,
         id: u32,
+        tex_surf_id: Option<u32>,
         draw: impl FnOnce(&mut raster::Target),
     ) -> Result<()> {
         let target_id = self
@@ -251,11 +319,105 @@ impl Graphics {
             .get(&id)
             .ok_or(Error::InvalidAllocation)?
             .target;
-        let depth_id = self
-            .surfaces
-            .get(&target_id)
-            .ok_or(Error::InvalidAllocation)?
-            .depth;
+        let (t_w, t_h, t_pitch, t_bpp, t_primary, t_guest, t_len, t_host_cur, depth_id) = {
+            let s = self
+                .surfaces
+                .get(&target_id)
+                .ok_or(Error::InvalidAllocation)?;
+            (
+                s.width,
+                s.height,
+                s.pitch,
+                s.format.bits,
+                s.primary,
+                s.guest_pixels,
+                s.pixels.len(),
+                s.host_pixels_current,
+                s.depth,
+            )
+        };
+
+        // Zero-copy direct guest-RAM rasterization when lazy_unlock is active and
+        // the backbuffer's authoritative pixels currently live in guest RAM.
+        let target_in_guest = self.lazy_unlock
+            && !t_primary
+            && t_guest != 0
+            && !t_host_cur
+            && tex_surf_id != Some(target_id);
+        if target_in_guest {
+            let depth_info = if depth_id != 0 {
+                self.surfaces.get(&depth_id).map(|d| {
+                    (
+                        d.pitch,
+                        d.guest_pixels,
+                        d.pixels.len(),
+                        d.host_pixels_current,
+                    )
+                })
+            } else {
+                None
+            };
+            match depth_info {
+                None => {
+                    let count = t_w as usize * t_h as usize;
+                    let device = self
+                        .d3d
+                        .devices
+                        .get_mut(&id)
+                        .ok_or(Error::InvalidAllocation)?;
+                    if device.depth.len() != count {
+                        device.depth = vec![1.; count];
+                    }
+                    if let Some(t_slice) = p.slice_mut(t_guest, t_len) {
+                        let mut target = raster::Target {
+                            width: t_w,
+                            height: t_h,
+                            pitch: t_pitch,
+                            bpp: t_bpp,
+                            pixels: t_slice,
+                            depth: &mut device.depth,
+                            native_depth: None,
+                        };
+                        draw(&mut target);
+                        return Ok(());
+                    }
+                }
+                Some((d_pitch, d_guest, d_len, d_host_cur)) => {
+                    let depth_in_guest = d_guest != 0 && !d_host_cur;
+                    if depth_in_guest {
+                        if let Some((t_slice, d_slice)) =
+                            p.slices_mut_pair(t_guest, t_len, d_guest, d_len)
+                        {
+                            let mut target = raster::Target {
+                                width: t_w,
+                                height: t_h,
+                                pitch: t_pitch,
+                                bpp: t_bpp,
+                                pixels: t_slice,
+                                depth: &mut [],
+                                native_depth: Some((d_slice, d_pitch)),
+                            };
+                            draw(&mut target);
+                            return Ok(());
+                        }
+                    } else if let Some(t_slice) = p.slice_mut(t_guest, t_len) {
+                        let depth_surf = self.surfaces.get_mut(&depth_id).unwrap();
+                        let mut target = raster::Target {
+                            width: t_w,
+                            height: t_h,
+                            pitch: t_pitch,
+                            bpp: t_bpp,
+                            pixels: t_slice,
+                            depth: &mut [],
+                            native_depth: Some((depth_surf.pixels_mut().as_mut_slice(), d_pitch)),
+                        };
+                        draw(&mut target);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         self.sync_surface_from_guest(p, target_id)?;
         if depth_id != 0 {
             self.sync_surface_from_guest(p, depth_id)?;
@@ -265,12 +427,8 @@ impl Graphics {
             .devices
             .get_mut(&id)
             .ok_or(Error::InvalidAllocation)?;
-        let surface = self
-            .surfaces
-            .get(&target_id)
-            .ok_or(Error::InvalidAllocation)?;
-        let count = surface.width as usize * surface.height as usize;
-        if device.depth.len() != count {
+        let count = t_w as usize * t_h as usize;
+        if depth_id == 0 && device.depth.len() != count {
             device.depth = vec![1.; count];
         }
         let mut depth = self.surfaces.remove(&depth_id);
@@ -281,7 +439,11 @@ impl Graphics {
             pitch: surface.pitch,
             bpp: surface.format.bits,
             pixels: surface.pixels_mut().as_mut_slice(),
-            depth: &mut device.depth,
+            depth: if depth.is_some() {
+                &mut []
+            } else {
+                &mut device.depth
+            },
             native_depth: depth.as_mut().map(|d| {
                 let pitch = d.pitch;
                 (d.pixels_mut().as_mut_slice(), pitch)

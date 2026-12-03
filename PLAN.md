@@ -102,22 +102,20 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
   * Implemented opt-in **Lazy `Surface_Unlock` Readback** (`kernel.set_lazy_unlock(true)` + `host_pixels_current` in `crates/runtime/src/graphics/`): slashed `Surface_Unlock` from `11,362.8 ms` → **`97.8 ms`** (`116×` faster, `-99.1%`), lifting in-lot Pause FPS to **`16–18 FPS`**, while keeping all `218 + 19` upstream `sims-runtime` tests passing.
   * Implemented **Whole-Function ARM64 NEON Kernel `op = 7`** for `0x498830` (`crates/compiler/src/translate/kernels.rs` + `crates/native-host/src/kernels.rs`), using 16-pixel `vmaxvq_u8` transparent-skip and `vminvq_u8` + `vst1q_u8`×2 32-byte opaque copy → eliminated `0x498830` (`25.29%` of guest CPU) completely from Top 25 Hot Guest VAs (`0.00%`) with bit-exact rendering.
   * Fixed Right-Stick Camera Pan stopping after 1 step by adding 20 Hz (`50 ms`) `WM_KEYDOWN` (`repeat: true`) auto-repeat in `crates/native-host/src/input.rs`.
-* [ ] **M3.7 Next Targets — Runtime D3D & `Surface_Lock`/`Surface_Blt` Ping-Pong Elimination (`30.3 s` in 329s profile)**:
-  1. **`D3DDevice_DrawIndexedPrimitive` (`15,391.4 ms` / `18,450` calls)**: Reuse scratch `Vec` buffers in `Graphics`/`d3d::State` (eliminate per-draw allocations for vertex/index/light/point buffers), avoid cloning `Surface` structs per draw, and accelerate the 16-bit RGB565 triangle span rasterizer in `crates/runtime/src/graphics/d3d/raster.rs`.
-  2. **`Surface_Lock` (`7,207.4 ms`) + `Surface_Blt` (`7,707.8 ms`) `960 KiB` Ping-Pong**: Track dirty rects or allow `Surface_Blt` / `D3D` to operate directly on/sync only dirty rows so alternating Guest `Lock/Unlock` ↔ Host `Blt`/`D3D` on the `800×600` backbuffer stops copying `960 KiB` back and forth every draw cycle.
-  * **Build & Deploy Reminders**: Always pass `-e RUSTUP_HOME=/cargo-cache/rustup` in `docker run`; check running game on R36H with `pidof sims-r36h.aarch64`; keep runtime-only fields in `Surface`/`Graphics` marked `#[serde(skip)]` so `bincode` `warmboot_v1.snap` stays compatible.
+* [x] **M3.7 Runtime D3D Acceleration & Zero-Copy Guest-RAM Blit/D3D (`30.3 s` target)**:
+  1. **`D3DDevice_DrawIndexedPrimitive` (`d3d/{mod,draw,clear,raster,texture}.rs`)**: Added `#[serde(skip)] DrawScratch` to reuse vertex/index/light/point `Vec` buffers across draws, eliminated per-draw `Surface` clone and unnecessary 1 KiB palette copy (8bpp-only), added pre-decoded `TexFmt` + `sample_nearest_fast` + division-free `div255` `combine()` fast-paths (`MODULATE`/`SELECTARG1`), analytic per-row x-span bracketing, incremental `f32` attribute stepping with constant-`rhw` affine fast-path, specialized 16-bit RGB565 + 16-bit native-depth inner loop, and skipped redundant 1.92 MiB `f32` depth buffer writes/clears when native 16-bit depth is attached.
+  2. **Zero-Copy Direct Guest-RAM (`memory.rs`, `process.rs`, `host_memory.rs`, `graphics/raster.rs`, `d3d/draw.rs`)**: Added optional `GuestMemory::{slice,slice_mut,slices_mut_pair}` (implemented on `HostMemory`) so when `lazy_unlock == true`, `Surface_Blt`/`Surface_BltFast` (fill, host→guest, guest→guest, guest→host) and `with_d3d_target` (color + native depth) operate directly on `guest_pixels` without `960 KiB` `Surface_Lock` ↔ `Surface_Blt`/`D3D` ping-pong copies. All `218 + 19` upstream `sims-runtime` tests pass untouched.
 
 ---
 
 ## Phase 4: playOS / PortMaster Packaging & Release Verification
 
 * [x] Create `/roms/ports/sims.sh` + `Sims_Config.sh` + `images/{sims,Sims_Config}-thumb.png` (512×512) + `sims.cfg`.
-* [ ] **Controls Fixes (`crates/native-host/src/input.rs` + `ports/Sims_Config.sh`)**:
-  * Fix `Select` (`b12` / `SwitchSim` `VK_SPACE`) doing nothing in-game (verify `b12` event vs `tap_key` same-frame `down`/`up` timing against `GetAsyncKeyState` / `PeekMessageA`).
-  * Swap `L2` / `R2` default wall bindings: **`L2` = Walls Up (`Home`)**, **`R2` = Walls Down (`End`)** (update `PadBindings::default()` and `Sims_Config.sh` presets/defaults).
-  * Fix `Start` (`PlayPause`): reliably return to Live Mode (`F1`) when in Buy/Build Mode and toggle Play/Pause (`P` ↔ last speed `1/2/3`) without same-frame key drop.
-* [ ] **Nostalgic Loading Marquee & Thai Captions (`crates/native-host/src/splash.rs`)**:
-  * Upgrade static loading captions to a smooth right-to-left scrolling **Marquee** bar at the bottom of the splash (authentic The Sims 1 behavior).
-  * When `--lang Thai`, render authentic Thai loading phrases (e.g. *"กำลังแต่งเสียงประสานไพเราะ"*, *"กำลังคำนวณมูลค่าของครอบครัว"*) and *"กด Start เพื่อข้าม"* via `ThaiTextRenderer` (`NotoLoopedThai-Regular.ttf`).
-* [ ] Update `.github/workflows/release.yml` to bundle `Sims_Config.sh`, `Sims_Config-thumb.png`, and `NotoLoopedThai-{Regular,Bold}.ttf` (alongside `sims.sh`, `sims-thumb.png`, `sims-r36h.aarch64`, `sims.cfg`) into `sims-r36h-<tag>.zip` (never bundling copyrighted `gamedata/` or `.wasm`/`.cwasm`).
+* [x] **Controls Fixes (`crates/native-host/src/input.rs` + `ports/Sims_Config.sh`)**:
+  * Fixed `Select` (`b12` / `SwitchSim` `VK_SPACE`) and `Start` (`PlayPause` `F1` → speed / `P`) same-frame key drop by replacing immediate `down+up` taps with a timed multi-frame hold queue (`pending_keys`, 80 ms hold + 140 ms `F1`→speed gap).
+  * Swapped `L2` / `R2` default wall bindings to **`L2` = Walls Up (`Home`)**, **`R2` = Walls Down (`End`)** in both `PadBindings::default()` and `Sims_Config.sh` defaults/presets.
+* [x] **Nostalgic Loading Marquee & Thai Captions (`crates/native-host/src/splash.rs`)**:
+  * Upgraded static loading captions to a smooth right-to-left scrolling **Marquee** bar (`~110 px/s` with soft edge fade & partial bottom-band restore) at the bottom of the splash.
+  * When `--lang Thai`, renders authentic Thai loading phrases and *"กด Start เพื่อข้าม"* via `ThaiTextRenderer` (`NotoLoopedThai-{Regular,Bold}.ttf`).
+* [x] Update `.github/workflows/release.yml` to bundle `Sims_Config.sh`, `Sims_Config-thumb.png`, and `NotoLoopedThai-{Regular,Bold}.ttf` (alongside `sims.sh`, `sims-thumb.png`, `sims-r36h.aarch64`, `sims.cfg`) into `sims-r36h-<tag>.zip` (never bundling copyrighted `gamedata/` or `.wasm`/`.cwasm`).
 * [ ] Run full playOS E2E verification (launch from `playfe` → play → save → exit cleanly back to `playfe` within 0.1s, no orphan audio/input locks).

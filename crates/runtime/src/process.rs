@@ -138,6 +138,44 @@ impl<M: GuestMemory> Process<M> {
         self.memory.write(address, bytes)
     }
 
+    pub(crate) fn slice(&self, address: u32, len: usize) -> Option<&[u8]> {
+        let len_u32 = u32::try_from(len).ok()?;
+        self.regions
+            .access(address, len_u32, false, self.limit)
+            .ok()?;
+        self.check_virtual_access(address, len_u32).ok()?;
+        self.memory.slice(address, len)
+    }
+
+    pub(crate) fn slice_mut(&mut self, address: u32, len: usize) -> Option<&mut [u8]> {
+        let len_u32 = u32::try_from(len).ok()?;
+        self.regions
+            .access(address, len_u32, true, self.limit)
+            .ok()?;
+        self.check_virtual_access(address, len_u32).ok()?;
+        self.memory.slice_mut(address, len)
+    }
+
+    pub(crate) fn slices_mut_pair(
+        &mut self,
+        a_addr: u32,
+        a_len: usize,
+        b_addr: u32,
+        b_len: usize,
+    ) -> Option<(&mut [u8], &mut [u8])> {
+        let a_u32 = u32::try_from(a_len).ok()?;
+        let b_u32 = u32::try_from(b_len).ok()?;
+        self.regions
+            .access(a_addr, a_u32, true, self.limit)
+            .ok()?;
+        self.check_virtual_access(a_addr, a_u32).ok()?;
+        self.regions
+            .access(b_addr, b_u32, true, self.limit)
+            .ok()?;
+        self.check_virtual_access(b_addr, b_u32).ok()?;
+        self.memory.slices_mut_pair(a_addr, a_len, b_addr, b_len)
+    }
+
     /// Validate readable/writable ownership once, even when the value stays unchanged.
     /// Writable regions are also readable; virtual reservations must be committed.
     pub fn update_u32(&mut self, address: u32, operation: crate::U32Update) -> Result<u32> {

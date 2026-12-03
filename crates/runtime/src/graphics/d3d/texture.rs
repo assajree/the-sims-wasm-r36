@@ -1,6 +1,17 @@
 //! Palette/mask sampling and stage-zero combine ported from runtime-rs/src/graphics/texture.rs.
 use super::math::pack_color;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TexFmt {
+    Pal8,
+    Rgb565,
+    Argb1555,
+    Argb4444,
+    Rgb888,
+    Argb8888,
+    Generic,
+}
+
 pub(super) struct TextureSampler<'a> {
     pub pixels: &'a [u8],
     pub width: u32,
@@ -16,6 +27,95 @@ pub(super) struct TextureSampler<'a> {
     pub address_v: u32,
     pub linear: bool,
     pub border: u32,
+}
+
+impl<'a> TextureSampler<'a> {
+    #[inline(always)]
+    pub fn fmt(&self) -> TexFmt {
+        if self.bpp == 8 {
+            return TexFmt::Pal8;
+        }
+        match self.masks {
+            [0xf800, 0x07e0, 0x001f, 0] => TexFmt::Rgb565,
+            [0x7c00, 0x03e0, 0x001f, 0x8000] => TexFmt::Argb1555,
+            [0x0f00, 0x00f0, 0x000f, 0xf000] => TexFmt::Argb4444,
+            [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0] => TexFmt::Rgb888,
+            [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000] => TexFmt::Argb8888,
+            _ => TexFmt::Generic,
+        }
+    }
+
+    #[inline(always)]
+    pub fn sample_nearest_fast(&self, u: f32, v: f32, fmt: TexFmt) -> u32 {
+        if !u.is_finite() || !v.is_finite() || self.width == 0 || self.height == 0 {
+            return 0;
+        }
+        let xi = (u * self.width as f32).floor() as i64;
+        let yi = (v * self.height as f32).floor() as i64;
+        let x = coordinate(xi, i64::from(self.width), self.address_u);
+        let y = coordinate(yi, i64::from(self.height), self.address_v);
+        if x < 0 || y < 0 {
+            return self.border;
+        }
+        let bytes = (self.bpp >> 3) as usize;
+        let offset = (y as usize) * (self.pitch as usize) + (x as usize) * bytes;
+        let Some(source) = self.pixels.get(offset..offset + bytes) else {
+            return 0;
+        };
+        let pixel = match bytes {
+            2 => u32::from(u16::from_le_bytes([source[0], source[1]])),
+            1 => u32::from(source[0]),
+            4 => u32::from_le_bytes([source[0], source[1], source[2], source[3]]),
+            3 => u32::from(source[0]) | (u32::from(source[1]) << 8) | (u32::from(source[2]) << 16),
+            _ => return 0,
+        };
+        if let Some((low, high)) = self.color_key {
+            if pixel >= low && pixel <= high {
+                return 0;
+            }
+        }
+        match fmt {
+            TexFmt::Rgb565 => {
+                0xff00_0000
+                    | (LUT5[((pixel >> 11) & 31) as usize] << 16)
+                    | (LUT6[((pixel >> 5) & 63) as usize] << 8)
+                    | LUT5[(pixel & 31) as usize]
+            }
+            TexFmt::Argb1555 => {
+                let a = if (pixel & 0x8000) != 0 { 0xff00_0000 } else { 0 };
+                a | (LUT5[((pixel >> 10) & 31) as usize] << 16)
+                    | (LUT5[((pixel >> 5) & 31) as usize] << 8)
+                    | LUT5[(pixel & 31) as usize]
+            }
+            TexFmt::Argb4444 => {
+                let a = (pixel >> 12) & 15;
+                let r = (pixel >> 8) & 15;
+                let g = (pixel >> 4) & 15;
+                let b = pixel & 15;
+                (((a << 4) | a) << 24)
+                    | (((r << 4) | r) << 16)
+                    | (((g << 4) | g) << 8)
+                    | ((b << 4) | b)
+            }
+            TexFmt::Pal8 => {
+                let Some(color) = self.palette.and_then(|palette| palette.get(pixel as usize)) else {
+                    return 0;
+                };
+                0xff00_0000
+                    | u32::from(color[0]) << 16
+                    | u32::from(color[1]) << 8
+                    | u32::from(color[2])
+            }
+            TexFmt::Rgb888 => 0xff00_0000 | (pixel & 0x00ff_ffff),
+            TexFmt::Argb8888 => pixel,
+            TexFmt::Generic => {
+                channel(pixel, self.masks[3], 255) << 24
+                    | channel(pixel, self.masks[0], 0) << 16
+                    | channel(pixel, self.masks[1], 0) << 8
+                    | channel(pixel, self.masks[2], 0)
+            }
+        }
+    }
 }
 const LUT5: [u32; 32] = {
     let mut t = [0u32; 32];
@@ -217,64 +317,110 @@ fn channel(pixel: u32, mask: u32, empty: u32) -> u32 {
         _ => (f64::from(v) * 255.0 / f64::from(max) + 0.5).floor() as u32,
     }
 }
+#[inline(always)]
+fn div255(prod: u32) -> u32 {
+    let t = prod + 128;
+    (t + (t >> 8)) >> 8
+}
+
 /// Old packed stage descriptor: color op/arg1/arg2, alpha op/arg1/arg2, texture factor.
-#[inline]
+#[inline(always)]
 pub(super) fn combine(stage: &[u32; 7], diffuse: u32, texture: u32) -> u32 {
-    #[inline(always)]
-    fn argument(stage: &[u32; 7], diffuse: u32, texture: u32, index: usize, shift: u32) -> u32 {
-        let selector = stage[index];
-        let source = match selector & 15 {
-            2 => texture,
-            3 => stage[6],
-            _ => diffuse,
+    // Fast-paths for the two dominant D3D stage0 modes in The Sims 1:
+    //   1) MODULATE(TEXTURE, DIFFUSE) with alpha = SELECTARG1(TEXTURE) or DIFFUSE or MODULATE
+    //   2) SELECTARG1(TEXTURE)
+    if stage[0] == 4 && stage[1] == 2 && (stage[2] == 0 || stage[2] == 1) {
+        let r = div255(((texture >> 16) & 255) * ((diffuse >> 16) & 255));
+        let g = div255(((texture >> 8) & 255) * ((diffuse >> 8) & 255));
+        let b = div255((texture & 255) * (diffuse & 255));
+        let a = match (stage[3], stage[4], stage[5]) {
+            (1, _, _) => diffuse >> 24,
+            (2, 2, _) => texture >> 24,
+            (2, 0 | 1, _) => diffuse >> 24,
+            (4, 2, 0 | 1) => div255((texture >> 24) * (diffuse >> 24)),
+            _ => {
+                let ta = texture >> 24;
+                combine_alpha(stage, diffuse, texture, ta)
+            }
         };
-        let value = (source >> if selector & 32 != 0 { 24 } else { shift }) & 255;
-        if selector & 16 != 0 {
-            255 - value
-        } else {
-            value
-        }
+        return (a << 24) | (r << 16) | (g << 8) | b;
     }
-    #[inline(always)]
-    fn op_u32(op: u32, a: u32, b: u32, alpha: u32) -> u32 {
-        match op {
-            2 => a,
-            3 => b,
-            4 => (a * b + 127) / 255,
-            7 => (a + b).min(255),
-            13 => (a * alpha + b * (255 - alpha) + 127) / 255,
-            _ => b,
-        }
+    if stage[0] == 2 && stage[1] == 2 {
+        let a = match (stage[3], stage[4]) {
+            (1, _) => diffuse >> 24,
+            (2, 2) => texture >> 24,
+            (2, 0 | 1) => diffuse >> 24,
+            _ => combine_alpha(stage, diffuse, texture, texture >> 24),
+        };
+        return (a << 24) | (texture & 0x00ff_ffff);
     }
-    let tex_alpha = texture >> 24;
-    let b = op_u32(
-        stage[0],
-        argument(stage, diffuse, texture, 1, 0),
-        argument(stage, diffuse, texture, 2, 0),
-        tex_alpha,
-    );
-    let g = op_u32(
-        stage[0],
-        argument(stage, diffuse, texture, 1, 8),
-        argument(stage, diffuse, texture, 2, 8),
-        tex_alpha,
-    );
-    let r = op_u32(
-        stage[0],
-        argument(stage, diffuse, texture, 1, 16),
-        argument(stage, diffuse, texture, 2, 16),
-        tex_alpha,
-    );
-    let a = if stage[3] == 1 {
+    combine_generic(stage, diffuse, texture)
+}
+
+#[inline(always)]
+fn stage_argument(stage: &[u32; 7], diffuse: u32, texture: u32, index: usize, shift: u32) -> u32 {
+    let selector = stage[index];
+    let source = match selector & 15 {
+        2 => texture,
+        3 => stage[6],
+        _ => diffuse,
+    };
+    let value = (source >> if selector & 32 != 0 { 24 } else { shift }) & 255;
+    if selector & 16 != 0 {
+        255 - value
+    } else {
+        value
+    }
+}
+
+#[inline(always)]
+fn stage_op_u32(op: u32, a: u32, b: u32, alpha: u32) -> u32 {
+    match op {
+        2 => a,
+        3 => b,
+        4 => div255(a * b),
+        7 => (a + b).min(255),
+        13 => div255(a * alpha + b * (255 - alpha)),
+        _ => b,
+    }
+}
+
+#[inline(always)]
+fn combine_alpha(stage: &[u32; 7], diffuse: u32, texture: u32, tex_alpha: u32) -> u32 {
+    if stage[3] == 1 {
         diffuse >> 24
     } else {
-        op_u32(
+        stage_op_u32(
             stage[3],
-            argument(stage, diffuse, texture, 4, 24),
-            argument(stage, diffuse, texture, 5, 24),
+            stage_argument(stage, diffuse, texture, 4, 24),
+            stage_argument(stage, diffuse, texture, 5, 24),
             tex_alpha,
         )
-    };
+    }
+}
+
+#[inline]
+fn combine_generic(stage: &[u32; 7], diffuse: u32, texture: u32) -> u32 {
+    let tex_alpha = texture >> 24;
+    let b = stage_op_u32(
+        stage[0],
+        stage_argument(stage, diffuse, texture, 1, 0),
+        stage_argument(stage, diffuse, texture, 2, 0),
+        tex_alpha,
+    );
+    let g = stage_op_u32(
+        stage[0],
+        stage_argument(stage, diffuse, texture, 1, 8),
+        stage_argument(stage, diffuse, texture, 2, 8),
+        tex_alpha,
+    );
+    let r = stage_op_u32(
+        stage[0],
+        stage_argument(stage, diffuse, texture, 1, 16),
+        stage_argument(stage, diffuse, texture, 2, 16),
+        tex_alpha,
+    );
+    let a = combine_alpha(stage, diffuse, texture, tex_alpha);
     (a << 24) | (r << 16) | (g << 8) | b
 }
 #[cfg(test)]

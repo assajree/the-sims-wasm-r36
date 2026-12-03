@@ -8,7 +8,7 @@
 //! - `b2` = X (North / 307)   -> Toggle Build Mode (`F3` <-> `F1` Live)
 //! - `b3` = Y (West  / 308)   -> Toggle Buy Mode (`F2` <-> `F1` Live)
 //! - `b4` = L1 / `b5` = R1    -> Game Speed Down (`3->2->1->P`) / Up (`P->1->2->3`)
-//! - `b6` = L2 / `b7` = R2    -> Wall Mode Down (`End`) / Up (`Home`)
+//! - `b6` = L2 / `b7` = R2    -> Wall Mode Up (`Home`) / Down (`End`)
 //! - `b8..b11` = D-Pad        -> Camera Panel (Up/Down = Zoom `+`/`-`, Left/Right = Rotate `,`/`.`)
 //! - `b12` = Select           -> `Space` (Switch Sim / Rotate Object)
 //! - `b13` = Start            -> `P` (Pause / Resume) & Skip Nostalgic Splash
@@ -114,8 +114,8 @@ impl Default for PadBindings {
             y: PadAction::BuyMode,
             l1: PadAction::SpeedDown,
             r1: PadAction::SpeedUp,
-            l2: PadAction::WallDown,
-            r2: PadAction::WallUp,
+            l2: PadAction::WallUp,
+            r2: PadAction::WallDown,
             l3: PadAction::FloorToggle,
             r3: PadAction::Zoom1x1,
             select: PadAction::SwitchSim,
@@ -224,6 +224,7 @@ impl InputQueue {
         }
     }
 
+    #[allow(dead_code)]
     pub fn tap_key(&self, vk: u32) {
         self.push(InputEvent::Key {
             vk,
@@ -278,6 +279,10 @@ pub struct SdlInputState {
     /// `false=Floor 1 (next press PageUp), true=Floor 2 (next press PageDown)`
     upper_floor: bool,
     bindings: PadBindings,
+    /// Timed deferred key events `(remaining_secs, event)` so tapped keys stay held
+    /// across multiple frames (~80 ms) and multi-key sequences (e.g. `F1` -> speed)
+    /// are never dropped in the same frame by `GetAsyncKeyState` / `PeekMessageA`.
+    pending_keys: Vec<(f32, InputEvent)>,
     pub zoom_1x1: bool,
     pub linear_filter: bool,
 }
@@ -418,6 +423,7 @@ impl SdlInputState {
             ui_mode: 0,
             upper_floor: false,
             bindings,
+            pending_keys: Vec::with_capacity(8),
             zoom_1x1: false,
             linear_filter,
         }
@@ -434,14 +440,35 @@ impl SdlInputState {
         }
     }
 
-    fn emit_game_speed(&self, queue: &InputQueue) {
+    /// Schedule a key tap with explicit press delay and hold duration so the game's
+    /// `PeekMessageA` and `GetAsyncKeyState` always observe the press across frames.
+    fn schedule_tap(&mut self, vk: u32, delay_secs: f32, hold_secs: f32, queue: &InputQueue) {
+        let down_ev = InputEvent::Key {
+            vk,
+            down: true,
+            repeat: false,
+        };
+        let up_ev = InputEvent::Key {
+            vk,
+            down: false,
+            repeat: false,
+        };
+        if delay_secs <= 0.0 {
+            queue.push(down_ev);
+        } else {
+            self.pending_keys.push((delay_secs, down_ev));
+        }
+        self.pending_keys.push((delay_secs + hold_secs, up_ev));
+    }
+
+    fn emit_game_speed(&mut self, delay_secs: f32, queue: &InputQueue) {
         let vk = match self.game_speed {
             0 => VK_P,
             1 => VK_1,
             2 => VK_2,
             _ => VK_3,
         };
-        queue.tap_key(vk);
+        self.schedule_tap(vk, delay_secs, 0.08, queue);
     }
 
     /// Execute a remappable `PadAction` (for both press/release hold actions and tap actions).
@@ -450,7 +477,7 @@ impl SdlInputState {
             PadAction::None => {}
             PadAction::RotateLeft => {
                 if is_tap {
-                    queue.tap_key(VK_OEM_COMMA);
+                    self.schedule_tap(VK_OEM_COMMA, 0.0, 0.08, queue);
                 } else {
                     queue.push(InputEvent::Key {
                         vk: VK_OEM_COMMA,
@@ -461,7 +488,7 @@ impl SdlInputState {
             }
             PadAction::RotateRight => {
                 if is_tap {
-                    queue.tap_key(VK_OEM_PERIOD);
+                    self.schedule_tap(VK_OEM_PERIOD, 0.0, 0.08, queue);
                 } else {
                     queue.push(InputEvent::Key {
                         vk: VK_OEM_PERIOD,
@@ -472,7 +499,7 @@ impl SdlInputState {
             }
             PadAction::ZoomIn => {
                 if is_tap {
-                    queue.tap_key(VK_OEM_PLUS);
+                    self.schedule_tap(VK_OEM_PLUS, 0.0, 0.08, queue);
                 } else {
                     queue.push(InputEvent::Key {
                         vk: VK_OEM_PLUS,
@@ -483,7 +510,7 @@ impl SdlInputState {
             }
             PadAction::ZoomOut => {
                 if is_tap {
-                    queue.tap_key(VK_OEM_MINUS);
+                    self.schedule_tap(VK_OEM_MINUS, 0.0, 0.08, queue);
                 } else {
                     queue.push(InputEvent::Key {
                         vk: VK_OEM_MINUS,
@@ -494,7 +521,7 @@ impl SdlInputState {
             }
             PadAction::WallDown => {
                 if is_tap {
-                    queue.tap_key(VK_END);
+                    self.schedule_tap(VK_END, 0.0, 0.08, queue);
                 } else {
                     queue.push(InputEvent::Key {
                         vk: VK_END,
@@ -505,7 +532,7 @@ impl SdlInputState {
             }
             PadAction::WallUp => {
                 if is_tap {
-                    queue.tap_key(VK_HOME);
+                    self.schedule_tap(VK_HOME, 0.0, 0.08, queue);
                 } else {
                     queue.push(InputEvent::Key {
                         vk: VK_HOME,
@@ -522,19 +549,19 @@ impl SdlInputState {
                     PadAction::BuildMode => {
                         if self.ui_mode == 2 {
                             self.ui_mode = 0;
-                            queue.tap_key(VK_F1);
+                            self.schedule_tap(VK_F1, 0.0, 0.08, queue);
                         } else {
                             self.ui_mode = 2;
-                            queue.tap_key(VK_F3);
+                            self.schedule_tap(VK_F3, 0.0, 0.08, queue);
                         }
                     }
                     PadAction::BuyMode => {
                         if self.ui_mode == 1 {
                             self.ui_mode = 0;
-                            queue.tap_key(VK_F1);
+                            self.schedule_tap(VK_F1, 0.0, 0.08, queue);
                         } else {
                             self.ui_mode = 1;
-                            queue.tap_key(VK_F2);
+                            self.schedule_tap(VK_F2, 0.0, 0.08, queue);
                         }
                     }
                     PadAction::ModeCycle => {
@@ -544,7 +571,7 @@ impl SdlInputState {
                             1 => VK_F2,
                             _ => VK_F3,
                         };
-                        queue.tap_key(vk);
+                        self.schedule_tap(vk, 0.0, 0.08, queue);
                     }
                     PadAction::SpeedDown => {
                         if self.game_speed > 0 {
@@ -552,43 +579,52 @@ impl SdlInputState {
                             if self.game_speed >= 1 {
                                 self.last_play_speed = self.game_speed;
                             }
-                            self.emit_game_speed(queue);
+                            self.emit_game_speed(0.0, queue);
                         }
                     }
                     PadAction::SpeedUp => {
                         if self.game_speed < 3 {
                             self.game_speed += 1;
                             self.last_play_speed = self.game_speed;
-                            self.emit_game_speed(queue);
+                            self.emit_game_speed(0.0, queue);
                         }
                     }
                     PadAction::FloorToggle => {
                         self.upper_floor = !self.upper_floor;
-                        queue.tap_key(if self.upper_floor { VK_PRIOR } else { VK_NEXT });
+                        let vk = if self.upper_floor { VK_PRIOR } else { VK_NEXT };
+                        self.schedule_tap(vk, 0.0, 0.08, queue);
                     }
                     PadAction::Zoom1x1 => {
                         self.zoom_1x1 = !self.zoom_1x1;
                     }
                     PadAction::SwitchSim => {
-                        queue.tap_key(VK_SPACE);
+                        self.schedule_tap(VK_SPACE, 0.0, 0.08, queue);
                     }
                     PadAction::PlayPause => {
                         if self.ui_mode != 0 {
                             self.ui_mode = 0;
-                            queue.tap_key(VK_F1);
+                            self.schedule_tap(VK_F1, 0.0, 0.08, queue);
                             self.game_speed = self.last_play_speed.clamp(1, 3);
-                            self.emit_game_speed(queue);
+                            // Wait 140 ms so the game finishes switching to Live Mode
+                            // before applying the speed hotkey.
+                            self.emit_game_speed(0.14, queue);
                         } else if self.game_speed == 0 {
+                            // Always send F1 first so clicking into F4/F5/Buy/Build
+                            // via mouse still returns cleanly to Live Mode before resuming.
+                            self.schedule_tap(VK_F1, 0.0, 0.08, queue);
                             self.game_speed = self.last_play_speed.clamp(1, 3);
-                            self.emit_game_speed(queue);
+                            self.emit_game_speed(0.14, queue);
                         } else {
+                            // Send F1 first so pressing Start from mouse-opened F4/F5
+                            // exits back to Live Mode instead of being ignored.
+                            self.schedule_tap(VK_F1, 0.0, 0.08, queue);
                             self.last_play_speed = self.game_speed;
                             self.game_speed = 0;
-                            queue.tap_key(VK_P);
+                            self.schedule_tap(VK_P, 0.14, 0.08, queue);
                         }
                     }
                     PadAction::Escape => {
-                        queue.tap_key(VK_ESCAPE);
+                        self.schedule_tap(VK_ESCAPE, 0.0, 0.08, queue);
                     }
                     _ => {}
                 }
@@ -808,6 +844,20 @@ impl SdlInputState {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+
+        // Deliver timed deferred key events (multi-frame hold & sequenced hotkeys).
+        if !self.pending_keys.is_empty() {
+            let mut i = 0;
+            while i < self.pending_keys.len() {
+                self.pending_keys[i].0 -= dt_secs;
+                if self.pending_keys[i].0 <= 0.0 {
+                    let (_, ev) = self.pending_keys.swap_remove(i);
+                    queue.push(ev);
+                } else {
+                    i += 1;
                 }
             }
         }

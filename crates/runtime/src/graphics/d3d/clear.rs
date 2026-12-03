@@ -3,7 +3,7 @@ use super::*;
 impl Graphics {
     pub(super) fn d3d_clear<M: GuestMemory>(
         &mut self,
-        p: &Process<M>,
+        p: &mut Process<M>,
         name: &str,
         a: &[u32],
     ) -> Result<u32> {
@@ -42,12 +42,14 @@ impl Graphics {
             view.rect[0] as f64 + view.rect[2] as f64,
             view.rect[1] as f64 + view.rect[3] as f64,
         ];
-        let rects = if a[1] == 0 {
-            vec![clip]
+        if a[1] == 0 {
+            self.with_d3d_target(p, id, None, |target| {
+                target.clear(clip, color, z, a[3]);
+            })?;
         } else {
             let mut bytes = vec![0; a[1] as usize * 16];
             p.read(a[2], &mut bytes)?;
-            bytes
+            let rects: Vec<[f64; 4]> = bytes
                 .as_chunks::<16>()
                 .0
                 .iter()
@@ -62,13 +64,13 @@ impl Graphics {
                         clip[3].min(r[3]),
                     ]
                 })
-                .collect()
-        };
-        self.with_d3d_target(p, id, |target| {
-            for rect in rects {
-                target.clear(rect, color, z, a[3]);
-            }
-        })?;
+                .collect();
+            self.with_d3d_target(p, id, None, |target| {
+                for rect in rects {
+                    target.clear(rect, color, z, a[3]);
+                }
+            })?;
+        }
         Ok(0)
     }
 }

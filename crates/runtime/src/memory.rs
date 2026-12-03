@@ -36,6 +36,27 @@ pub trait GuestMemory {
     fn fill(&mut self, address: u32, size: u32, value: u8) -> Result<()>;
     fn copy(&mut self, destination: u32, source: u32, size: u32) -> Result<()>;
 
+    /// Optional zero-copy slice access for contiguous native guest memory.
+    fn slice(&self, _address: u32, _len: usize) -> Option<&[u8]> {
+        None
+    }
+
+    /// Optional zero-copy mutable slice access for contiguous native guest memory.
+    fn slice_mut(&mut self, _address: u32, _len: usize) -> Option<&mut [u8]> {
+        None
+    }
+
+    /// Optional zero-copy access to two non-overlapping mutable guest slices.
+    fn slices_mut_pair(
+        &mut self,
+        _a_addr: u32,
+        _a_len: usize,
+        _b_addr: u32,
+        _b_len: usize,
+    ) -> Option<(&mut [u8], &mut [u8])> {
+        None
+    }
+
     /// This operation cannot suspend. It is atomic only within one execution worker.
     /// Always write, including a failed comparison, so backing write errors are retained.
     fn update_u32(&mut self, address: u32, operation: U32Update) -> Result<u32> {

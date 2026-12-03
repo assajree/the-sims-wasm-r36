@@ -40,6 +40,8 @@ pub(super) struct State {
     lights: BTreeMap<u32, Light>,
     textures: BTreeMap<u32, u32>,
     next_material: u32,
+    #[serde(skip)]
+    scratch: draw::DrawScratch,
 }
 
 #[cfg(test)]

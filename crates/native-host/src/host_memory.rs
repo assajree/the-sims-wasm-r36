@@ -269,6 +269,44 @@ impl GuestMemory for HostMemory {
         }
         Ok(())
     }
+
+    fn slice(&self, address: u32, len: usize) -> Option<&[u8]> {
+        let start = self.shared.check_range(address, len).ok()?;
+        unsafe { Some(std::slice::from_raw_parts(self.shared.as_ptr().add(start), len)) }
+    }
+
+    fn slice_mut(&mut self, address: u32, len: usize) -> Option<&mut [u8]> {
+        let start = self.shared.check_range(address, len).ok()?;
+        unsafe {
+            Some(std::slice::from_raw_parts_mut(
+                self.shared.as_ptr().add(start),
+                len,
+            ))
+        }
+    }
+
+    fn slices_mut_pair(
+        &mut self,
+        a_addr: u32,
+        a_len: usize,
+        b_addr: u32,
+        b_len: usize,
+    ) -> Option<(&mut [u8], &mut [u8])> {
+        let a_start = self.shared.check_range(a_addr, a_len).ok()?;
+        let b_start = self.shared.check_range(b_addr, b_len).ok()?;
+        let a_end = a_start.checked_add(a_len)?;
+        let b_end = b_start.checked_add(b_len)?;
+        if a_end > b_start && b_end > a_start {
+            return None;
+        }
+        unsafe {
+            let base = self.shared.as_ptr();
+            Some((
+                std::slice::from_raw_parts_mut(base.add(a_start), a_len),
+                std::slice::from_raw_parts_mut(base.add(b_start), b_len),
+            ))
+        }
+    }
 }
 
 /// Wasmtime `MemoryCreator` that binds every guest thread's `env.memory`

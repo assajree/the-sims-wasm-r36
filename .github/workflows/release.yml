@@ -32,6 +32,7 @@ jobs:
             gcc-aarch64-linux-gnu \
             libc6-dev-arm64-cross \
             binutils-aarch64-linux-gnu \
+            fonts-noto-core \
             zip
 
       - name: Setup Rust (stable + aarch64-unknown-linux-gnu)
@@ -71,17 +72,30 @@ jobs:
           TAG="${{ inputs.tag || github.ref_name }}"
           STAGE="release-stage"
           rm -rf "$STAGE"
-          mkdir -p "$STAGE/images" "$STAGE/sims"
+          mkdir -p "$STAGE/images" "$STAGE/sims/fonts"
 
           cp ports/sims.sh "$STAGE/sims.sh"
           sed -i 's/\r$//' "$STAGE/sims.sh"
           chmod 755 "$STAGE/sims.sh"
 
+          cp ports/Sims_Config.sh "$STAGE/Sims_Config.sh"
+          sed -i 's/\r$//' "$STAGE/Sims_Config.sh"
+          chmod 755 "$STAGE/Sims_Config.sh"
+
           cp ports/images/sims-thumb.png "$STAGE/images/sims-thumb.png"
+          cp ports/images/Sims_Config-thumb.png "$STAGE/images/Sims_Config-thumb.png"
           cp ports/sims/sims.cfg "$STAGE/sims/sims.cfg"
           cp crates/native-host/target/aarch64-unknown-linux-gnu/release/sims-native-host \
              "$STAGE/sims/sims-r36h.aarch64"
           chmod 755 "$STAGE/sims/sims-r36h.aarch64"
+
+          # Bundle OFL Thai TTF fonts for native CP874 / DrawTextA Thai support
+          for f in NotoLoopedThai-Regular.ttf NotoLoopedThai-Bold.ttf NotoSansThai-Regular.ttf NotoSansThai-Bold.ttf; do
+            FOUND="$(find /usr/share/fonts -name "$f" -print -quit 2>/dev/null || true)"
+            if [ -n "$FOUND" ]; then
+              cp "$FOUND" "$STAGE/sims/fonts/$f"
+            fi
+          done
 
           cat > "$STAGE/README_INSTALL.txt" <<'EOF'
           The Sims 1: The Complete Collection - R36H / R36S Native ARM64 Port

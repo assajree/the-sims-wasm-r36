@@ -8,13 +8,15 @@
 use crate::audio::{AudioRingBuffer, AUDIO_BLOCK_FRAMES};
 use crate::display::{HostFrame, SdlGlesDisplay};
 use crate::input::{InputQueue, SdlInputState};
+use crate::thai_font::ThaiTextRenderer;
 use sims_runtime::audio::StereoBlock;
+use sims_runtime::{DrawTextRequest, TextRenderer};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const PHRASES: &[&str] = &[
+const PHRASES_EN: &[&str] = &[
     "Reticulating Splines",
     "Composing Melodic Euphony",
     "Generating Magic Beans",
@@ -27,6 +29,20 @@ const PHRASES: &[&str] = &[
     "Balancing Domestic Karma",
     "Warming Up SimAntics Engine",
     "Preparing Neighborhood...",
+];
+
+const PHRASES_TH: &[&str] = &[
+    "กำลังแต่งเสียงประสานไพเราะ",
+    "กำลังคำนวณมูลค่าของครอบครัว",
+    "กำลังเพาะเมล็ดถั่ววิเศษ",
+    "กำลังปรับสมดุลความสัมพันธ์ทางสังคม",
+    "กำลังปรับเทียบตารางบุคลิกภาพ",
+    "กำลังขัดเงาลูกแก้วพยากรณ์",
+    "กำลังต้มซุปเห็ดพิษสูตรลับ",
+    "กำลังจัดเรียงแผนภูมิดวงดาว",
+    "กำลังสกัดแก่นแท้แห่งซิโมลีน",
+    "กำลังปรับสมดุลกรรมภายในบ้าน",
+    "กำลังเตรียมละแวกเพื่อนบ้าน...",
 ];
 
 struct WavLoop {
@@ -299,57 +315,177 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
         'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '*' => [0x00, 0x15, 0x0E, 0x1F, 0x0E, 0x15, 0x00],
         '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
         ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
         _ => [0x00; 7],
     }
 }
 
-fn draw_text_rgb565(
-    buf: &mut [u8],
-    x0: usize,
-    y0: usize,
-    text: &str,
-    scale: usize,
-    color: u16,
-    shadow: u16,
-) {
+struct AlphaStrip {
+    width: usize,
+    height: usize,
+    alpha: Vec<u8>,
+}
+
+fn render_bitmap_strip(text: &str, scale: usize) -> AlphaStrip {
     let adv = 6 * scale;
-    let color_b = color.to_le_bytes();
-    let shadow_b = shadow.to_le_bytes();
+    let width = text.chars().count() * adv;
+    let height = 7 * scale;
+    let mut alpha = vec![0u8; width * height];
     for (ci, ch) in text.chars().enumerate() {
         let g = glyph_5x7(ch);
-        let gx = x0 + ci * adv;
+        let gx = ci * adv;
         for (row, &bits) in g.iter().enumerate() {
             for col in 0..5 {
                 if (bits & (1 << (4 - col))) == 0 {
                     continue;
                 }
                 for dy in 0..scale {
+                    let py = row * scale + dy;
                     for dx in 0..scale {
-                        // Drop shadow (+1, +1)
-                        let sx = gx + col * scale + dx + 1;
-                        let sy = y0 + row * scale + dy + 1;
-                        if sx < 800 && sy < 600 {
-                            let off = (sy * 800 + sx) * 2;
-                            buf[off] = shadow_b[0];
-                            buf[off + 1] = shadow_b[1];
-                        }
                         let px = gx + col * scale + dx;
-                        let py = y0 + row * scale + dy;
-                        if px < 800 && py < 600 {
-                            let off = (py * 800 + px) * 2;
-                            buf[off] = color_b[0];
-                            buf[off + 1] = color_b[1];
+                        if px < width && py < height {
+                            alpha[py * width + px] = 255;
                         }
                     }
                 }
             }
         }
     }
+    AlphaStrip {
+        width,
+        height,
+        alpha,
+    }
 }
 
-/// Display the nostalgic Makin' Magic splash screen + `loadloop.wav` music + cycling captions
+fn render_ttf_strip(
+    renderer: &ThaiTextRenderer,
+    text: &str,
+    font_px: i32,
+    bold: bool,
+    pad_right: usize,
+) -> AlphaStrip {
+    let out = renderer.draw_text(&DrawTextRequest {
+        text,
+        font_face: "Noto Looped Thai",
+        font_height: -font_px,
+        font_weight: if bold { 700 } else { 400 },
+        font_italic: false,
+        font_charset: 222,
+        rect: [0, 0, 16384, font_px * 2],
+        flags: 0x0020, // DT_SINGLELINE
+        calc_only: false,
+    });
+    let bw = out.buf_width as usize;
+    let bh = out.buf_height as usize;
+    if bw == 0 || bh == 0 || out.alpha.len() < bw * bh {
+        return AlphaStrip {
+            width: 0,
+            height: 0,
+            alpha: Vec::new(),
+        };
+    }
+    if pad_right == 0 {
+        return AlphaStrip {
+            width: bw,
+            height: bh,
+            alpha: out.alpha,
+        };
+    }
+    let total_w = bw + pad_right;
+    let mut padded = vec![0u8; total_w * bh];
+    for y in 0..bh {
+        padded[y * total_w..y * total_w + bw].copy_from_slice(&out.alpha[y * bw..(y + 1) * bw]);
+    }
+    AlphaStrip {
+        width: total_w,
+        height: bh,
+        alpha: padded,
+    }
+}
+
+#[inline(always)]
+fn blend_rgb565_pixel(buf: &mut [u8], px: usize, py: usize, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0 || px >= 800 || py >= 600 {
+        return;
+    }
+    let off = (py * 800 + px) * 2;
+    if a == 255 {
+        let c = rgb888_to_565(r, g, b).to_le_bytes();
+        buf[off] = c[0];
+        buf[off + 1] = c[1];
+        return;
+    }
+    let bg = u16::from_le_bytes([buf[off], buf[off + 1]]);
+    let bg_r = (((bg >> 11) & 31) * 255 + 15) / 31;
+    let bg_g = (((bg >> 5) & 63) * 255 + 31) / 63;
+    let bg_b = ((bg & 31) * 255 + 15) / 31;
+    let au = u16::from(a);
+    let inv = 255 - au;
+    let out_r = ((u16::from(r) * au + bg_r * inv + 128) >> 8) as u8;
+    let out_g = ((u16::from(g) * au + bg_g * inv + 128) >> 8) as u8;
+    let out_b = ((u16::from(b) * au + bg_b * inv + 128) >> 8) as u8;
+    let c = rgb888_to_565(out_r, out_g, out_b).to_le_bytes();
+    buf[off] = c[0];
+    buf[off + 1] = c[1];
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_strip_window(
+    buf: &mut [u8],
+    strip: &AlphaStrip,
+    scroll_x: i32,
+    win_x0: usize,
+    win_x1: usize,
+    dst_y0: usize,
+    fg: (u8, u8, u8),
+    shadow: (u8, u8, u8),
+    fade_edge: usize,
+    wrap: bool,
+) {
+    if strip.width == 0 || strip.height == 0 || win_x0 >= win_x1 {
+        return;
+    }
+    let sw = strip.width as i32;
+    for sy in 0..strip.height {
+        let dy = dst_y0 + sy;
+        if dy >= 599 {
+            break;
+        }
+        let row_off = sy * strip.width;
+        for dx in win_x0..win_x1 {
+            let mut sx = (dx as i32 - win_x0 as i32) + scroll_x;
+            if wrap {
+                sx = sx.rem_euclid(sw);
+            } else if sx < 0 || sx >= sw {
+                continue;
+            }
+            let a = strip.alpha[row_off + sx as usize];
+            if a == 0 {
+                continue;
+            }
+            let mut eff_a = u32::from(a);
+            if fade_edge > 0 {
+                let dl = dx - win_x0;
+                let dr = win_x1 - 1 - dx;
+                let dmin = dl.min(dr);
+                if dmin < fade_edge {
+                    eff_a = eff_a * dmin as u32 / fade_edge as u32;
+                }
+            }
+            let ea = eff_a as u8;
+            if ea == 0 {
+                continue;
+            }
+            blend_rgb565_pixel(buf, dx + 1, dy + 1, shadow.0, shadow.1, shadow.2, ea);
+            blend_rgb565_pixel(buf, dx, dy, fg.0, fg.1, fg.2, ea);
+        }
+    }
+}
+
+/// Display the nostalgic Makin' Magic splash screen + `loadloop.wav` music + smooth marquee
 /// for `seconds` seconds, or until the user presses `Start` (returns `true` if user requested quit).
 #[allow(clippy::too_many_arguments)]
 pub fn run_nostalgic_splash(
@@ -359,6 +495,7 @@ pub fn run_nostalgic_splash(
     audio_ring: Option<&AudioRingBuffer>,
     game_dir: &Path,
     save_dir: &Path,
+    font_dir: Option<&Path>,
     lang: &str,
     seconds: u64,
 ) -> bool {
@@ -368,6 +505,27 @@ pub fn run_nostalgic_splash(
     let Some(base_pixels) = load_splash_rgb565(game_dir, save_dir, lang) else {
         println!("[splash] no 800x600 splash artwork found; skipping nostalgic splash");
         return false;
+    };
+
+    let is_thai = lang.eq_ignore_ascii_case("thai");
+    let thai_renderer = if is_thai {
+        ThaiTextRenderer::load(font_dir, 0)
+    } else {
+        None
+    };
+
+    let (marquee_strip, hint_strip) = if let Some(ref tr) = thai_renderer {
+        let joined = format!("{}     •", PHRASES_TH.join("     •     "));
+        (
+            render_ttf_strip(tr, &joined, 22, false, 56),
+            render_ttf_strip(tr, "กดปุ่ม สตาร์ท เพื่อข้าม", 15, false, 0),
+        )
+    } else {
+        let joined = format!("{}     *     ", PHRASES_EN.join("     *     "));
+        (
+            render_bitmap_strip(&joined, 2),
+            render_bitmap_strip("[START] Skip", 1),
+        )
     };
 
     let mut wav = WavLoop::load(game_dir);
@@ -385,7 +543,11 @@ pub fn run_nostalgic_splash(
 
     let total_dur = Duration::from_secs(seconds);
     let t0 = Instant::now();
-    let mut last_phrase_idx: Option<usize> = None;
+    let band_y0 = 532usize;
+    let band_byte_start = band_y0 * 800 * 2;
+    let marquee_y = if thai_renderer.is_some() { 540 } else { 548 };
+    let hint_y = if thai_renderer.is_some() { 574 } else { 580 };
+    let hint_x = 788usize.saturating_sub(hint_strip.width);
 
     println!("[splash] showing nostalgic splash for {seconds}s (press Start to skip)");
 
@@ -426,39 +588,39 @@ pub fn run_nostalgic_splash(
             }
         }
 
-        // Update cycling caption every 2.5 seconds.
-        let phrase_idx = ((elapsed.as_secs_f64() / 2.5) as usize) % PHRASES.len();
-        if last_phrase_idx != Some(phrase_idx) {
-            last_phrase_idx = Some(phrase_idx);
-            frame.pixels.copy_from_slice(&base_pixels);
-            let phrase = PHRASES[phrase_idx];
-            let scale = 2usize;
-            let text_w = phrase.len() * 6 * scale;
-            let x = (800usize.saturating_sub(text_w)) / 2;
-            draw_text_rgb565(
-                &mut frame.pixels,
-                x,
-                548,
-                phrase,
-                scale,
-                rgb888_to_565(255, 255, 255),
-                rgb888_to_565(12, 16, 48),
-            );
-            // Subtle bottom-right skip hint
-            let hint = "[START] Skip";
-            let hw = hint.len() * 6;
-            draw_text_rgb565(
-                &mut frame.pixels,
-                788 - hw,
-                580,
-                hint,
-                1,
-                rgb888_to_565(180, 195, 230),
-                rgb888_to_565(10, 14, 40),
-            );
-            frame.seq += 1;
-        }
+        // Restore only the bottom marquee band (y = 532..600) instead of all 960 KiB.
+        frame.pixels[band_byte_start..].copy_from_slice(&base_pixels[band_byte_start..]);
 
+        // Smooth right-to-left scrolling marquee (~110 px/s) starting from right edge.
+        let scroll_x = (elapsed.as_secs_f64() * 110.0) as i32 - 680;
+        blit_strip_window(
+            &mut frame.pixels,
+            &marquee_strip,
+            scroll_x,
+            24,
+            776,
+            marquee_y,
+            (255, 255, 255),
+            (12, 16, 48),
+            24,
+            true,
+        );
+
+        // Subtle bottom-right skip hint.
+        blit_strip_window(
+            &mut frame.pixels,
+            &hint_strip,
+            0,
+            hint_x,
+            792,
+            hint_y,
+            (185, 200, 235),
+            (10, 14, 40),
+            0,
+            false,
+        );
+
+        frame.seq += 1;
         disp.present(&frame, [0.0, 0.0, 1.0, 1.0], None);
         thread::sleep(Duration::from_millis(25));
     }

@@ -451,6 +451,7 @@ fn main() -> Result<()> {
                 audio_ring_opt.as_deref(),
                 &args.game_dir,
                 &args.save_dir,
+                args.font_dir.as_deref(),
                 &args.lang,
                 args.splash_seconds,
             );

@@ -181,7 +181,15 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
     * **Opt-in Lazy `Surface_Unlock` Readback (`kernel.set_lazy_unlock(true)` + `host_pixels_current`)**: Reduced `ddraw.dll!Surface_Unlock` from **`11,362.8 ms`** (`30,968` calls) → **`97.8 ms`** (`30,014` calls, **`116×` faster / `-99.1%`**), lifting in-lot Pause FPS from `10–12` → **`16–18 FPS`**. Default remains `false` so all `218 + 19` upstream `sims-runtime` tests pass untouched.
     * **Whole-Function ARM64 NEON Kernel `op = 7` (`0x498830`)**: Replaced the entire `0x498830` RGB565 alpha compositor (previously **`25.29%`** of warm-boot in-lot guest CPU across `0x498ab6`/`0x4988c6`/`0x4989dc`/`0x498ad6`/`0x49890f`/`0x498b2c`) with a single native host entry using ARM64 NEON 16-pixel `vmaxvq_u8` transparent-skip and `vminvq_u8` + `vst1q_u8`×2 32-byte opaque copy. Eliminated `0x498830` completely from Top 25 Hot Guest VAs (`0.00%`) with bit-exact rendering.
     * **Camera Pan Auto-Repeat (`input.rs`)**: Added 20 Hz (`50 ms`) `WM_KEYDOWN` (`repeat: true`) auto-repeat while Right Analog Stick is held, fixing single-step camera pan stoppage.
-    * **Remaining Top Runtime Bottlenecks (M3.7 Targets, 329s warm-boot gameplay profile)**:
-      1. `ddraw.dll!D3DDevice_DrawIndexedPrimitive`: **`15,391.4 ms`** (`18,450` calls — per-call `Vec` allocations + scalar software rasterizer).
-      2. `ddraw.dll!Surface_Blt`: **`7,707.8 ms`** (`46,345` calls — includes `960 KiB` `sync_surface_from_guest` readbacks).
-      3. `ddraw.dll!Surface_Lock`: **`7,207.4 ms`** (`30,015` calls — `960 KiB` host→guest writeback after `Surface_Blt`/`D3D` invalidates `guest_pixels_current`).
+    * **M3.7 Empirical Results (Verified 2026-12-03 on Physical R36H, 1,085.39s / 18-min live gameplay profile)**:
+      * **Zero-Copy Direct Guest-RAM Blit/D3D (`GuestMemory::{slice,slice_mut,slices_mut_pair}`)**: Eliminated `960 KiB` `Surface_Lock` ↔ `Surface_Blt`/`D3D` ping-pong when `lazy_unlock == true`:
+        * `ddraw.dll!Surface_Lock`: `0.240 ms/call` → **`0.0061 ms/call`** (`5,375.5 ms` / `885,403` calls — **`39.5×` faster / `-97.5%`**).
+        * `ddraw.dll!Surface_Unlock`: `0.0033 ms/call` → **`0.0017 ms/call`** (`1,549.5 ms` / `885,399` calls — **`1.9×` faster**).
+        * `ddraw.dll!Surface_Blt`: `0.166 ms/call` → **`0.105 ms/call`** (`18,353.7 ms` / `175,256` calls — **`1.58×` faster / `-37%`**).
+      * **Zero-Alloc D3D Scratch (`#[serde(skip)] DrawScratch`) & 16-bit RGB565 Span Rasterizer (`d3d/{mod,draw,clear,raster,texture}.rs`)**:
+        * `ddraw.dll!D3DDevice_DrawIndexedPrimitive`: `0.834 ms/call` → **`0.682 ms/call`** (`9,607.2 ms` / `14,079` calls — **`1.22×` faster / `-18%`**), skipping 1.92 MiB `f32` depth writes/clears when native 16-bit depth is attached.
+      * **Verified Live R36H Gameplay & Memory**: Pause in Lot (at mailbox) peaked at **`30 FPS`** (up from `16–18 FPS`), open-area camera pan **`4–8 FPS`** (up from `2 FPS`), furnished house pan **`2 FPS`**, auto-refresh `warmboot_v1.snap` after house save in **`2.11s`**, RSS **`405.4 MiB`** (`0 MB` swap). All `218 + 19` upstream `sims-runtime` tests pass untouched.
+      * **Remaining Top Bottlenecks (M3.8 Targets — Native Runtime is now <3.1% of wall time; Guest CPU dominates house-pan)**:
+        1. `0x005b8dc7`: **`17.74%`** (`20,372` samples — `0x5b8dba` string hash loop).
+        2. `0x00606xxx` – `0x00609xxx` cluster (`0x606784`, `0x6066a6`, `0x60666f`, `0x609589`, `0x606501`, `0x6068cd`, `0x6067e7`, `0x6094eb`, `0x60ab03`, `0x609529`, `0x609342`): **`~26.3%`** combined guest CPU during furnished-house scrolling.
+        3. `kernel32.dll!EnterCriticalSection` (`1,220,753` calls, `10,467.4 ms` exec / `4,597.8 ms` wait).

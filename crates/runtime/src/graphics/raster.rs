@@ -58,6 +58,13 @@ pub(super) fn rectangle<M: GuestMemory>(
         bottom: word(12),
     })
 }
+#[derive(Clone, Copy)]
+struct SliceMeta {
+    pitch: u32,
+    bytes: usize,
+    format: format::Format,
+}
+
 impl Graphics {
     pub(super) fn blit<M: GuestMemory>(
         &mut self,
@@ -68,14 +75,16 @@ impl Graphics {
         let fast = name == "Surface_BltFast";
         let strict = name != "Surface_BltBatch";
         let source_id = if fast { a[3] } else { a[2] };
-        self.sync_surface_from_guest(p, a[0])?;
-        if source_id != 0 && source_id != a[0] {
-            self.sync_surface_from_guest(p, source_id)?;
+        if !self.lazy_unlock {
+            self.sync_surface_from_guest(p, a[0])?;
+            if source_id != 0 && source_id != a[0] {
+                self.sync_surface_from_guest(p, source_id)?;
+            }
         }
         let dest = &self.surfaces[&a[0]];
-        let source = self.surfaces.get(&source_id).cloned();
+        let source_ref = self.surfaces.get(&source_id);
         let (dr, sr, flags, fx) = if fast {
-            let Some(source) = &source else {
+            let Some(source) = source_ref else {
                 return Ok(INVALID);
             };
             let sr = rectangle(p, a[4], source.width, source.height)?;
@@ -116,7 +125,7 @@ impl Graphics {
             }
             (dr, sr, a[4], a[5])
         };
-        let flags = match blit_flags::validate(p, dest, source.as_ref(), flags, fx)? {
+        let flags = match blit_flags::validate(p, dest, source_ref, flags, fx)? {
             Ok(flags) => flags,
             Err(error) => return Ok(if fast { 0 } else { error }),
         };
@@ -127,7 +136,7 @@ impl Graphics {
             0
         };
         let source_key = if flags & 0x8000 != 0 {
-            source.as_ref().and_then(|s| s.source_key.map(|key| key.0))
+            source_ref.and_then(|s| s.source_key.map(|key| key.0))
         } else if flags & 0x10000 != 0 && fx != 0 {
             Some(read_u32(p, fx.checked_add(92).ok_or(Error::InvalidRange)?)?)
         } else {
@@ -138,21 +147,104 @@ impl Graphics {
         } else {
             None
         };
-        let palette = source
-            .as_ref()
+        let palette = source_ref
+            .filter(|s| s.format.bits == 8)
             .and_then(|s| self.palettes.get(&s.palette))
             .map(|p| p.entries);
         let dr = dr.clipped(dest);
         let sr = if fill {
             dr
         } else {
-            sr.clipped(source.as_ref().unwrap())
+            sr.clipped(source_ref.unwrap())
         };
         let width = dr.width().min(sr.width());
         let height = dr.height().min(sr.height());
         if width == 0 || height == 0 {
             return Ok(0);
         }
+
+        if self.lazy_unlock && (fill || source_id != a[0]) {
+            let dest_meta = SliceMeta {
+                pitch: dest.pitch,
+                bytes: dest.format.bytes() as usize,
+                format: dest.format,
+            };
+            let dest_guest = dest.guest_pixels;
+            let dest_len = dest.pixels.len();
+            let dest_in_guest = !dest.primary && dest_guest != 0 && !dest.host_pixels_current;
+            if fill {
+                if dest_in_guest {
+                    if let Some(dst_slice) = p.slice_mut(dest_guest, dest_len) {
+                        fill_slices(dst_slice, dest_meta, dr, (width, height), color);
+                        return Ok(0);
+                    }
+                }
+            } else if let Some(src) = source_ref {
+                let src_meta = SliceMeta {
+                    pitch: src.pitch,
+                    bytes: src.format.bytes() as usize,
+                    format: src.format,
+                };
+                let src_guest = src.guest_pixels;
+                let src_len = src.pixels.len();
+                let src_in_guest = src_guest != 0 && !src.host_pixels_current;
+                if dest_in_guest && !src_in_guest {
+                    if let Some(dst_slice) = p.slice_mut(dest_guest, dest_len) {
+                        blit_slices(
+                            dst_slice,
+                            dest_meta,
+                            &src.pixels,
+                            src_meta,
+                            (dr, sr),
+                            (width, height),
+                            (source_key, destination_key),
+                            palette.as_ref(),
+                        );
+                        return Ok(0);
+                    }
+                } else if dest_in_guest && src_in_guest {
+                    if let Some((dst_slice, src_slice)) =
+                        p.slices_mut_pair(dest_guest, dest_len, src_guest, src_len)
+                    {
+                        blit_slices(
+                            dst_slice,
+                            dest_meta,
+                            src_slice,
+                            src_meta,
+                            (dr, sr),
+                            (width, height),
+                            (source_key, destination_key),
+                            palette.as_ref(),
+                        );
+                        return Ok(0);
+                    }
+                } else if !dest_in_guest && src_in_guest {
+                    if let Some(src_slice) = p.slice(src_guest, src_len) {
+                        let dest_mut = self.surfaces.get_mut(&a[0]).unwrap();
+                        let dst_slice = dest_mut.pixels_mut();
+                        blit_slices(
+                            dst_slice,
+                            dest_meta,
+                            src_slice,
+                            src_meta,
+                            (dr, sr),
+                            (width, height),
+                            (source_key, destination_key),
+                            palette.as_ref(),
+                        );
+                        return Ok(0);
+                    }
+                }
+            }
+        }
+
+        if self.lazy_unlock {
+            self.sync_surface_from_guest(p, a[0])?;
+            if source_id != 0 && source_id != a[0] {
+                self.sync_surface_from_guest(p, source_id)?;
+            }
+        }
+        let source = self.surfaces.get(&source_id).cloned();
         let dest = self.surfaces.get_mut(&a[0]).unwrap();
         copy_pixels(
             dest,
@@ -223,56 +315,93 @@ fn copy_pixels(
             return;
         }
     }
-    let bytes = dest.format.bytes() as usize;
-    let pitch = dest.pitch;
+    let dest_meta = SliceMeta {
+        pitch: dest.pitch,
+        bytes: dest.format.bytes() as usize,
+        format: dest.format,
+    };
     let pixels = dest.pixels_mut();
     if let Some(color) = fill {
-        // Every row contains the same packed color. Build it once, then use
-        // bulk copies without touching the surrounding pixels or row padding.
-        // Fill operations intentionally ignore color keys, as in the scalar path.
-        let start = dr.top as usize * pitch as usize + dr.left as usize * bytes;
-        let len = width as usize * bytes;
-        let first = &mut pixels[start..start + len];
-        let color = color.to_le_bytes();
-        match bytes {
-            1 => first.fill(color[0]),
-            2 => first.as_chunks_mut::<2>().0.fill([color[0], color[1]]),
-            3 => first
-                .as_chunks_mut::<3>()
-                .0
-                .fill([color[0], color[1], color[2]]),
-            4 => first.as_chunks_mut::<4>().0.fill(color),
-            _ => unreachable!("surface format must contain one to four bytes"),
-        }
-        for y in 1..height as usize {
-            pixels.copy_within(start..start + len, start + y * pitch as usize);
-        }
+        fill_slices(pixels, dest_meta, dr, (width, height), color);
         return;
     }
-    // Most game blits copy packed pixels without format conversion. Keep row
-    // addressing and format dispatch outside the pixel loop. The source Rc is
-    // still a snapshot, including when a surface is blitted onto itself.
     let source = source.unwrap();
-    if source.format.bytes() as usize == bytes
-        && (bytes == 2 || source_key.is_none() && destination_key.is_none())
-    {
+    let src_meta = SliceMeta {
+        pitch: source.pitch,
+        bytes: source.format.bytes() as usize,
+        format: source.format,
+    };
+    blit_slices(
+        pixels,
+        dest_meta,
+        &source.pixels,
+        src_meta,
+        (dr, sr),
+        (width, height),
+        (source_key, destination_key),
+        palette,
+    );
+}
+
+fn fill_slices(
+    pixels: &mut [u8],
+    dest: SliceMeta,
+    dr: Rect,
+    (width, height): (u32, u32),
+    color: u32,
+) {
+    let bytes = dest.bytes;
+    let pitch = dest.pitch as usize;
+    let start = dr.top as usize * pitch + dr.left as usize * bytes;
+    let len = width as usize * bytes;
+    let first = &mut pixels[start..start + len];
+    let color = color.to_le_bytes();
+    match bytes {
+        1 => first.fill(color[0]),
+        2 => first.as_chunks_mut::<2>().0.fill([color[0], color[1]]),
+        3 => first
+            .as_chunks_mut::<3>()
+            .0
+            .fill([color[0], color[1], color[2]]),
+        4 => first.as_chunks_mut::<4>().0.fill(color),
+        _ => unreachable!("surface format must contain one to four bytes"),
+    }
+    for y in 1..height as usize {
+        pixels.copy_within(start..start + len, start + y * pitch);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_slices(
+    pixels: &mut [u8],
+    dest: SliceMeta,
+    src_pixels: &[u8],
+    source: SliceMeta,
+    (dr, sr): (Rect, Rect),
+    (width, height): (u32, u32),
+    (source_key, destination_key): (Option<u32>, Option<u32>),
+    palette: Option<&[[u8; 4]; 256]>,
+) {
+    let bytes = dest.bytes;
+    let pitch = dest.pitch;
+    if source.bytes == bytes && (bytes == 2 || source_key.is_none() && destination_key.is_none()) {
         for y in 0..height {
             let dst = (dr.top as usize + y as usize) * pitch as usize + dr.left as usize * bytes;
             let src =
                 (sr.top as usize + y as usize) * source.pitch as usize + sr.left as usize * bytes;
             let len = width as usize * bytes;
             let destination = &mut pixels[dst..dst + len];
-            let source = &source.pixels[src..src + len];
+            let source_row = &src_pixels[src..src + len];
             if source_key.is_none() && destination_key.is_none() {
-                destination.copy_from_slice(source);
+                destination.copy_from_slice(source_row);
             } else if let (Some(skey), None) = (source_key, destination_key) {
-                blit_16_src_key(destination, source, skey);
+                blit_16_src_key(destination, source_row, skey);
             } else {
                 for (dst, src) in destination
                     .as_chunks_mut::<2>()
                     .0
                     .iter_mut()
-                    .zip(source.as_chunks::<2>().0)
+                    .zip(source_row.as_chunks::<2>().0)
                 {
                     let value = u32::from(u16::from_le_bytes([src[0], src[1]]));
                     if source_key == Some(value)
@@ -288,6 +417,7 @@ fn copy_pixels(
         }
         return;
     }
+    let src_bytes = source.bytes;
     for y in 0..height {
         for x in 0..width {
             let offset =
@@ -301,7 +431,12 @@ fn copy_pixels(
             }) {
                 continue;
             }
-            let value = format::read_pixel(source, sr.left as u32 + x, sr.top as u32 + y);
+            let src_off = ((sr.top as u32 + y) * source.pitch
+                + (sr.left as u32 + x) * src_bytes as u32) as usize;
+            let value = src_pixels[src_off..src_off + src_bytes]
+                .iter()
+                .enumerate()
+                .fold(0, |acc, (i, &byte)| acc | u32::from(byte) << (i * 8));
             if source_key == Some(value) {
                 continue;
             }
