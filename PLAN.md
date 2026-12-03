@@ -79,7 +79,7 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 
 ---
 
-## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels — 🚧 IN PROGRESS (M3.1–M3.8 Deployed; M3.9 Next)
+## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels — ✅ COMPLETE (M3.1–M3.9 Deployed; Flat Long Tail Remaining)
 
 * [x] Profile CPU hot functions on physical R36H (`--profile-boot` in Neighborhood 1 and live 162s Residential Lot gameplay).
 * [x] *(Already done in Phase 1)* `.cwasm` compiled with `OptLevel::Speed` (`-O2`) + `generate_address_map(false)`; **do not** switch to `-Os`.
@@ -109,10 +109,11 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
   1. **Mid-Function Block-Jump Native Kernels (`kernels.rs`, `native-host/src/kernels.rs`)**: Added `Kernel::Rle8Blit` (`op = 8`, `0x606395` / `0x6064b8→0x6068ff`, span-clipped 64-bit run fills + L1 RGB565 palette cache) and `Kernel::BitmapFont` (`op = 9`, `0x60a98a` / `0x60aad3→0x60ab6c`, direct 1bpp row blit eliminating per-pixel `0x6094eb`/`0x609342`/`0x609589` calls: `~9% → 0.00%`).
   2. **Whole-Function Inline Wasm `0x5b8dba` (`hash.rs`, `opcodes.rs`)**: Replaced `0x5b8dc7` per-byte budget-draining span with inline `Op::I32_LOAD8_S` local loop (`17.74% → 0.00%`).
   3. **Bincode-Safe `EnterCriticalSection`/`LeaveCriticalSection` Fast-Path (`synchronization.rs`, `scheduler.rs`)**: Added `try_enter_critical_section_fast`/`try_leave_critical_section_fast` inline alongside `Interlocked*` (`1.22M → 106` contended calls). Lifted live R36H FPS to Pause **`20–22`**, Buy **`16–18`**, Play **`2–12`**, RSS **`339.3 MiB`** (`0 MB` swap).
-* [ ] **M3.9 `_ftol`, RLE8 Fallback Closure, Bucket/Isometric Kernels & MP3 Decoder Offload (Panning Target)**:
-  1. Whole-function kernel for `_ftol` (`0x63604c`, `4.46%` + 4× `cpu_helper` host crossings per call) and `0x580a92` bucket scan (`0x580aa6`, `1.95%`).
-  2. Diagnose & eliminate remaining `op = 8` RLE8 fallback cases (`0x606501` `2.66%` + `0x6067e7` `1.03%` → `0.00%`).
-  3. Investigate offloading/accelerating guest `LBMPEG` MP3 software decoder (`0x62cxxx..0x631xxx` + `0x5f7cff`, ~30% of panning Guest CPU) and top isometric span loops (`0x49fbdb`, `0x49dbe0`, `0x4b14de`, `0x49ef5f`).
+* [x] **M3.9 `_ftol`, Native `symphonia` MP3 Offload, RLE8 Fallthrough Fix, `HashIterNext` & `IsoFloorSpan` (Verified 2026-12-03 on Physical R36H)**:
+  1. **Inline Wasm Leaf Kernels (`fast_leaf.rs`)**: `_ftol` (`0x63604c`, cuts 4× `cpu_helper` host crossings per call) and `BucketScan` (`0x580a92`, `1.95% → 0.00%`).
+  2. **Native Rust MP3 Offload (`op = 10` `0x62f56b` via `symphonia 0.6.1`, `op = 11` `0x5f7cc6→0x5f7d20`)**: Eliminated guest `LBMPEG` software MP3 decoder (`~30–35% → 0.00%`) with `2,683` native frames (`0` fallbacks) and full BGM/Radio audio verified on R36H.
+  3. **RLE8 `build_segments` Fix (`op = 8`)**: Hooked `0x6064b8 | 0x6064c2 | 0x606649` (`7,317` native hits, `0` fallbacks; `15.38% → 0.00%`).
+  4. **Native `IsoFloorSpan` (`op = 12`, `0x49db98`) & `HashIterNext` (`op = 13`, `0x58757c`, `15.21% → 0.00%`)**: Lifted live R36H FPS to Neighborhood **`30`**, Pause **`22–24`**, Buy/Build **`22`**, Play **`2–16`**, furnished-house Panning **`2–4`**, RSS **`336.7 MiB`** (`0 MB` swap), with flat long-tail profile (no VA > 3.3%). All `218 + 19` upstream `sims-runtime` tests pass untouched.
 
 ---
 

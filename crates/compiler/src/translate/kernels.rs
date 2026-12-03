@@ -15,9 +15,16 @@ pub(super) enum Kernel {
     RectScan,
     Rle8Blit,
     BitmapFont,
+    Ftol,
+    BucketScan,
+    Mp3DecodeFrame,
+    Mp3Deinterleave,
+    IsoFloorSpan,
+    HashIterNext,
 }
 
 mod compositor;
+mod fast_leaf;
 mod geometry;
 mod hash;
 
@@ -57,7 +64,16 @@ impl Kernel {
         match self {
             Self::Compositor565 => compositor::loop_kernel(address, context, depth),
             Self::StringHash => hash::emit(address, context, depth),
-            Self::Geometry | Self::RectScan | Self::Rle8Blit | Self::BitmapFont => None,
+            Self::Geometry
+            | Self::RectScan
+            | Self::Rle8Blit
+            | Self::BitmapFont
+            | Self::Ftol
+            | Self::BucketScan
+            | Self::Mp3DecodeFrame
+            | Self::Mp3Deinterleave
+            | Self::IsoFloorSpan
+            | Self::HashIterNext => None,
         }
     }
 
@@ -149,7 +165,11 @@ impl Kernel {
                 Some(emit_whole_func_call(op))
             }
             Self::Rle8Blit => match address {
-                0x6064b8 => Some(emit_block_jump_call(8, *context.id.get(&0x6068ff)?)),
+                // `0x60649d` (bottom-up BMPs) merges `0x6064b8` as straight-line fallthrough and
+                // branches directly to `0x6064c2` (unclipped) or `0x606649` (clipped), so hook all 3.
+                0x6064b8 | 0x6064c2 | 0x606649 => {
+                    Some(emit_block_jump_call(8, *context.id.get(&0x6068ff)?))
+                }
                 _ => None,
             },
             Self::BitmapFont => match address {
@@ -158,6 +178,30 @@ impl Kernel {
             },
             Self::StringHash => match address {
                 0x5b8dba => Some(hash::emit_whole_native()),
+                _ => None,
+            },
+            Self::Ftol => match address {
+                0x63604c => Some(fast_leaf::emit_ftol_native()),
+                _ => None,
+            },
+            Self::BucketScan => match address {
+                0x580a92 => Some(fast_leaf::emit_bucket_scan_native()),
+                _ => None,
+            },
+            Self::Mp3DecodeFrame => match address {
+                0x62f56b => Some(emit_whole_func_call(10)),
+                _ => None,
+            },
+            Self::Mp3Deinterleave => match address {
+                0x5f7cc6 => Some(emit_block_jump_call(11, *context.id.get(&0x5f7d20)?)),
+                _ => None,
+            },
+            Self::IsoFloorSpan => match address {
+                0x49db98 => Some(emit_whole_func_call(12)),
+                _ => None,
+            },
+            Self::HashIterNext => match address {
+                0x58757c => Some(emit_whole_func_call(13)),
                 _ => None,
             },
             _ => None,
@@ -175,6 +219,12 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x4697dd => (149, 0x8954b7d34140eb51u64, Kernel::RectScan),
         0x606395 => (1409, 0x1c99698941b50ffbu64, Kernel::Rle8Blit),
         0x60a98a => (632, 0x5e7331d82e6a9d83u64, Kernel::BitmapFont),
+        0x63604c => (39, 0xab94bdad58fb995au64, Kernel::Ftol),
+        0x580a92 => (68, 0x6417e596b466c214u64, Kernel::BucketScan),
+        0x62f56b => (970, 0x01d46282129c3e24u64, Kernel::Mp3DecodeFrame),
+        0x5f7b85 => (463, 0x66e428173f3ce06fu64, Kernel::Mp3Deinterleave),
+        0x49db98 => (172, 0x6dcf1d81b8273e50u64, Kernel::IsoFloorSpan),
+        0x58757c => (63, 0x81e6648af4ff1c5au64, Kernel::HashIterNext),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;
