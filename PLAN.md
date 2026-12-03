@@ -79,18 +79,32 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 
 ---
 
-## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels — ✅ IMPLEMENTED (M3.1 + M3.2 Deployed)
+## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels — 🚧 IN PROGRESS (M3.1–M3.5 Deployed; M3.6 Next)
 
-* [x] Profile CPU hot functions on physical R36H (`--profile-boot` 20s from `warmboot_v1.snap` @ Neighborhood 1).
-* [x] *(Already done in Phase 1)* `.cwasm` compiled with `OptLevel::Speed` (`-O2`) + `generate_address_map(false)` (`113.46 MiB`); **do not** switch to `-Os`.
+* [x] Profile CPU hot functions on physical R36H (`--profile-boot` in Neighborhood 1 and live 162s Residential Lot gameplay).
+* [x] *(Already done in Phase 1)* `.cwasm` compiled with `OptLevel::Speed` (`-O2`) + `generate_address_map(false)`; **do not** switch to `-Os`.
 * [x] **M3.1 Native Rust Runtime Graphics (`crates/runtime/src/graphics/`)**:
   * `d3d/texture.rs`: Const RGB565/555/4444 LUTs, power-of-2 bitmask wrap, pure-integer `combine()`.
-  * `d3d/raster.rs`, `d3d/draw.rs`, `d3d/vertices.rs`: Incremental edge stepping, precomputed `inv_area` / `u*rhw` / `v*rhw`, 16-bit integer Z-compare, row-wise `Target::clear()`, zero-alloc frustum fast-path, precomputed `DrawTransform` (`view_proj` + `normal_cofactors`). Reduced `D3DDevice_DrawIndexedPrimitive` from `1.590 ms/call` → **`0.913 ms/call`** (**`1.74×` faster, `-42.6%`**).
+  * `d3d/raster.rs`, `d3d/draw.rs`, `d3d/vertices.rs`: `f32` incremental edge-stepping rasterizer, precomputed `inv_area` / `u*rhw` / `v*rhw`, 16-bit integer Z-compare, row-wise `Target::clear()`, zero-alloc frustum fast-path, precomputed `DrawTransform` (`view_proj` + `normal_cofactors`). Reduced `D3DDevice_DrawIndexedPrimitive` from `1.590 ms/call` → **`0.913 ms/call`** (**`1.74×` faster, `-42.6%`**).
   * `raster.rs`: ARM64 NEON 8-pixel color-keyed 16-bit blit (`vld1q_u8`/`vceqq_u16`/`vbslq_u16`/`vst1q_u8`).
 * [x] **M3.2 Native Host Kernels (`env.nativeKernel`) & Checkpoint Tuning (`crates/compiler/` + `crates/native-host/src/kernels.rs`)**:
   * Opt-in `Compiler::with_native_kernels(true)` (default `false` preserves 100% upstream test compatibility) with `BLOCK_INTERVAL_NATIVE = 32768` (**`8×`** fewer `env.blockTrace` polls: `29,580 → 3,758`).
-  * Bit-exact native host kernels for `0x499b54` (`op=1`, RGB565 full span + `alpha=0` fast-skip), `0x498830` (`op=2` full span, `op=3` masked span with `trailing_zeros()` bit-skipping), and `0x5b8dba` (`op=4`, `StringHash` — `~12%` Neighborhood CPU).
-* [ ] *(Optional M3.3)* In-lot residential gameplay & camera-pan profiling on R36H (since idle Neighborhood 1 is self-capped at ~5 FPS by the game); optimize `Surface_Lock`/`Surface_Unlock` partial-rect sync & `0x4bbfcc` isometric Z-span blitter if needed for 25–30+ FPS.
+  * Bit-exact native host kernels for `0x499b54` (`op=1`, RGB565 full span + `alpha=0` fast-skip), `0x498830` (`op=2` full span, `op=3` masked span with `trailing_zeros()` bit-skipping), `0x469792` (`op=5`), and `0x4697dd` (`op=6`, ~12–16% in-lot dirty-rect AABB scan). Short `StringHash` (`0x5b8dba`) stays inline in register-promoted Wasm.
+* [x] **M3.3 In-Lot Runtime Fast-Paths (`surface.rs`, `scheduler.rs`, `ports/sims.sh`)**:
+  * `DDLOCK_READONLY` (`0x10`) zero-copy unlock in `surface.rs` (note: partial-row unlock was intentionally reverted because `Surface_Lock` returns the full-surface base pointer and callers/tests may write outside the locked sub-rect).
+  * Lock-free inline fast-paths for 8 `user32.dll` Rect APIs (`OffsetRect`, `InflateRect`, `SetRect`, `SetRectEmpty`, `CopyRect`, `IntersectRect`, `IsRectEmpty`, `PtInRect` — `474k+` in-lot calls), `SLICE_MS = 8`, and `SIMS_PROFILE="1"` config toggle in `sims.sh`.
+* [x] **M3.4 Compiler Register Promotion & Loop-Header Checkpoints (`optimize.rs`, `function.rs`, `scheduling.rs`)**:
+  * Added `promote_native` (keeps CPU-register globals in Wasm locals / ARM64 registers across guest memory `load`/`store`s, publishing once at control/call barriers, `uses >= 2`), restricted `block_checkpoint` to function entry & loop headers only, and dropped per-block `TRAP_VA` writes in native AOT mode.
+  * Reduced `.wasm` `62.50 → 53.53 MiB` (`-14.4%`), `.cwasm` `113.46 → 92.02 MiB` (`-18.9%`), and steady RSS `304.2 → 276.4 MiB` (`-27.8 MiB`).
+  * **Verified Live R36H In-Lot FPS (after M3.1–M3.5)**: Buy/Build/Option idle **`12–16 FPS`**, Pause in Lot **`10–12 FPS`**, Live Mode (Play) **`4–8 FPS`** (up from `2 FPS`), Camera Pan in Buy Mode **`2 FPS`**.
+* [ ] **M3.6 Next Session Handoff — `640×480` Quick Resolution Experiment & Camera-Pan Optimization** *(User-confirmed via `/grill-me`)*:
+  1. **Quick `640×480` Test (Direct Deploy to R36H)**:
+     * In `crates/native-host/src/bin/compile_guest.rs`, patch 4 bytes in RAM before `Compiler::new(&exe_bytes)` (never modify `/mnt/d/Game/The Sims/Sims.exe`!): `0xf485b` (`800 → 640`, `0x00000280`) and `0xf4862` (`600 → 480`, `0x000001e0`) — cuts pixel count by **36%** (`480k → 307k` px) and gives **1:1 native pixel** output on R36H's `640×480` IPS panel.
+     * Update `crates/native-host/src/input.rs` (`lines 628–636, 843–846`) and `display.rs` (`lines 343–344`) to use dynamic guest framebuffer `width`/`height` instead of hardcoded `800`/`600`.
+     * Back up existing `/roms/ports/sims/saves/warmboot_v1.snap` to `warmboot_v1.snap.800x600.bak` (keep `save_journal.sms1` intact!), deploy `640×480` `.cwasm` + `sims-r36h.aarch64` directly to `/roms/ports/sims/`, and create a fresh `640×480` warm-start snapshot to evaluate real FPS gain vs UI clipping/overflow (`CreateACharBack.BMP`, `budgetback.bmp`, Control Panel `800px` width).
+  2. **Camera-Pan `2 FPS` Profiling & Additional Native NEON Kernels**:
+     * Enable `SIMS_PROFILE="1"` in `/roms/ports/sims/sims.cfg`, pan camera continuously in Lot for 10–15s, and inspect `sims.log` Top Hot Guest VAs to target remaining 2D redraw bottlenecks (`0x4bbfcc..0x4bc2f0` isometric Z-buffer span blitter, `0x499d1c`/`0x4988c6` compositor paths, `Surface_Lock`/`Unlock` copy reduction).
+  * **Build & Deploy Reminders**: Always pass `-e RUSTUP_HOME=/cargo-cache/rustup` in `docker run` to avoid re-downloading the Rust toolchain; check running game on R36H with `pidof sims-r36h.aarch64` (not `pgrep -x`, which truncates at 15 chars, and not unbracketed `pgrep -f`).
 
 ---
 
