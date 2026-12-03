@@ -107,43 +107,8 @@ impl Kernel {
                 0x4989ff => Some(emit_span_call(3, *context.id.get(&0x498aa3)?)),
                 _ => None,
             },
-            Self::StringHash if address == 0x5b8dc7 => {
-                let repeat = *context.id.get(&0x5b8dc7)?;
-                let finish = *context.id.get(&0x5b8de1)?;
-                let mut code = vec![Op::BLOCK, 0x40];
-                code.extend(i32c(4));
-                if checkpointed {
-                    code.extend(reg(super::scheduling::CHECKPOINT_BUDGET_GLOBAL));
-                } else {
-                    code.extend(i32c(i32::MAX));
-                }
-                code.extend(i32c(0));
-                code.extend(i32c(0));
-                code.push(Op::CALL);
-                code.extend(crate::wasm::leb::uleb(nk_import));
-                code.extend(local_set(T1));
-                code.extend(local_get(T1));
-                code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
-                if checkpointed {
-                    code.extend(set_reg(
-                        super::scheduling::CHECKPOINT_BUDGET_GLOBAL,
-                        binary(
-                            reg(super::scheduling::CHECKPOINT_BUDGET_GLOBAL),
-                            binary(local_get(T1), i32c(1), Op::I32_SUB),
-                            Op::I32_SUB,
-                        ),
-                    ));
-                }
-                code.extend(i32c(repeat));
-                code.extend(i32c(finish));
-                code.extend(binary(reg(abi::ECX), i32c(0xff), Op::I32_AND));
-                code.push(Op::SELECT);
-                code.extend(local_set(super::layout::NEXT));
-                code.push(Op::BR);
-                code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
-                code.push(Op::END);
-                Some(code)
-            }
+            // Short strings in Sims 1 (8-15 chars) run faster in register-promoted
+            // inline Wasm (`hash::emit`) than crossing the Wasmtime host boundary.
             _ => None,
         }
     }

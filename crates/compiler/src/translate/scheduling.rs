@@ -34,15 +34,20 @@ pub(super) const BLOCK_INTERVAL_NATIVE: i32 = 32768;
 
 /// Hot basic blocks poll entirely in Wasm; only an exhausted budget calls JSPI.
 pub(super) fn block_checkpoint(import: Option<u32>, guest_va: u32) -> Seq {
-    block_checkpoint_with_interval(import, guest_va, BLOCK_INTERVAL)
+    block_checkpoint_with_interval(import, guest_va, BLOCK_INTERVAL, true)
 }
 
 pub(super) fn block_checkpoint_with_interval(
     import: Option<u32>,
     guest_va: u32,
     interval: i32,
+    emit_trap_va: bool,
 ) -> Seq {
-    let mut code = set_reg(abi::TRAP_VA, i32c(guest_va as i32));
+    let mut code = if emit_trap_va {
+        set_reg(abi::TRAP_VA, i32c(guest_va as i32))
+    } else {
+        Vec::new()
+    };
     if let Some(index) = import {
         code.extend(set_reg(CHECKPOINT_BUDGET_GLOBAL, {
             let mut value = super::emit_helpers::reg(CHECKPOINT_BUDGET_GLOBAL);

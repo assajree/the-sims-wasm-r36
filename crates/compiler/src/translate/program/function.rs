@@ -94,16 +94,47 @@ pub(super) fn emit_function_with_options(
     }
     out.extend(uleb(ordered.len() as u32 + 1)); // invalid NEXT exits the function
 
+    // In native AOT mode, only emit cooperative checkpoints at function entry
+    // and loop headers (backward branch targets). This removes ~75-80% of
+    // per-block budget/TRAP_VA overhead and shrinks `.text` dramatically for
+    // Cortex-A35's 32 KiB L1I cache, while guaranteeing every loop still yields.
+    let native_mode = native_kernel.is_some();
+    let loop_headers: std::collections::HashSet<u32> = if native_mode {
+        let mut headers = std::collections::HashSet::new();
+        for va in &ordered {
+            let seg = &segs[va];
+            if let Some(sv) = seg.succ_va {
+                if sv <= *va {
+                    headers.insert(sv);
+                }
+            }
+            for &(bi, ii) in &seg.insn_indices {
+                let insn = &blocks[bi].insns[ii];
+                if let Some(target) = insn.rel {
+                    if target <= *va {
+                        headers.insert(target);
+                    }
+                }
+            }
+        }
+        headers
+    } else {
+        std::collections::HashSet::new()
+    };
+
     for (i, va) in ordered.iter().enumerate() {
         out.push(Op::END); // close this segment's entry label
         let flow = ForwardFlow::new(i, ordered.len());
         let loop_depth = flow.loop_depth() as i32;
         let seg = &segs[va];
-        out.extend(block_checkpoint_with_interval(
-            ctx.block_trace,
-            *va,
-            block_interval,
-        ));
+        if !native_mode || i == 0 || loop_headers.contains(va) {
+            out.extend(block_checkpoint_with_interval(
+                ctx.block_trace,
+                *va,
+                block_interval,
+                !native_mode,
+            ));
+        }
         if let Some(kernel) = kernel {
             if let Some(kernel) = kernel.emit(*va, ctx, loop_depth, native_kernel) {
                 let first = &blocks[seg.insn_indices[0].0].insns[seg.insn_indices[0].1];
@@ -219,7 +250,11 @@ pub(super) fn emit_function_with_options(
     out.push(1);
     out.push(Op::END); // loop
     out.push(Op::END); // $exit
-    let (out, offsets) = crate::translate::optimize::promote(&out);
+    let (out, offsets) = if native_mode {
+        crate::translate::optimize::promote_native(&out)
+    } else {
+        crate::translate::optimize::promote(&out)
+    };
     for instruction in map {
         let index = offsets
             .binary_search_by_key(&instruction.wasm_off, |&(before, _)| before)

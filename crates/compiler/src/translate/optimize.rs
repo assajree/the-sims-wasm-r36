@@ -24,6 +24,17 @@ struct Instruction {
 }
 
 pub(super) fn promote(code: &[u8]) -> (Vec<u8>, Vec<(u32, u32)>) {
+    promote_inner(code, true)
+}
+
+/// Aggressive register promotion for native AOT targets (e.g. R36H ARM64):
+/// keeps CPU-register globals in Wasm locals (hardware registers) across guest
+/// memory loads/stores and publishes once at control-flow / call barriers.
+pub(super) fn promote_native(code: &[u8]) -> (Vec<u8>, Vec<(u32, u32)>) {
+    promote_inner(code, false)
+}
+
+fn promote_inner(code: &[u8], publish_on_memory: bool) -> (Vec<u8>, Vec<(u32, u32)>) {
     let mut reader = OperatorsReader::new(BinaryReader::new(code, 0));
     let mut instructions = Vec::new();
     while !reader.eof() {
@@ -39,7 +50,13 @@ pub(super) fn promote(code: &[u8]) -> (Vec<u8>, Vec<(u32, u32)>) {
                 Access::Write(global_index as usize)
             }
             _ => match code[start] {
-                0x28..=0x3e => Access::Memory,
+                0x28..=0x3e => {
+                    if publish_on_memory {
+                        Access::Memory
+                    } else {
+                        Access::Pure
+                    }
+                }
                 // All other instructions are barriers, including integer
                 // division, float-to-integer truncation and control.
                 0x01
@@ -95,9 +112,10 @@ pub(super) fn promote(code: &[u8]) -> (Vec<u8>, Vec<(u32, u32)>) {
             }
             // A write-only register published at every access saves nothing.
             // Cache only when hoisting actually removes a global operation.
+            let min_uses = if publish_on_memory { 3 } else { 2 };
             let cached: [bool; REGISTERS] = std::array::from_fn(|r| {
                 let published = publications[r] + usize::from(pending[r]);
-                uses[r] >= 3 && uses[r] > published + usize::from(needs_load[r])
+                uses[r] >= min_uses && uses[r] > published + usize::from(needs_load[r])
             });
             let mut dirty = [false; REGISTERS];
             offsets.push((run[0].start as u32, output.len() as u32));
