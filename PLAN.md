@@ -132,8 +132,13 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
   1. **Profile Diagnosis (`89.5%` Guest Wasm)**: Found `IsoShadowSpan (op=21)` `ok=0, fallback=4,558,804`, `Entry32VecFind` (`26.87%`), `TrieStringMatch` (`14.55%`), and `HashIterNext2` (`1.65%`).
   2. **Implementation (`kernels.rs`, `fast_leaf.rs`, `native-host/src/kernels.rs`)**: Moved `op=21` (`IsoShadowSpan`) hook to pre-loop `0x4b14c7` + added `SHADOW_FB_MASK`; added `op=26` (`Entry32VecFind`), `op=27` (`TrieStringMatch`, hooking `0x472945 | 0x472947` with zero-alloc stack), and inline Wasm `HashIterNext2` (`0x41ddb4`). Verified `218 + 19` `sims-runtime` tests + `10/10` `sims-native-host` ARM64 tests on R36H.
   3. **Verified Live R36H FPS (M3.12c)**: Neighborhood **`36–52–60`** (RSS `315.8 MiB`), Buy **`38–40–42`**, Pause **`32–36`**, Play **`18–22–30`**, Pause+Pan **`2–4`** (more `4 FPS`), Play+Pan **`2–2–4`**, zero visual glitches.
-* [ ] **M3.12d Extended 30–40s `Pause+Pan` Profile & Remaining Pan Bottleneck**: Capture a 30–40s `Pause+Pan` profile (`SIMS_PROFILE="1"`) to inspect `IsoShadowSpan (op=21)` `ok`/`fallback`/`mask=0x...` and isolate true pan-only hotspots without lot-load dilution.
-* [ ] **M3.13 Structural Gains (Tier 3 — Optional After M3.12b)**: Specialize `d3d/raster.rs` (`7.8%` wall) for RGB565 + 16-bit Z + `flat_rhw` + flat diffuse; evaluate loop/function-wide register promotion in `optimize.rs` (guard `.cwasm` size vs 32 KiB L1I).
+* [x] **M3.12d Isometric Inline Wasm, Whole-Sprite Z-Blit (`op=28/29`) & Per-Kernel Timing (`a38527f`)**:
+  1. Confirmed 331.76s R36H Panning profile (`IsoShadowSpan op=21: ok=175,924, fb=0, mask=0x0`; flat Top 25 led by `0x49xxxx`–`0x4cxxxx` isometric cluster + `~8.0M` kernel crossings).
+  2. Added 12 isometric/CRT kernels (`IsoBoundsSearch`, `CrtFloor`, `IsoTileLightAvg`, `IsoTileFlagCheck`, `HashFind32`, `PtrArrayFind18`, `VecContainsU32`, atomic `Spr2RowSkip`, `IsoUvSpan`, `IsoWallCols` early-out, `IsoSpriteZBlitWhole` `op=28/29`) + `--profile-boot` per-kernel timing.
+* [ ] **M3.13 Structural Gains — Loop/Function-Wide Register Promotion (Built & Tested; Pending R36H Deploy & Live FPS Verification)**:
+  1. Implemented opt-in `promote_native_function` in `crates/compiler/src/translate/optimize.rs` (with zero-bloat single-segment 0-call loop hoisting), shrinking `.wasm` `48.28 → 48.18 MiB` and `.cwasm` `89.83 → 89.33 MiB` (`-524 KiB`).
+  2. Verified `4/4` `sims-compiler`, `218 + 19` `sims-runtime`, `12/12` `sims-native-host` (including Wasmtime JIT equivalence), and 10-frame x86_64 headless boot.
+  3. **Next**: When R36H is powered on, `scp` the 4 artifacts from `build_cache/` (`sims-r36h.aarch64`, `sims_guest.aarch64.cwasm`, `sims_guest.meta.json`, `sims_guest.blocks.bin`) to `/roms/ports/sims/`, run ARM64 unit tests on R36H, confirm `warmboot_v1.snap` deleted & `SIMS_PROFILE="0"`, and measure live FPS.
 
 ---
 

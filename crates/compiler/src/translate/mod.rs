@@ -9,7 +9,7 @@ pub mod emit_helpers;
 pub mod error;
 mod kernels;
 pub mod layout;
-mod optimize;
+pub(crate) mod optimize;
 pub mod program;
 mod scheduling;
 

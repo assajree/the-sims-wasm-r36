@@ -626,3 +626,312 @@ fn main() -> Result<()> {
 
     guest_res
 }
+
+#[cfg(all(test, feature = "jit"))]
+mod promote_native_exec_tests {
+    use wasmtime::{Caller, Engine, Global, GlobalType, Linker, Memory, MemoryType, Module, Mutability, Store, Val, ValType};
+
+    fn push_uleb(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn push_sleb(out: &mut Vec<u8>, mut v: i32) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0);
+            if done {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn push_section(wasm: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        wasm.push(id);
+        push_uleb(wasm, payload.len() as u32);
+        wasm.extend_from_slice(payload);
+    }
+
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        push_uleb(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    /// Encode a minimal valid Wasm module exporting `plain` and `opt` with:
+    /// - fn 0: `env.blockTrace (i32) -> ()`
+    /// - fn 1: `env.observe () -> ()`
+    /// - `env.memory` (1 page)
+    /// - globals 0..16: `env.g0 .. env.g15` (mutable i32)
+    /// - exact 48 locals matching `sims_compiler::translate::layout::LOCAL_RUNS`
+    fn build_test_module(plain: &[u8], opt: &[u8]) -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+        // Type section: type 0 = () -> (), type 1 = (i32) -> ()
+        let mut sec = Vec::new();
+        push_uleb(&mut sec, 2);
+        sec.extend_from_slice(&[0x60, 0, 0]);
+        sec.extend_from_slice(&[0x60, 1, 0x7f, 0]);
+        push_section(&mut wasm, 1, &sec);
+
+        // Import section: 2 funcs + 1 mem + 16 globals = 19 imports
+        sec.clear();
+        push_uleb(&mut sec, 19);
+        push_str(&mut sec, "env");
+        push_str(&mut sec, "blockTrace");
+        sec.extend_from_slice(&[0x00, 1]); // func type 1
+        push_str(&mut sec, "env");
+        push_str(&mut sec, "observe");
+        sec.extend_from_slice(&[0x00, 0]); // func type 0
+        push_str(&mut sec, "env");
+        push_str(&mut sec, "memory");
+        sec.extend_from_slice(&[0x02, 0x00, 1]); // mem min=1
+        for i in 0..16 {
+            push_str(&mut sec, "env");
+            push_str(&mut sec, &format!("g{i}"));
+            sec.extend_from_slice(&[0x03, 0x7f, 0x01]); // mutable i32 global
+        }
+        push_section(&mut wasm, 2, &sec);
+
+        // Function section: fn 2 (plain), fn 3 (opt) -> both type 0
+        sec.clear();
+        push_uleb(&mut sec, 2);
+        sec.push(0);
+        sec.push(0);
+        push_section(&mut wasm, 3, &sec);
+
+        // Export section
+        sec.clear();
+        push_uleb(&mut sec, 2);
+        push_str(&mut sec, "plain");
+        sec.extend_from_slice(&[0x00, 2]);
+        push_str(&mut sec, "opt");
+        sec.extend_from_slice(&[0x00, 3]);
+        push_section(&mut wasm, 7, &sec);
+
+        // Code section
+        sec.clear();
+        push_uleb(&mut sec, 2);
+        for body_ops in [plain, opt] {
+            let mut body = Vec::new();
+            // LOCAL_RUNS: (13, i32), (1, i64), (14, i32), (1, f64), (11, i32), (8, f64)
+            push_uleb(&mut body, 6);
+            for (cnt, ty) in [(13u32, 0x7fu8), (1, 0x7e), (14, 0x7f), (1, 0x7c), (11, 0x7f), (8, 0x7c)] {
+                push_uleb(&mut body, cnt);
+                body.push(ty);
+            }
+            body.extend_from_slice(body_ops);
+            body.push(0x0b); // implicit function end
+            push_uleb(&mut sec, body.len() as u32);
+            sec.extend_from_slice(&body);
+        }
+        push_section(&mut wasm, 10, &sec);
+        wasm
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ExecOutcome {
+        trapped: bool,
+        regs: [i32; 16],
+        mem_prefix: Vec<u8>,
+        observations: Vec<[i32; 16]>,
+        trace_hits: Vec<i32>,
+    }
+
+    struct TestState {
+        globals: Vec<Global>,
+        observations: Vec<[i32; 16]>,
+        trace_hits: Vec<i32>,
+    }
+
+    fn run_both_and_assert_equal(
+        plain: &[u8],
+        block_trace_import: Option<u32>,
+        allow_func_wide: bool,
+        has_loops: bool,
+        init_regs: [i32; 16],
+        init_mem: &[u8],
+    ) -> ExecOutcome {
+        let (opt, offsets) = sims_compiler::promote_native_wasm_for_test(
+            plain,
+            block_trace_import,
+            allow_func_wide,
+            has_loops,
+        );
+        assert_eq!(offsets.first().copied(), Some((0, 0)));
+        assert_eq!(offsets.last().copied(), Some((plain.len() as u32, opt.len() as u32)));
+        assert!(offsets.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
+
+        let wasm = build_test_module(plain, &opt);
+        let engine = Engine::default();
+        let module = Module::new(&engine, &wasm).expect("valid wasm module");
+
+        let mut outcomes = Vec::new();
+        for export_name in ["plain", "opt"] {
+            let mut store = Store::new(
+                &engine,
+                TestState {
+                    globals: Vec::new(),
+                    observations: Vec::new(),
+                    trace_hits: Vec::new(),
+                },
+            );
+            let mem = Memory::new(&mut store, MemoryType::new(1, None).unwrap()).unwrap();
+            mem.data_mut(&mut store)[..init_mem.len()].copy_from_slice(init_mem);
+            let mut globals = Vec::with_capacity(16);
+            for &v in &init_regs {
+                globals.push(
+                    Global::new(&mut store, GlobalType::new(ValType::I32, Mutability::Var), Val::I32(v))
+                        .unwrap(),
+                );
+            }
+            store.data_mut().globals = globals.clone();
+
+            let mut linker = Linker::new(&engine);
+            linker
+                .func_wrap("env", "blockTrace", |mut caller: Caller<'_, TestState>, va: i32| {
+                    caller.data_mut().trace_hits.push(va);
+                })
+                .unwrap();
+            linker
+                .func_wrap("env", "observe", |mut caller: Caller<'_, TestState>| {
+                    let gs = caller.data().globals.clone();
+                    let mut snap = [0i32; 16];
+                    for (i, g) in gs.iter().enumerate() {
+                        snap[i] = g.get(&mut caller).unwrap_i32();
+                    }
+                    caller.data_mut().observations.push(snap);
+                    // Mutate ALL CPU registers (including read-only promoted ones!)
+                    // so stale local caches are immediately caught.
+                    for (i, g) in gs.iter().take(11).enumerate() {
+                        let cur = g.get(&mut caller).unwrap_i32();
+                        g.set(&mut caller, Val::I32(cur.wrapping_add((i as i32 + 1) * 13)))
+                            .unwrap();
+                    }
+                })
+                .unwrap();
+            linker.define(&store, "env", "memory", mem).unwrap();
+            for (i, g) in globals.iter().enumerate() {
+                linker.define(&store, "env", &format!("g{i}"), *g).unwrap();
+            }
+
+            let inst = linker.instantiate(&mut store, &module).unwrap();
+            let f = inst.get_typed_func::<(), ()>(&mut store, export_name).unwrap();
+            let trapped = f.call(&mut store, ()).is_err();
+
+            let mut regs = [0i32; 16];
+            for (i, g) in globals.iter().enumerate() {
+                regs[i] = g.get(&mut store).unwrap_i32();
+            }
+            let mem_prefix = mem.data(&store)[..64].to_vec();
+            let observations = store.data().observations.clone();
+            let trace_hits = store.data().trace_hits.clone();
+            outcomes.push(ExecOutcome {
+                trapped,
+                regs,
+                mem_prefix,
+                observations,
+                trace_hits,
+            });
+        }
+        assert_eq!(outcomes[1], outcomes[0], "opt diverged from plain");
+        outcomes.pop().unwrap()
+    }
+
+    fn i32c(v: i32) -> Vec<u8> {
+        let mut out = vec![0x41];
+        push_sleb(&mut out, v);
+        out
+    }
+
+    #[test]
+    fn promote_native_wasmtime_equivalence_loops_calls_traps_and_branches() {
+        let mut init_mem = vec![0u8; 64];
+        for i in 0..8u32 {
+            init_mem[(i * 4) as usize..(i * 4 + 4) as usize]
+                .copy_from_slice(&(10 + i * 7).to_le_bytes());
+        }
+
+        // Case 1: Tight 1-segment loop + blockTrace + memory loads/stores + if/else.
+        let mut c1 = Vec::new();
+        c1.extend([0x02, 0x40, 0x03, 0x40]); // block $exit { loop $top {
+        c1.extend(i32c(0x401000));
+        c1.extend([0x10, 0]); // call blockTrace (fn 0)
+        // eax += mem[ecx * 4]; mem[32 + ecx * 4] = eax; ecx -= 1; br_if $top (ecx > 0)
+        c1.extend([0x23, 0, 0x23, 1, 0x41, 2, 0x74, 0x28, 2, 0, 0x6a, 0x24, 0]);
+        c1.extend([0x23, 1, 0x41, 2, 0x74, 0x41, 32, 0x6a, 0x23, 0, 0x36, 2, 0]);
+        c1.extend([0x23, 1, 0x41, 1, 0x6b, 0x24, 1]);
+        c1.extend([0x23, 1, 0x41, 0, 0x4a, 0x0d, 0]); // br_if 0 (ecx > 0)
+        c1.extend([0x0b, 0x0b]);
+        let mut regs1 = [0i32; 16];
+        regs1[0] = 5;
+        regs1[1] = 6;
+        let out1 = run_both_and_assert_equal(&c1, Some(0), true, true, regs1, &init_mem);
+        assert!(!out1.trapped);
+        assert_eq!(out1.trace_hits.len(), 6);
+
+        // Case 2: Multi-segment function with real call (mutates read-only ebp=5 & rw eax=0),
+        // early return, write-only conditional edx=2, and trapping i32.div_s.
+        let mut c2 = Vec::new();
+        c2.extend([0x02, 0x40]); // block $exit
+        // seg 0: eax = eax + ebp; if (ebx != 0) edx = 777
+        c2.extend([0x23, 0, 0x23, 5, 0x6a, 0x24, 0]);
+        c2.extend([0x23, 3, 0x04, 0x40]); // if (ebx != 0)
+        c2.extend(i32c(777));
+        c2.extend([0x24, 2]); // write-only edx in one branch!
+        c2.push(0x0b);
+        // early return if esi != 0
+        c2.extend([0x23, 6, 0x04, 0x40, 0x0f, 0x0b]);
+        // real call observe (fn 1) mutating ALL globals
+        c2.extend([0x10, 1]);
+        // seg 1: eax = (eax + ebp) / edi (traps when edi == 0!)
+        c2.extend([0x23, 0, 0x23, 5, 0x6a, 0x24, 0]);
+        c2.extend([0x23, 0, 0x23, 7, 0x6d, 0x24, 0]); // i32.div_s
+        // seg 2..3: more uses of eax & ebp across control flow so both promote function-wide
+        for _ in 0..3 {
+            c2.extend([0x23, 3, 0x04, 0x40]);
+            c2.extend([0x23, 0, 0x23, 5, 0x6a, 0x24, 0]);
+            c2.push(0x0b);
+        }
+        c2.push(0x0b); // end $exit
+
+        for (ebx, esi, edi, expect_trap) in [
+            (0, 0, 3, false),   // write-only branch NOT taken -> edx must stay original!
+            (1, 0, 3, false),   // write-only branch taken
+            (1, 1, 0, false),   // early return before call/trap
+            (1, 0, -104, true), // observe adds (7+1)*13=104 to edi -> edi becomes 0 -> div_s traps!
+        ] {
+            let mut regs = [100, 200, 555, ebx, 400, 11, esi, edi, 0, 0, 0, 0, 0, 0, 0, 0];
+            let out = run_both_and_assert_equal(&c2, Some(0), true, false, regs, &init_mem);
+            assert_eq!(out.trapped, expect_trap, "trap mismatch for ({ebx},{esi},{edi})");
+            if ebx == 0 && esi == 0 {
+                // edx = 555 + observe((2+1)*13 = 39) = 594 (NOT clobbered to 0!)
+                assert_eq!(out.regs[2], 555 + 39);
+            }
+            regs[0] = -42;
+            let _ = run_both_and_assert_equal(&c2, Some(0), true, false, regs, &init_mem);
+        }
+
+        // Case 3: Implicit-exit br 0 at depth 0 must bail out and preserve writes.
+        let mut c3 = Vec::new();
+        for _ in 0..4 {
+            c3.extend([0x23, 0, 0x41, 3, 0x6a, 0x24, 0]);
+            c3.extend([0x23, 0, 0x04, 0x40, 0x0b]);
+        }
+        c3.extend([0x0c, 0]); // br 0 -> exits implicit function body!
+        let mut regs3 = [0i32; 16];
+        regs3[0] = 10;
+        let out3 = run_both_and_assert_equal(&c3, Some(0), true, true, regs3, &init_mem);
+        assert!(!out3.trapped);
+        assert_eq!(out3.regs[0], 22);
+    }
+}

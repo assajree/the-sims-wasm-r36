@@ -135,6 +135,7 @@ pub(super) fn emit_function_with_options(
             })
         });
 
+    let mut has_entry_kernel = false;
     for (i, va) in ordered.iter().enumerate() {
         out.push(Op::END); // close this segment's entry label
         let flow = ForwardFlow::new(i, ordered.len());
@@ -143,6 +144,7 @@ pub(super) fn emit_function_with_options(
         let emitted_kernel = kernel.and_then(|k| k.emit(*va, ctx, loop_depth, native_kernel));
         if let Some(ref kcode) = emitted_kernel {
             if native_mode && i == 0 {
+                has_entry_kernel = true;
                 // Whole-function native/inline kernel runs before the entry checkpoint
                 // so fast returns bypass budget polling; fallback still hits the checkpoint.
                 let first = &blocks[seg.insn_indices[0].0].insns[seg.insn_indices[0].1];
@@ -299,7 +301,12 @@ pub(super) fn emit_function_with_options(
     out.push(Op::END); // loop
     out.push(Op::END); // $exit
     let (out, offsets) = if native_mode {
-        crate::translate::optimize::promote_native(&out)
+        crate::translate::optimize::promote_native_function(
+            &out,
+            ctx.block_trace,
+            !has_entry_kernel,
+            !loop_headers.is_empty(),
+        )
     } else {
         crate::translate::optimize::promote(&out)
     };
