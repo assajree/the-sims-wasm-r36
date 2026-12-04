@@ -216,7 +216,7 @@ See [`PLAN.md`](PLAN.md) and [`KNOWLEDGE.md`](KNOWLEDGE.md) for full engineering
 - [x] **Phase 0**: Validate x86 → WASM 1.0 → Wasmtime 51 ARM64 AOT pipeline on RK3326 Cortex-A35.
 - [x] **Phase 1**: Native ARM64 host MVP — KMSDRM GLES2, 44.1 kHz ALSA audio, 60 FPS `.cur` overlay, boot profiler, read-only `mmap` I/O, Warm-Start Snapshot (`~235s → 4.5s`), post-save auto-refresh, and Nostalgic Splash.
 - [x] **Phase 2**: Complete handheld gamepad controls (right-stick pan, D-Pad camera, OS A/B auto-swap, `Sims_Config.sh` TUI remapper, GPU FPS OSD) & **Native Thai (`CP874` + `rustybuzz` GDI `DrawTextA`)** rendering.
-- [ ] **Phase 3**: RK3326 in-game FPS optimization & ARM64 NEON blitter/alpha kernels.
+- [x] **Phase 3**: RK3326 in-game FPS optimization — ARM64 NEON alpha/color-key blitters, zero-copy guest-RAM Blit/D3D, inline Wasm leaf kernels (`StringHash`, `_ftol`, bucket scan), native `symphonia` MP3 offload, and uncontended `CriticalSection` fast-path (Neighborhood **30 FPS**, Pause **22–24 FPS**, Buy/Build **22 FPS**, Play **2–16 FPS**, `~337 MiB` RSS).
 - [ ] **Phase 4**: Clean dArkOS / ArkOS / PlayOS (PortMaster) packaging & release polish.
 
 ---
