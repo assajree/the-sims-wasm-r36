@@ -45,6 +45,15 @@ pub(super) enum Kernel {
     Entry32VecFind,
     TrieStringMatch,
     HashIterNext2,
+    IsoBoundsSearch,
+    CrtFloor,
+    IsoTileLightAvg,
+    IsoTileFlagCheck,
+    Spr2RowSkip,
+    HashFind32,
+    PtrArrayFind18,
+    VecContainsU32,
+    IsoSpriteZBlitWhole,
 }
 
 mod compositor;
@@ -121,7 +130,16 @@ impl Kernel {
             | Self::IsoUvSpan
             | Self::Entry32VecFind
             | Self::TrieStringMatch
-            | Self::HashIterNext2 => None,
+            | Self::HashIterNext2
+            | Self::IsoBoundsSearch
+            | Self::CrtFloor
+            | Self::IsoTileLightAvg
+            | Self::IsoTileFlagCheck
+            | Self::Spr2RowSkip
+            | Self::HashFind32
+            | Self::PtrArrayFind18
+            | Self::VecContainsU32
+            | Self::IsoSpriteZBlitWhole => None,
         }
     }
 
@@ -253,7 +271,7 @@ impl Kernel {
                 _ => None,
             },
             Self::IsoWallCols => match address {
-                0x49da72 => Some(emit_whole_func_call(14)),
+                0x49da72 => Some(fast_leaf::emit_iso_wall_cols_with_early_out(nk_import)),
                 _ => None,
             },
             Self::IsoMaskedSpan => match address {
@@ -351,7 +369,10 @@ impl Kernel {
                 _ => None,
             },
             Self::IsoUvSpan => match address {
-                0x49d957 => Some(emit_block_jump_call(25, *context.id.get(&0x49d9e7)?)),
+                0x49d957 => Some(fast_leaf::emit_iso_uv_span_native(
+                    *context.id.get(&0x49d9e7)?,
+                    depth,
+                )),
                 _ => None,
             },
             Self::Entry32VecFind => match address {
@@ -366,6 +387,46 @@ impl Kernel {
             },
             Self::HashIterNext2 => match address {
                 0x41ddb4 => Some(fast_leaf::emit_hash_iter_next2_native()),
+                _ => None,
+            },
+            Self::IsoBoundsSearch => match address {
+                0x4ad80f => Some(fast_leaf::emit_iso_bounds_search(
+                    *context.id.get(&0x4ad851)?,
+                    depth,
+                )),
+                _ => None,
+            },
+            Self::CrtFloor => match address {
+                0x6369f9 => Some(fast_leaf::emit_crt_floor_native()),
+                _ => None,
+            },
+            Self::IsoTileLightAvg => match address {
+                0x49ceba => Some(fast_leaf::emit_iso_tile_light_avg_native()),
+                _ => None,
+            },
+            Self::IsoTileFlagCheck => match address {
+                0x47c29a => Some(fast_leaf::emit_iso_tile_flag_check_native()),
+                _ => None,
+            },
+            Self::Spr2RowSkip => match address {
+                0x4ba71b => Some(fast_leaf::emit_spr2_row_skip_native()),
+                _ => None,
+            },
+            Self::HashFind32 => match address {
+                0x575b11 => Some(fast_leaf::emit_hash_find32_native()),
+                _ => None,
+            },
+            Self::PtrArrayFind18 => match address {
+                0x41f12e => Some(fast_leaf::emit_ptr_array_find18_native()),
+                _ => None,
+            },
+            Self::VecContainsU32 => match address {
+                0x410285 => Some(fast_leaf::emit_vec_contains_u32_native()),
+                _ => None,
+            },
+            Self::IsoSpriteZBlitWhole => match address {
+                0x4bbca9 => Some(emit_whole_func_call(28)),
+                0x4bc7f7 => Some(emit_whole_func_call(29)),
                 _ => None,
             },
             _ => None,
@@ -414,6 +475,16 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x5c10b4 => (177, 0x3d5c625da2e479e4u64, Kernel::Entry32VecFind),
         0x4728e9 => (554, 0x1efc59e0f4ce0eafu64, Kernel::TrieStringMatch),
         0x41ddb4 => (69, 0x6e281a2f4332cb5au64, Kernel::HashIterNext2),
+        0x4ad6cc => (1007, 0x91dd01470a61e37au64, Kernel::IsoBoundsSearch),
+        0x6369f9 => (207, 0x1fa6037992eeb973u64, Kernel::CrtFloor),
+        0x49ceba => (198, 0xb946b5fd5b99048au64, Kernel::IsoTileLightAvg),
+        0x47c29a => (69, 0x7ac983128791bfa4u64, Kernel::IsoTileFlagCheck),
+        0x4ba71b => (180, 0x373b4516f3843795u64, Kernel::Spr2RowSkip),
+        0x575b11 => (56, 0x31f9b4c0ad0fd04bu64, Kernel::HashFind32),
+        0x41f12e => (44, 0x4ad85f2ddc26fc7cu64, Kernel::PtrArrayFind18),
+        0x410285 => (38, 0xa2ee7b8966e3c176u64, Kernel::VecContainsU32),
+        0x4bbca9 => (719, 0x686c0c243a24ede8u64, Kernel::IsoSpriteZBlitWhole),
+        0x4bc7f7 => (1056, 0x629cd60d6a98d774u64, Kernel::IsoSpriteZBlitWhole),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;

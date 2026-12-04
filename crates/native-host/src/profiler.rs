@@ -322,7 +322,7 @@ impl BootProfiler {
                 *count as f64 * 100.0 / total_checkpoints.max(1) as f64
             );
         }
-        crate::kernels::dump_kernel_stats();
+        crate::kernels::dump_kernel_stats(elapsed_ms, st.ddraw_frame_copies);
         println!("=====================================================\n");
     }
 }

@@ -299,6 +299,7 @@ fn main() -> Result<()> {
     let mut kernel = Kernel::default();
 
     let profiler = BootProfiler::new(args.profile_boot);
+    kernels::set_kernel_profiling(args.profile_boot);
     let t_fs = Instant::now();
     let idx_stats = mount_game_dir(&mut kernel, &args.game_dir, &args.save_dir, Arc::clone(&profiler))?;
     println!(

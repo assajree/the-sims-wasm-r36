@@ -46,7 +46,9 @@ impl Op {
     pub const I32_LT_U: u8 = 0x49;
     pub const I32_GT_S: u8 = 0x4a;
     pub const I32_GT_U: u8 = 0x4b;
+    pub const I32_LE_S: u8 = 0x4c;
     pub const I32_LE_U: u8 = 0x4d;
+    pub const I32_GE_S: u8 = 0x4e;
     pub const I32_GE_U: u8 = 0x4f;
     pub const I64_EQZ: u8 = 0x50;
     pub const I64_EQ: u8 = 0x51;
