@@ -30,6 +30,18 @@ pub(super) enum Kernel {
     Mp3Reinterleave,
     PacodeMat3x3,
     Spr2PalSpan,
+    VecScanU32,
+    RotTileQuad,
+    RotTileByte,
+    HashClearSkipNull,
+    Stride68Scan,
+    BinSearch40,
+    IsoZMaskSpan,
+    IsoShadowSpan,
+    EaXaDecodeMono,
+    EaXaStepMono,
+    VertexAabb,
+    IsoUvSpan,
 }
 
 mod compositor;
@@ -91,7 +103,19 @@ impl Kernel {
             | Self::IsoSpriteZBlit
             | Self::Mp3Reinterleave
             | Self::PacodeMat3x3
-            | Self::Spr2PalSpan => None,
+            | Self::Spr2PalSpan
+            | Self::VecScanU32
+            | Self::RotTileQuad
+            | Self::RotTileByte
+            | Self::HashClearSkipNull
+            | Self::Stride68Scan
+            | Self::BinSearch40
+            | Self::IsoZMaskSpan
+            | Self::IsoShadowSpan
+            | Self::EaXaDecodeMono
+            | Self::EaXaStepMono
+            | Self::VertexAabb
+            | Self::IsoUvSpan => None,
         }
     }
 
@@ -267,6 +291,61 @@ impl Kernel {
                 )),
                 _ => None,
             },
+            Self::VecScanU32 => match address {
+                0x5da3c9 => Some(fast_leaf::emit_vec_scan_u32(
+                    *context.id.get(&0x5da3d6)?,
+                    depth,
+                )),
+                _ => None,
+            },
+            Self::RotTileQuad => match address {
+                0x4796d9 => Some(fast_leaf::emit_rot_tile_quad_native()),
+                _ => None,
+            },
+            Self::RotTileByte => match address {
+                0x48d490 => Some(fast_leaf::emit_rot_tile_byte_native()),
+                _ => None,
+            },
+            Self::HashClearSkipNull => match address {
+                0x5824c8 => Some(fast_leaf::emit_hash_clear_skip_null(
+                    *context.id.get(&0x5824d2)?,
+                    *context.id.get(&0x5824f9)?,
+                    depth,
+                )),
+                _ => None,
+            },
+            Self::Stride68Scan => match address {
+                0x4e988f => Some(fast_leaf::emit_stride68_scan_native()),
+                _ => None,
+            },
+            Self::BinSearch40 => match address {
+                0x49da22 => Some(fast_leaf::emit_bin_search_40_native()),
+                _ => None,
+            },
+            Self::IsoZMaskSpan => match address {
+                0x4c4bbf => Some(emit_block_jump_call(20, *context.id.get(&0x4c4bf6)?)),
+                _ => None,
+            },
+            Self::IsoShadowSpan => match address {
+                0x4b14de => Some(emit_block_jump_call(21, *context.id.get(&0x4b1555)?)),
+                _ => None,
+            },
+            Self::EaXaDecodeMono => match address {
+                0x5fbf78 => Some(emit_block_jump_call(22, *context.id.get(&0x5fbf8e)?)),
+                _ => None,
+            },
+            Self::EaXaStepMono => match address {
+                0x5fc013 => Some(emit_whole_func_call(23)),
+                _ => None,
+            },
+            Self::VertexAabb => match address {
+                0x5c74c0 => Some(emit_whole_func_call(24)),
+                _ => None,
+            },
+            Self::IsoUvSpan => match address {
+                0x49d957 => Some(emit_block_jump_call(25, *context.id.get(&0x49d9e7)?)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -295,8 +374,21 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x5a042b => (83, 0xacc03501ef451223u64, Kernel::CacheGcSweep),
         0x4bbf78 => (761, 0xd24d7c7963b1def4u64, Kernel::IsoSpriteZBlit),
         0x5f8eaa => (541, 0x03447870755bb2e5u64, Kernel::Mp3Reinterleave),
-        0x665413 => (1536, 0xd315a226b4fa08c0u64, Kernel::PacodeMat3x3),
+        0x665290 => (72, 0x54e6a63f895014f1u64, Kernel::PacodeMat3x3),
+        0x6652d8 => (90, 0x048686ff1dd1d1f2u64, Kernel::PacodeMat3x3),
         0x4ba7cf => (309, 0x4257922ba18d91b2u64, Kernel::Spr2PalSpan),
+        0x5da398 => (81, 0x6af707f735bf7432u64, Kernel::VecScanU32),
+        0x4796d9 => (94, 0x6afc44d5a5287916u64, Kernel::RotTileQuad),
+        0x48d490 => (50, 0x905fe4757ee8f189u64, Kernel::RotTileByte),
+        0x5824b6 => (75, 0x0b25a9d0f243adbeu64, Kernel::HashClearSkipNull),
+        0x4e988f => (49, 0x4b8da687dcb505bdu64, Kernel::Stride68Scan),
+        0x49da22 => (80, 0x2e86530a35cca7f3u64, Kernel::BinSearch40),
+        0x4c4aee => (368, 0x8d3b2530f3fbb6d7u64, Kernel::IsoZMaskSpan),
+        0x4b12d3 => (679, 0x13c7b97f1db60516u64, Kernel::IsoShadowSpan),
+        0x5fbf2e => (229, 0xfdf935ee8a10282eu64, Kernel::EaXaDecodeMono),
+        0x5fc013 => (341, 0x64626783d24cfb4fu64, Kernel::EaXaStepMono),
+        0x5c74c0 => (384, 0x5700db91eb7a3f55u64, Kernel::VertexAabb),
+        0x49d914 => (234, 0x428258fbf4692570u64, Kernel::IsoUvSpan),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;

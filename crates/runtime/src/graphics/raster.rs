@@ -162,6 +162,7 @@ impl Graphics {
         if width == 0 || height == 0 {
             return Ok(0);
         }
+        let dest_primary = dest.primary;
 
         if self.lazy_unlock && !fill && source_id == a[0] && source_key.is_none() && destination_key.is_none() {
             if dr.left == sr.left && dr.top == sr.top {
@@ -174,13 +175,16 @@ impl Graphics {
             };
             let dest_guest = dest.guest_pixels;
             let dest_len = dest.pixels.len();
-            let dest_in_guest = !dest.primary && dest_guest != 0 && !dest.host_pixels_current;
+            let dest_in_guest = !dest_primary && dest_guest != 0 && !dest.host_pixels_current;
             if dest_in_guest {
                 if let Some(dst_slice) = p.slice_mut(dest_guest, dest_len) {
                     self_blit_slice(dst_slice, dest_meta, (dr, sr), (width, height));
                     return Ok(0);
                 }
             } else {
+                if dest_primary {
+                    self.frame = None;
+                }
                 let dest_mut = self.surfaces.get_mut(&a[0]).unwrap();
                 self_blit_slice(dest_mut.pixels_mut(), dest_meta, (dr, sr), (width, height));
                 return Ok(0);
@@ -195,7 +199,7 @@ impl Graphics {
             };
             let dest_guest = dest.guest_pixels;
             let dest_len = dest.pixels.len();
-            let dest_in_guest = !dest.primary && dest_guest != 0 && !dest.host_pixels_current;
+            let dest_in_guest = !dest_primary && dest_guest != 0 && !dest.host_pixels_current;
             if fill {
                 if dest_in_guest {
                     if let Some(dst_slice) = p.slice_mut(dest_guest, dest_len) {
@@ -244,6 +248,9 @@ impl Graphics {
                     }
                 } else if !dest_in_guest && src_in_guest {
                     if let Some(src_slice) = p.slice(src_guest, src_len) {
+                        if dest_primary {
+                            self.frame = None;
+                        }
                         let dest_mut = self.surfaces.get_mut(&a[0]).unwrap();
                         let dst_slice = dest_mut.pixels_mut();
                         blit_slices(
@@ -267,6 +274,12 @@ impl Graphics {
             if source_id != 0 && source_id != a[0] {
                 self.sync_surface_from_guest(p, source_id)?;
             }
+        }
+        // Release any unconsumed pending frame referencing the primary surface so
+        // `Rc::strong_count` drops to 1 and `dest.pixels_mut()` mutates in-place
+        // without a 960 KiB `Rc::make_mut` clone on every dirty-rect blit.
+        if dest_primary {
+            self.frame = None;
         }
         let source = self.surfaces.get(&source_id).cloned();
         let dest = self.surfaces.get_mut(&a[0]).unwrap();
@@ -509,8 +522,8 @@ fn blit_16_src_key(destination: &mut [u8], source: &[u8], skey: u32) {
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::aarch64::{
-            vbslq_u16, vceqq_u16, vdupq_n_u16, vld1q_u8, vreinterpretq_u16_u8,
-            vreinterpretq_u8_u16, vst1q_u8,
+            vbslq_u16, vceqq_u16, vdupq_n_u16, vld1q_u8, vmaxvq_u16, vminvq_u16,
+            vreinterpretq_u16_u8, vreinterpretq_u8_u16, vst1q_u8,
         };
         unsafe {
             let key_v = vdupq_n_u16(key16);
@@ -519,8 +532,17 @@ fn blit_16_src_key(destination: &mut [u8], source: &[u8], skey: u32) {
             while i + 8 <= pixels {
                 let off = i * 2;
                 let s = vreinterpretq_u16_u8(vld1q_u8(src_ptr.add(off)));
-                let d = vreinterpretq_u16_u8(vld1q_u8(dst_ptr.add(off)));
                 let eq = vceqq_u16(s, key_v);
+                if vminvq_u16(eq) == 0xffff {
+                    i += 8;
+                    continue;
+                }
+                if vmaxvq_u16(eq) == 0 {
+                    vst1q_u8(dst_ptr.add(off), vreinterpretq_u8_u16(s));
+                    i += 8;
+                    continue;
+                }
+                let d = vreinterpretq_u16_u8(vld1q_u8(dst_ptr.add(off)));
                 let out = vbslq_u16(eq, d, s);
                 vst1q_u8(dst_ptr.add(off), vreinterpretq_u8_u16(out));
                 i += 8;

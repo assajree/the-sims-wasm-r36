@@ -414,3 +414,579 @@ pub(super) fn emit_spr2_pal_span(successor: i32, depth: i32) -> Seq {
     code.push(Op::END);
     code
 }
+
+/// Inline Wasm `u32` vector scan for `0x5da3c9 -> 0x5da3d6` inside `0x5da398` (81 bytes).
+/// Scans `ESI..EDI` (step 4) for `EBP`; writes final `ESI` and jumps to `0x5da3d6`.
+pub(super) fn emit_vec_scan_u32(successor: i32, depth: i32) -> Seq {
+    let mut code = vec![Op::BLOCK, 0x40]; // outer fallback block (br 0 -> fallback)
+
+    code.extend(reg(abi::ESI));
+    code.extend(local_set(T1));
+    code.extend(reg(abi::EDI));
+    code.extend(local_set(T2));
+    code.extend(reg(abi::EBP));
+    code.extend(local_set(T3));
+
+    // Guard: T2 >= T1 (unsigned), (T2 - T1) % 4 == 0, within_length(T1, T2 - T1)
+    code.extend(binary(local_get(T2), local_get(T1), Op::I32_LT_U));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(binary(local_get(T2), local_get(T1), Op::I32_SUB));
+    code.extend(local_set(B));
+    code.extend(binary(local_get(B), i32c(3), Op::I32_AND));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(within_length(local_get(T1), extend(local_get(B))));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // Tight scan loop: while T1 < T2 { if [T1] == T3 break; T1 += 4; }
+    code.extend([Op::BLOCK, 0x40]); // br 1 = break
+    code.extend([Op::LOOP, 0x40]); // br 0 = continue
+    code.extend(binary(local_get(T1), local_get(T2), Op::I32_GE_U));
+    code.extend([Op::BR_IF, 1]);
+    code.extend(binary(
+        load(local_get(T1), Op::I32_LOAD, 2),
+        local_get(T3),
+        Op::I32_EQ,
+    ));
+    code.extend([Op::BR_IF, 1]);
+    code.extend(binary(local_get(T1), i32c(4), Op::I32_ADD));
+    code.extend(local_set(T1));
+    code.extend([Op::BR, 0, Op::END, Op::END]);
+
+    code.extend(set_reg(abi::ESI, local_get(T1)));
+    code.extend(i32c(successor));
+    code.extend(local_set(crate::translate::layout::NEXT));
+    code.push(Op::BR);
+    code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
+    code.push(Op::END);
+    code
+}
+
+/// Whole-function inline Wasm replacement for `0x4796d9` (94 bytes, `thiscall`, `ret 8`).
+/// Inlines rotation lookup `0x434ffd` (table `0x6de81c`), fetches 4-byte tile quad from
+/// `[[[ecx+0x14]+0x0c]+x*4]+y*4`, rotates bytes via `I32_ROTL(val, rot_raw << 3)`,
+/// stores to `out_ptr = [esp+4]`, and returns `EAX = out_ptr`.
+pub(super) fn emit_rot_tile_quad_native() -> Seq {
+    let mut code = vec![Op::BLOCK, 0x40]; // outer fallback block (br 0 -> fallback)
+
+    code.extend(within_length(reg(abi::ESP), i64c(12)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(within_length(reg(abi::ECX), i64c(0x88)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // T1 = rot_raw = [ecx + 0x84]; guard rot_raw <= 3 (unsigned)
+    code.extend(load(
+        binary(reg(abi::ECX), i32c(0x84), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T1));
+    code.extend(binary(local_get(T1), i32c(3), Op::I32_GT_U));
+    code.extend([Op::BR_IF, 0]);
+
+    // T2 = out_ptr = [esp + 4]; guard within_length(T2, 4)
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T2));
+    code.extend(within_length(local_get(T2), i64c(4)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // A = i8([esp + 8]), B = i8([esp + 9])
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(8), Op::I32_ADD),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(A));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(9), Op::I32_ADD),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(B));
+
+    // RES = rot = (0 - rot_raw) & 3; inline 0x434ffd if rot != 0
+    code.extend(binary(
+        binary(i32c(0), local_get(T1), Op::I32_SUB),
+        i32c(3),
+        Op::I32_AND,
+    ));
+    code.extend(local_set(RES));
+    code.extend(local_get(RES));
+    code.extend([Op::IF, 0x40]); // outer fallback is br 1
+    // T3 = 0x6de81c + (((((RES - 1) << 6) + A) << 6) + B) << 1
+    let idx = binary(
+        binary(
+            binary(
+                binary(
+                    binary(local_get(RES), i32c(1), Op::I32_SUB),
+                    i32c(6),
+                    Op::I32_SHL,
+                ),
+                local_get(A),
+                Op::I32_ADD,
+            ),
+            i32c(6),
+            Op::I32_SHL,
+        ),
+        local_get(B),
+        Op::I32_ADD,
+    );
+    code.extend(binary(
+        binary(idx, i32c(1), Op::I32_SHL),
+        i32c(0x6de81c),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T3));
+    code.extend(within_length(local_get(T3), i64c(2)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+    code.extend(load(local_get(T3), Op::I32_LOAD8_S, 0));
+    code.extend(local_set(A));
+    code.extend(load(
+        binary(local_get(T3), i32c(1), Op::I32_ADD),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(B));
+    code.push(Op::END);
+
+    // T3 = [ecx + 0x14] -> [T3 + 0x0c] -> [T3 + A*4] -> [T3 + B*4]
+    code.extend(load(
+        binary(reg(abi::ECX), i32c(0x14), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T3));
+    code.extend(within_length(local_get(T3), i64c(0x10)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(load(
+        binary(local_get(T3), i32c(0x0c), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(binary(local_get(A), i32c(2), Op::I32_SHL));
+    code.push(Op::I32_ADD);
+    code.extend(local_set(T3));
+    code.extend(within_length(local_get(T3), i64c(4)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(load(local_get(T3), Op::I32_LOAD, 2));
+    code.extend(binary(local_get(B), i32c(2), Op::I32_SHL));
+    code.push(Op::I32_ADD);
+    code.extend(local_set(T3));
+    code.extend(within_length(local_get(T3), i64c(4)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // Store ROTL(i32.load(T3), T1 << 3) to out_ptr (T2)
+    let val = binary(
+        load(local_get(T3), Op::I32_LOAD, 2),
+        binary(local_get(T1), i32c(3), Op::I32_SHL),
+        Op::I32_ROTL,
+    );
+    code.extend(store(local_get(T2), val));
+
+    // EAX = out_ptr, ACTUAL_RETURN = [ESP], ESP += 12, return
+    code.extend(set_reg(abi::EAX, local_get(T2)));
+    code.extend(set_reg(
+        abi::ACTUAL_RETURN,
+        load(reg(abi::ESP), Op::I32_LOAD, 2),
+    ));
+    code.extend(set_reg(
+        abi::ESP,
+        binary(reg(abi::ESP), i32c(12), Op::I32_ADD),
+    ));
+    code.extend([Op::RETURN, Op::END]);
+    code
+}
+
+/// Whole-function inline Wasm replacement for `0x48d490` (50 bytes, `thiscall`, `ret 4`).
+/// Inlines rotation lookup `0x434ffd` (table `0x6de81c`), fetches byte `[[[ecx+0x1c]+0x0c]+x*4]+y`,
+/// sets `EAX = (row & 0xffffff00) | byte`, and returns.
+pub(super) fn emit_rot_tile_byte_native() -> Seq {
+    let mut code = vec![Op::BLOCK, 0x40]; // outer fallback block (br 0 -> fallback)
+
+    code.extend(within_length(reg(abi::ESP), i64c(8)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(within_length(reg(abi::ECX), i64c(0x88)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // RES = rot = (0 - [ecx + 0x84]) & 3
+    code.extend(binary(
+        binary(
+            i32c(0),
+            load(
+                binary(reg(abi::ECX), i32c(0x84), Op::I32_ADD),
+                Op::I32_LOAD,
+                2,
+            ),
+            Op::I32_SUB,
+        ),
+        i32c(3),
+        Op::I32_AND,
+    ));
+    code.extend(local_set(RES));
+
+    // A = i8([esp + 4]), B = i8([esp + 5])
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(A));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(5), Op::I32_ADD),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(B));
+
+    // Inline 0x434ffd if rot != 0
+    code.extend(local_get(RES));
+    code.extend([Op::IF, 0x40]); // outer fallback is br 1
+    let idx = binary(
+        binary(
+            binary(
+                binary(
+                    binary(local_get(RES), i32c(1), Op::I32_SUB),
+                    i32c(6),
+                    Op::I32_SHL,
+                ),
+                local_get(A),
+                Op::I32_ADD,
+            ),
+            i32c(6),
+            Op::I32_SHL,
+        ),
+        local_get(B),
+        Op::I32_ADD,
+    );
+    code.extend(binary(
+        binary(idx, i32c(1), Op::I32_SHL),
+        i32c(0x6de81c),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T3));
+    code.extend(within_length(local_get(T3), i64c(2)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+    code.extend(load(local_get(T3), Op::I32_LOAD8_S, 0));
+    code.extend(local_set(A));
+    code.extend(load(
+        binary(local_get(T3), i32c(1), Op::I32_ADD),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(B));
+    code.push(Op::END);
+
+    // T3 = [ecx + 0x1c] -> [T3 + 0x0c] -> T1 = [T3 + A*4] -> T2 = T1 + B
+    code.extend(load(
+        binary(reg(abi::ECX), i32c(0x1c), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T3));
+    code.extend(within_length(local_get(T3), i64c(0x10)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(load(
+        binary(local_get(T3), i32c(0x0c), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(binary(local_get(A), i32c(2), Op::I32_SHL));
+    code.push(Op::I32_ADD);
+    code.extend(local_set(T3));
+    code.extend(within_length(local_get(T3), i64c(4)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(load(local_get(T3), Op::I32_LOAD, 2));
+    code.extend(local_set(T1));
+    code.extend(binary(local_get(T1), local_get(B), Op::I32_ADD));
+    code.extend(local_set(T2));
+    code.extend(within_length(local_get(T2), i64c(1)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // EAX = (T1 & 0xffffff00) | u8[T2]
+    let eax_val = binary(
+        binary(local_get(T1), i32c(-256), Op::I32_AND),
+        load(local_get(T2), Op::I32_LOAD8_U, 0),
+        Op::I32_OR,
+    );
+    code.extend(set_reg(abi::EAX, eax_val));
+    code.extend(set_reg(
+        abi::ACTUAL_RETURN,
+        load(reg(abi::ESP), Op::I32_LOAD, 2),
+    ));
+    code.extend(set_reg(
+        abi::ESP,
+        binary(reg(abi::ESP), i32c(8), Op::I32_ADD),
+    ));
+    code.extend([Op::RETURN, Op::END]);
+    code
+}
+
+/// Inline Wasm null-bucket skipper for `0x5824c8` inside `0x5824b6` (`hashtable::clear`, 75 bytes).
+/// Skips contiguous null buckets in `[esi+4]..[esi+8]` without checkpoint drain; jumps to
+/// `non_null_succ` (`0x5824d2`) with `EAX = node` on a non-null bucket, or `done_succ` (`0x5824f9`).
+pub(super) fn emit_hash_clear_skip_null(non_null_succ: i32, done_succ: i32, depth: i32) -> Seq {
+    let mut code = vec![Op::BLOCK, 0x40]; // outer fallback block (br 0 -> fallback)
+
+    code.extend(within_length(reg(abi::ESI), i64c(0x14)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // T1 = EDI (idx), T2 = start = [esi+4], T3 = count = ([esi+8] - start) >>s 2
+    code.extend(reg(abi::EDI));
+    code.extend(local_set(T1));
+    code.extend(load(
+        binary(reg(abi::ESI), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T2));
+    code.extend(binary(
+        binary(
+            load(
+                binary(reg(abi::ESI), i32c(8), Op::I32_ADD),
+                Op::I32_LOAD,
+                2,
+            ),
+            local_get(T2),
+            Op::I32_SUB,
+        ),
+        i32c(2),
+        Op::I32_SHR_S,
+    ));
+    code.extend(local_set(T3));
+
+    // Guard: T3 >= 0 (signed), T1 < T3 (unsigned), within_length(T2, T3 << 2)
+    code.extend(binary(local_get(T3), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(binary(local_get(T1), local_get(T3), Op::I32_GE_U));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(within_length(
+        local_get(T2),
+        binary(extend(local_get(T3)), i64c(2), Op::I64_SHL),
+    ));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // Scan loop: A = 0; while T1 < T3 { A = [T2 + T1*4]; if A != 0 break; T1 += 1; }
+    code.extend(i32c(0));
+    code.extend(local_set(A));
+    code.extend([Op::BLOCK, 0x40]); // br 1 = break
+    code.extend([Op::LOOP, 0x40]); // br 0 = continue
+    code.extend(binary(local_get(T1), local_get(T3), Op::I32_GE_U));
+    code.extend([Op::BR_IF, 1]);
+    code.extend(load(
+        binary(
+            local_get(T2),
+            binary(local_get(T1), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(A));
+    code.extend(local_get(A));
+    code.extend([Op::BR_IF, 1]);
+    code.extend(binary(local_get(T1), i32c(1), Op::I32_ADD));
+    code.extend(local_set(T1));
+    code.extend([Op::BR, 0, Op::END, Op::END]);
+
+    code.extend(set_reg(abi::EDI, local_get(T1)));
+    code.extend(local_get(A));
+    code.extend([Op::IF, 0x40]);
+    code.extend(set_reg(abi::EAX, local_get(A)));
+    code.extend(i32c(non_null_succ));
+    code.extend(local_set(crate::translate::layout::NEXT));
+    code.push(Op::ELSE);
+    code.extend(i32c(done_succ));
+    code.extend(local_set(crate::translate::layout::NEXT));
+    code.push(Op::END);
+
+    code.push(Op::BR);
+    code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
+    code.push(Op::END);
+    code
+}
+
+/// Whole-function inline Wasm replacement for `0x4e988f` (49 bytes, `cdecl`, `ret`).
+/// Scans `[0x6f2648]..[0x6f264c]` (stride `0x44`) for `[elem] == [esp+4]`, returning index or `-1`.
+pub(super) fn emit_stride68_scan_native() -> Seq {
+    let mut code = vec![Op::BLOCK, 0x40]; // outer fallback block (br 0 -> fallback)
+
+    code.extend(within_length(reg(abi::ESP), i64c(8)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(within_length(i32c(0x6f2648), i64c(8)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // T1 = start = [0x6f2648], T2 = end = [0x6f264c], T3 = target = [esp+4]
+    code.extend(load(i32c(0x6f2648), Op::I32_LOAD, 2));
+    code.extend(local_set(T1));
+    code.extend(load(i32c(0x6f264c), Op::I32_LOAD, 2));
+    code.extend(local_set(T2));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T3));
+
+    // Guard: T2 >= T1 (u), B = T2 - T1 >= 0 (s), B %u 0x44 == 0, within_length(T1, B)
+    code.extend(binary(local_get(T2), local_get(T1), Op::I32_LT_U));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(binary(local_get(T2), local_get(T1), Op::I32_SUB));
+    code.extend(local_set(B));
+    code.extend(binary(local_get(B), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(binary(local_get(B), i32c(0x44), Op::I32_REM_U));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(within_length(local_get(T1), extend(local_get(B))));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // A = idx = 0, RES = -1
+    code.extend(i32c(0));
+    code.extend(local_set(A));
+    code.extend(i32c(-1));
+    code.extend(local_set(RES));
+
+    code.extend([Op::BLOCK, 0x40]); // br 1 from LOOP, br 2 from IF
+    code.extend([Op::LOOP, 0x40]); // br 0 from LOOP
+    code.extend(binary(local_get(T1), local_get(T2), Op::I32_GE_U));
+    code.extend([Op::BR_IF, 1]);
+    code.extend(binary(
+        load(local_get(T1), Op::I32_LOAD, 2),
+        local_get(T3),
+        Op::I32_EQ,
+    ));
+    code.extend([Op::IF, 0x40]);
+    code.extend(local_get(A));
+    code.extend(local_set(RES));
+    code.extend([Op::BR, 2, Op::END]);
+    code.extend(binary(local_get(T1), i32c(0x44), Op::I32_ADD));
+    code.extend(local_set(T1));
+    code.extend(binary(local_get(A), i32c(1), Op::I32_ADD));
+    code.extend(local_set(A));
+    code.extend([Op::BR, 0, Op::END, Op::END]);
+
+    code.extend(set_reg(abi::EAX, local_get(RES)));
+    code.extend(set_reg(
+        abi::ACTUAL_RETURN,
+        load(reg(abi::ESP), Op::I32_LOAD, 2),
+    ));
+    code.extend(set_reg(
+        abi::ESP,
+        binary(reg(abi::ESP), i32c(4), Op::I32_ADD),
+    ));
+    code.extend([Op::RETURN, Op::END]);
+    code
+}
+
+/// Whole-function inline Wasm replacement for `0x49da22` (80 bytes, `thiscall`, `ret 8`).
+/// Binary search over stride-40 array `[ecx]..[ecx+4]` comparing `i32[elem+4] < [esp+4]`.
+pub(super) fn emit_bin_search_40_native() -> Seq {
+    let mut code = vec![Op::BLOCK, 0x40]; // outer fallback block (br 0 -> fallback)
+
+    code.extend(within_length(reg(abi::ESP), i64c(12)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(within_length(reg(abi::ECX), i64c(8)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // T1 = base = [ecx], B = [ecx+4] - base
+    code.extend(load(reg(abi::ECX), Op::I32_LOAD, 2));
+    code.extend(local_set(T1));
+    code.extend(binary(
+        load(
+            binary(reg(abi::ECX), i32c(4), Op::I32_ADD),
+            Op::I32_LOAD,
+            2,
+        ),
+        local_get(T1),
+        Op::I32_SUB,
+    ));
+    code.extend(local_set(B));
+
+    // Guard: B >= 0 (s); T2 = count = B /s 40; within_length(T1, T2 * 40)
+    code.extend(binary(local_get(B), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(binary(local_get(B), i32c(40), Op::I32_DIV_S));
+    code.extend(local_set(T2));
+    code.extend(within_length(
+        local_get(T1),
+        binary(extend(local_get(T2)), i64c(40), Op::I64_MUL),
+    ));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // T3 = pos = ([esp+8] - base) /s 40; guard T3 >= 0 (s)
+    code.extend(binary(
+        binary(
+            load(
+                binary(reg(abi::ESP), i32c(8), Op::I32_ADD),
+                Op::I32_LOAD,
+                2,
+            ),
+            local_get(T1),
+            Op::I32_SUB,
+        ),
+        i32c(40),
+        Op::I32_DIV_S,
+    ));
+    code.extend(local_set(T3));
+    code.extend(binary(local_get(T3), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 0]);
+
+    // A = key = [esp+4], RES = step = count >>u 1
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(A));
+    code.extend(binary(local_get(T2), i32c(1), Op::I32_SHR_U));
+    code.extend(local_set(RES));
+
+    // Binary search loop
+    code.extend([Op::BLOCK, 0x40]); // br 1 = break
+    code.extend([Op::LOOP, 0x40]); // br 0 = continue
+    code.extend(local_get(RES));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+    code.extend(binary(local_get(T3), local_get(RES), Op::I32_ADD));
+    code.extend(local_set(B)); // B = mid
+    code.extend(binary(local_get(B), local_get(T2), Op::I32_LT_S));
+    code.extend([Op::IF, 0x40]); // br 1 = LOOP
+    let val_addr = binary(
+        binary(local_get(T1), binary(local_get(B), i32c(40), Op::I32_MUL), Op::I32_ADD),
+        i32c(4),
+        Op::I32_ADD,
+    );
+    code.extend(binary(
+        load(val_addr, Op::I32_LOAD, 2),
+        local_get(A),
+        Op::I32_LT_S,
+    ));
+    code.extend([Op::IF, 0x40]); // br 2 = LOOP
+    code.extend(local_get(B));
+    code.extend(local_set(T3));
+    code.extend([Op::BR, 2, Op::END, Op::END]);
+    code.extend(binary(local_get(RES), i32c(1), Op::I32_SHR_U));
+    code.extend(local_set(RES));
+    code.extend([Op::BR, 0, Op::END, Op::END]);
+
+    // EAX = base + pos * 40, ACTUAL_RETURN = [ESP], ESP += 12, return
+    code.extend(set_reg(
+        abi::EAX,
+        binary(
+            local_get(T1),
+            binary(local_get(T3), i32c(40), Op::I32_MUL),
+            Op::I32_ADD,
+        ),
+    ));
+    code.extend(set_reg(
+        abi::ACTUAL_RETURN,
+        load(reg(abi::ESP), Op::I32_LOAD, 2),
+    ));
+    code.extend(set_reg(
+        abi::ESP,
+        binary(reg(abi::ESP), i32c(12), Op::I32_ADD),
+    ));
+    code.extend([Op::RETURN, Op::END]);
+    code
+}

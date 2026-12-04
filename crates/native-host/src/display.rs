@@ -25,17 +25,6 @@ pub struct HostFrame {
 }
 
 impl HostFrame {
-    pub fn from_packed(frame: PackedFrame, seq: u64) -> Self {
-        Self {
-            width: frame.width,
-            height: frame.height,
-            pitch: frame.pitch,
-            format: frame.format,
-            pixels: (*frame.pixels).clone(),
-            seq,
-        }
-    }
-
     /// Convert to tightly-packed RGBA8 for PNG output.
     pub fn to_rgba8(&self) -> Vec<u8> {
         let w = self.width as usize;
@@ -96,16 +85,30 @@ impl HostFrame {
     }
 }
 
+struct MailboxState {
+    pending: Option<HostFrame>,
+    recycled: Option<Vec<u8>>,
+    seq: u64,
+    finished: bool,
+    last_publish: Option<Instant>,
+}
+
 /// Latest-frame mailbox connecting the guest thread to the main display/capture loop.
 pub struct FrameMailbox {
-    state: Mutex<(Option<HostFrame>, u64, bool, Option<Instant>)>,
+    state: Mutex<MailboxState>,
     notify: Condvar,
 }
 
 impl FrameMailbox {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new((None, 0, false, None)),
+            state: Mutex::new(MailboxState {
+                pending: None,
+                recycled: None,
+                seq: 0,
+                finished: false,
+                last_publish: None,
+            }),
             notify: Condvar::new(),
         })
     }
@@ -114,42 +117,73 @@ impl FrameMailbox {
     /// Avoids cloning 960 KiB frames 600+ times/sec during unthrottled loading screens.
     pub fn should_accept_frame(&self) -> bool {
         let guard = self.state.lock().unwrap();
-        match guard.3 {
+        match guard.last_publish {
             None => true,
             Some(last) => last.elapsed() >= Duration::from_millis(16),
         }
     }
 
     pub fn publish(&self, packed: PackedFrame) -> u64 {
+        let mut buf = {
+            let mut guard = self.state.lock().unwrap();
+            guard
+                .recycled
+                .take()
+                .or_else(|| guard.pending.take().map(|f| f.pixels))
+                .unwrap_or_default()
+        };
+        buf.clear();
+        buf.extend_from_slice(&packed.pixels);
         let mut guard = self.state.lock().unwrap();
-        guard.1 += 1;
-        let seq = guard.1;
-        guard.0 = Some(HostFrame::from_packed(packed, seq));
-        guard.3 = Some(Instant::now());
+        guard.seq += 1;
+        let seq = guard.seq;
+        let prev = guard.pending.replace(HostFrame {
+            width: packed.width,
+            height: packed.height,
+            pitch: packed.pitch,
+            format: packed.format,
+            pixels: buf,
+            seq,
+        });
+        if let Some(prev) = prev {
+            if guard.recycled.is_none() {
+                guard.recycled = Some(prev.pixels);
+            }
+        }
+        guard.last_publish = Some(Instant::now());
         self.notify.notify_all();
         seq
     }
 
+    /// Return a consumed frame's pixel buffer for double-buffered reuse (eliminates
+    /// 960 KiB `malloc`/`free` churn on every published frame).
+    pub fn recycle(&self, frame: HostFrame) {
+        let mut guard = self.state.lock().unwrap();
+        if guard.recycled.is_none() {
+            guard.recycled = Some(frame.pixels);
+        }
+    }
+
     pub fn mark_finished(&self) {
         let mut guard = self.state.lock().unwrap();
-        guard.2 = true;
+        guard.finished = true;
         self.notify.notify_all();
     }
 
     pub fn wait_frame(&self, timeout: Duration) -> (Option<HostFrame>, bool) {
         let mut guard = self.state.lock().unwrap();
-        if guard.0.is_none() && !guard.2 {
+        if guard.pending.is_none() && !guard.finished {
             let (g, _) = self.notify.wait_timeout(guard, timeout).unwrap();
             guard = g;
         }
-        (guard.0.take(), guard.2)
+        (guard.pending.take(), guard.finished)
     }
 
     /// Non-blocking poll for the latest guest frame so the 60 Hz VSync SDL loop
     /// can redraw the cursor overlay smoothly without waiting an extra 16ms before swap.
     pub fn try_take_frame(&self) -> (Option<HostFrame>, bool) {
         let mut guard = self.state.lock().unwrap();
-        (guard.0.take(), guard.2)
+        (guard.pending.take(), guard.finished)
     }
 }
 
@@ -231,7 +265,9 @@ pub fn run_headless_loop(
                     rss
                 );
             }
-            last_frame = Some(frame);
+            if let Some(old) = last_frame.replace(frame) {
+                mailbox.recycle(old);
+            }
             if max_frames > 0 && total_frames >= max_frames {
                 println!(
                     "[headless] reached target frame count ({max_frames}); stopping cleanly"
@@ -917,5 +953,52 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    fn make_packed(fill: u8, len: usize) -> PackedFrame {
+        PackedFrame {
+            width: 4,
+            height: 2,
+            pitch: 8,
+            format: 16,
+            pixels: Rc::new(vec![fill; len]),
+        }
+    }
+
+    #[test]
+    fn frame_mailbox_recycles_buffers_without_reallocation() {
+        let mb = FrameMailbox::new();
+        mb.publish(make_packed(0x11, 16));
+        let (f1, _) = mb.try_take_frame();
+        let f1 = f1.expect("frame 1");
+        let ptr1 = f1.pixels.as_ptr();
+
+        mb.publish(make_packed(0x22, 16));
+        let (f2, _) = mb.try_take_frame();
+        let f2 = f2.expect("frame 2");
+        let ptr2 = f2.pixels.as_ptr();
+
+        // Recycle f1, then publish f3 -> must reuse f1's Vec allocation.
+        mb.recycle(f1);
+        mb.publish(make_packed(0x33, 16));
+        let (f3, _) = mb.try_take_frame();
+        let f3 = f3.expect("frame 3");
+        assert_eq!(f3.pixels.as_ptr(), ptr1);
+        assert_eq!(f3.pixels, vec![0x33; 16]);
+
+        // Overwriting an unconsumed pending frame reuses its buffer without reallocating.
+        mb.recycle(f2);
+        mb.publish(make_packed(0x44, 16));
+        mb.publish(make_packed(0x55, 16));
+        let (f5, _) = mb.try_take_frame();
+        let f5 = f5.expect("frame 5");
+        assert_eq!(f5.pixels.as_ptr(), ptr2);
+        assert_eq!(f5.pixels, vec![0x55; 16]);
     }
 }

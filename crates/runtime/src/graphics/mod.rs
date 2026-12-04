@@ -195,7 +195,14 @@ impl Graphics {
             palette,
             mut pixels,
         } = self.frame.take()?;
-        let size = surface.width as usize * surface.height as usize * 4;
+        let size = (surface.width as usize)
+            .checked_mul(surface.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&n| n <= MAX_BYTES)?;
+        pixels.clear();
+        if pixels.capacity() < size {
+            pixels.try_reserve_exact(size).ok()?;
+        }
         if surface.format == format::Format::new(16).unwrap() {
             let colors = &*format::RGB565;
             pixels.resize(size, 0);
@@ -344,23 +351,19 @@ impl Graphics {
             return Ok(());
         }
         let palette = self.palettes.get(&surface.palette).map(|p| p.entries);
-        let size = (surface.width as usize)
+        let _size = (surface.width as usize)
             .checked_mul(surface.height as usize)
             .and_then(|n| n.checked_mul(4))
             .filter(|&n| n <= MAX_BYTES)
             .ok_or(Error::OutOfMemory)?;
-        // A backpressured host leaves the latest frame here. Reuse only that
-        // unconsumed buffer; previously returned frames retain independent ownership.
-        let pixels =
-            if let Some(frame) = self.frame.as_mut().filter(|f| f.pixels.capacity() >= size) {
-                std::mem::take(&mut frame.pixels)
-            } else {
-                let mut pixels = Vec::new();
-                pixels
-                    .try_reserve_exact(size)
-                    .map_err(|_| Error::OutOfMemory)?;
-                pixels
-            };
+        // Defer the 4-byte/pixel RGBA32 buffer reservation until `take_frame()` actually
+        // needs RGBA conversion; `take_packed_frame()` on 16-bit RGB565 surfaces never
+        // touches `PendingFrame.pixels` (avoids 1.92 MiB alloc/free churn every frame).
+        let pixels = self
+            .frame
+            .as_mut()
+            .map(|f| std::mem::take(&mut f.pixels))
+            .unwrap_or_default();
         let previous = self.frame.replace(PendingFrame {
             surface: surface.clone(),
             palette,

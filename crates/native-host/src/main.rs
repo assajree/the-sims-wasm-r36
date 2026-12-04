@@ -560,7 +560,9 @@ fn main() -> Result<()> {
             };
             if let Some(frame) = frame_opt {
                 input_state.set_guest_size(frame.width, frame.height);
-                last_frame = Some(frame);
+                if let Some(old) = last_frame.replace(frame) {
+                    mailbox.recycle(old);
+                }
                 fps_frames += 1;
                 osd_frames += 1;
             }
