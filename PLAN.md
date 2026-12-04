@@ -79,7 +79,7 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 
 ---
 
-## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels — ✅ COMPLETE (M3.1–M3.9 Deployed; Flat Long Tail Remaining)
+## Phase 3: RK3326 Performance Optimization & ARM64 NEON Kernels — 🚧 IN PROGRESS (M3.1–M3.11 Verified; M3.12 Panning Focus Next)
 
 * [x] Profile CPU hot functions on physical R36H (`--profile-boot` in Neighborhood 1 and live 162s Residential Lot gameplay).
 * [x] *(Already done in Phase 1)* `.cwasm` compiled with `OptLevel::Speed` (`-O2`) + `generate_address_map(false)`; **do not** switch to `-Os`.
@@ -119,7 +119,14 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
   2. **Runtime & Profiler (`raster.rs`, `transfer.rs`, `profiler.rs`)**: In-place `self_blit_slice` (`copy_within`) for `Surface_Blt`, direct `process.slice_mut` zero-copy `ReadFile` + deferred `linked` lookup in `SetFilePointer`, and `tid=1` per-frame Wall-Time Breakdown.
   3. **Native Kernels `op=14..18` (`native-host/src/kernels.rs`)**: `IsoWallCols` (`op=14`, `355,810` hits, `0` fb), `IsoMaskedSpan` (`op=15`, `110,966` hits, `0` fb), `CacheGcSweep` (`op=16`, `24.25% → 0.00%`), `IsoSpriteZBlit` (`op=17`, `536,939` hits, `0` fb, `9.27% → 0.00%`), `Mp3Reinterleave` (`op=18`, `10,687` hits, `3.60% → 0.00%`).
   4. **Verified Live R36H FPS**: Neighborhood **`32–36`**, Pause **`34–36`**, Buy/Build **`34–37`**, Play **`10–26`**, Play+Pan **`0–4` (mostly `2`)**, RSS **`345.1 MiB`** (`0 MB` swap). All `218 + 19` upstream `sims-runtime` tests pass untouched.
-* [ ] **M3.12 Panning Focus (Next Session)**: Fix `op=19` (`0x665540` `PACODE` mat3x3, `4.66%`), inline `0x5979d5` inside `op=16` (`577k` yields), profile & optimize panning-specific `Surface_Blt` (`9.9%` wall) + `0x5da3c9`/`0x5db10b` (`12.52%`) + `0x4c4bbf`/`0x4b14de`/`0x5fbf78`/`0x5fc013`.
+* [ ] **M3.12a Panning Quick Wins (Tier 1 — Do & Profile First)**:
+  1. **`Surface_Blt` Copy-Storm + `PendingFrame.pixels` Churn (`crates/runtime/src/graphics/{mod,raster}.rs`, `display.rs`)**: Move `try_reserve_exact(1.92 MiB)` out of `present()` into `take_frame()`; clear `self.frame = None` in `raster.rs::blit()` after validation (`width > 0 && height > 0`) before `dest_mut.pixels_mut()` so `Rc::strong_count == 1` (eliminates `960 KiB` `Rc::make_mut` copy per dirty-rect); double-buffer/recycle `FrameMailbox` `Vec<u8>`s; add NEON `vminvq_u16`/`vmaxvq_u16` fast-skip in `blit_16_src_key`.
+  2. **Fix `op=19` (`PacodeMat3x3`, `4.66%` Guest CPU)**: Re-target `crates/compiler/src/translate/kernels.rs` from `0x665413` → **`0x665290` and `0x6652d8`** (actual `jmp 0x665540` callers) + log fallback counter for `disjoint()` guard.
+  3. **Inline `0x5979d5` Predicate in `op=16` (`CacheGcSweep`)**: Inline the 15-insn read-only predicate (`[ecx]==1 && byte[ecx+0x7c]==0 && [ecx+0x78]!=0 && (([ecx+0x70]-[ecx+0x6c])&0xfffffffc)==0 && [ecx+0x78].wrapping_add([0x6d1a4c]) < deadline_u32`) to cut `yield=577,235` → hundreds (verify `within()` + unsigned compare bit-exact to keep RSS `< 450 MiB`).
+* [ ] **M3.12b Panning & Live-Play Hot VAs (Tier 2 — After M3.12a Profile)**:
+  1. **Inline Wasm Leaf (`fast_leaf.rs`, `16.61%` combined)**: `0x5da3c9` (`6.87%`), `0x4796d9`/`0x479718` + `0x48d490` (`5.52%`), `0x5824c8` (`1.76%`), `0x4e98a2` (`1.32%`), `0x49da48` (`1.14%`). *(Skip `0x5db10b` `5.65%` — polymorphic UI virtual-call scan.)*
+  2. **Host Kernels + NEON (`native-host/src/kernels.rs`, `14.16%` combined)**: `0x4c4bbf` (`3.21%`, NEON 16-px `0xff` mask skip), `0x4b14de` (`3.15%`, inline `0x438f9b` + `0x438f12` shadow LUT), `0x5fbf78` + `0x5fc013` (`4.17%`, EA XA ADPCM decoder, yield only on refill `0x5fc3af`), `0x5c7515` (`1.90%`, NEON AABB), `0x49d957` (`1.73%`, UV span).
+* [ ] **M3.13 Structural Gains (Tier 3 — Optional After M3.12b)**: Specialize `d3d/raster.rs` (`7.8%` wall) for RGB565 + 16-bit Z + `flat_rhw` + flat diffuse; evaluate loop/function-wide register promotion in `optimize.rs` (guard `.cwasm` size vs 32 KiB L1I).
 
 ---
 
