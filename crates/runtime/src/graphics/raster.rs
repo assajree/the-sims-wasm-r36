@@ -163,6 +163,30 @@ impl Graphics {
             return Ok(0);
         }
 
+        if self.lazy_unlock && !fill && source_id == a[0] && source_key.is_none() && destination_key.is_none() {
+            if dr.left == sr.left && dr.top == sr.top {
+                return Ok(0);
+            }
+            let dest_meta = SliceMeta {
+                pitch: dest.pitch,
+                bytes: dest.format.bytes() as usize,
+                format: dest.format,
+            };
+            let dest_guest = dest.guest_pixels;
+            let dest_len = dest.pixels.len();
+            let dest_in_guest = !dest.primary && dest_guest != 0 && !dest.host_pixels_current;
+            if dest_in_guest {
+                if let Some(dst_slice) = p.slice_mut(dest_guest, dest_len) {
+                    self_blit_slice(dst_slice, dest_meta, (dr, sr), (width, height));
+                    return Ok(0);
+                }
+            } else {
+                let dest_mut = self.surfaces.get_mut(&a[0]).unwrap();
+                self_blit_slice(dest_mut.pixels_mut(), dest_meta, (dr, sr), (width, height));
+                return Ok(0);
+            }
+        }
+
         if self.lazy_unlock && (fill || source_id != a[0]) {
             let dest_meta = SliceMeta {
                 pitch: dest.pitch,
@@ -341,6 +365,32 @@ fn copy_pixels(
         (source_key, destination_key),
         palette,
     );
+}
+
+fn self_blit_slice(
+    pixels: &mut [u8],
+    meta: SliceMeta,
+    (dr, sr): (Rect, Rect),
+    (width, height): (u32, u32),
+) {
+    let bytes = meta.bytes;
+    let pitch = meta.pitch as usize;
+    let len = width as usize * bytes;
+    let d_x = dr.left as usize * bytes;
+    let s_x = sr.left as usize * bytes;
+    if dr.top <= sr.top {
+        for y in 0..height as usize {
+            let src = (sr.top as usize + y) * pitch + s_x;
+            let dst = (dr.top as usize + y) * pitch + d_x;
+            pixels.copy_within(src..src + len, dst);
+        }
+    } else {
+        for y in (0..height as usize).rev() {
+            let src = (sr.top as usize + y) * pitch + s_x;
+            let dst = (dr.top as usize + y) * pitch + d_x;
+            pixels.copy_within(src..src + len, dst);
+        }
+    }
 }
 
 fn fill_slices(

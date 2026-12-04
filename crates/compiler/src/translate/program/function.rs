@@ -95,9 +95,9 @@ pub(super) fn emit_function_with_options(
     out.extend(uleb(ordered.len() as u32 + 1)); // invalid NEXT exits the function
 
     // In native AOT mode, only emit cooperative checkpoints at function entry
-    // and loop headers (backward branch targets). This removes ~75-80% of
-    // per-block budget/TRAP_VA overhead and shrinks `.text` dramatically for
-    // Cortex-A35's 32 KiB L1I cache, while guaranteeing every loop still yields.
+    // and loop headers (backward branch targets). Pure acyclic leaf functions
+    // (no loops, no calls, no external tail-jumps, no string ops) omit even the
+    // entry checkpoint since every caller/loop already polls cooperatively.
     let native_mode = native_kernel.is_some();
     let loop_headers: std::collections::HashSet<u32> = if native_mode {
         let mut headers = std::collections::HashSet::new();
@@ -121,22 +121,30 @@ pub(super) fn emit_function_with_options(
     } else {
         std::collections::HashSet::new()
     };
+    let is_acyclic_leaf = native_mode
+        && loop_headers.is_empty()
+        && ordered.iter().all(|va| {
+            segs[va].insn_indices.iter().all(|&(bi, ii)| {
+                let insn = &blocks[bi].insns[ii];
+                use crate::x86::types::Mnem::*;
+                match insn.mnem {
+                    Call | Movs | Stos | Lods | Scas | Cmps => false,
+                    Jmp => insn.rel.is_some_and(|t| id_map.contains_key(&t)),
+                    _ => true,
+                }
+            })
+        });
 
     for (i, va) in ordered.iter().enumerate() {
         out.push(Op::END); // close this segment's entry label
         let flow = ForwardFlow::new(i, ordered.len());
         let loop_depth = flow.loop_depth() as i32;
         let seg = &segs[va];
-        if !native_mode || i == 0 || loop_headers.contains(va) {
-            out.extend(block_checkpoint_with_interval(
-                ctx.block_trace,
-                *va,
-                block_interval,
-                !native_mode,
-            ));
-        }
-        if let Some(kernel) = kernel {
-            if let Some(kernel) = kernel.emit(*va, ctx, loop_depth, native_kernel) {
+        let emitted_kernel = kernel.and_then(|k| k.emit(*va, ctx, loop_depth, native_kernel));
+        if let Some(ref kcode) = emitted_kernel {
+            if native_mode && i == 0 {
+                // Whole-function native/inline kernel runs before the entry checkpoint
+                // so fast returns bypass budget polling; fallback still hits the checkpoint.
                 let first = &blocks[seg.insn_indices[0].0].insns[seg.insn_indices[0].1];
                 map.push(InsnMapEntry {
                     wasm_off: out.len() as u32,
@@ -145,9 +153,40 @@ pub(super) fn emit_function_with_options(
                     flags: first.flags,
                     rel: first.rel.map(|r| r as i32),
                 });
-                out.extend_from_slice(&kernel);
+                out.extend_from_slice(kcode);
             }
         }
+        if !native_mode || (!is_acyclic_leaf && i == 0) || loop_headers.contains(va) {
+            out.extend(block_checkpoint_with_interval(
+                ctx.block_trace,
+                *va,
+                block_interval,
+                !native_mode,
+            ));
+        }
+        if let Some(kcode) = emitted_kernel {
+            if !(native_mode && i == 0) {
+                let first = &blocks[seg.insn_indices[0].0].insns[seg.insn_indices[0].1];
+                map.push(InsnMapEntry {
+                    wasm_off: out.len() as u32,
+                    guest_va: first.va,
+                    mnem: first.mnem,
+                    flags: first.flags,
+                    rel: first.rel.map(|r| r as i32),
+                });
+                out.extend_from_slice(&kcode);
+            }
+        }
+        let seg_dead_flags: Vec<bool> = if native_mode {
+            let seg_insns: Vec<_> = seg
+                .insn_indices
+                .iter()
+                .map(|&(bi, ii)| &blocks[bi].insns[ii])
+                .collect();
+            crate::translate::emit::compute_dead_flags(&seg_insns, STRAIGHT_LINE_INTERVAL)
+        } else {
+            Vec::new()
+        };
         let succ_id = seg
             .succ_va
             .and_then(|sv| id_map.get(&sv).copied())
@@ -217,17 +256,26 @@ pub(super) fn emit_function_with_options(
                 flags: insn.flags,
                 rel: insn.rel.map(|r| r as i32),
             });
-            let optimized = flow.instruction(insn, ctx, succ_id).or_else(|| {
-                seg.insn_indices
-                    .get(position + 1)
-                    .filter(|_| (position + 1) % STRAIGHT_LINE_INTERVAL != 0)
-                    .and_then(|&(next_block, next_insn)| {
-                        crate::translate::emit::emit_overwritten_flags(
-                            insn,
-                            &blocks[next_block].insns[next_insn],
-                        )
-                    })
-            });
+            let optimized = flow
+                .instruction(insn, ctx, succ_id)
+                .or_else(|| {
+                    seg_dead_flags
+                        .get(position)
+                        .copied()
+                        .filter(|&dead| dead)
+                        .and_then(|_| crate::translate::emit::emit_alu_no_flags(insn))
+                })
+                .or_else(|| {
+                    seg.insn_indices
+                        .get(position + 1)
+                        .filter(|_| (position + 1) % STRAIGHT_LINE_INTERVAL != 0)
+                        .and_then(|&(next_block, next_insn)| {
+                            crate::translate::emit::emit_overwritten_flags(
+                                insn,
+                                &blocks[next_block].insns[next_insn],
+                            )
+                        })
+                });
             let piece = match optimized {
                 Some(piece) => piece,
                 None => emit_insn(insn, ctx, succ_id, loop_depth)?,

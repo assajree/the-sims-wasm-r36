@@ -213,3 +213,24 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
       * **Native Rust `IsoFloorSpan` (`op = 12`, `0x49db98`) & `HashIterNext` (`op = 13`, `0x58757c` `hashtable_iterator::operator++`)**: Eliminated `0x49dbe0` (`0.00%`) and the `0x58757c`/`0x58759d`/`0x5875bb`/`0x4096c2`/`0x5b8dba` cache-GC cluster (**`15.21% → 0.00%`**).
       * **Verified Live R36H Gameplay & Memory**: Neighborhood **`30 FPS`**, Pause **`22–24 FPS`** (up from `20–22`), Buy/Build **`22 FPS`** (up from `16–18`), Play **`2–16 FPS`** (up from `2–12`), furnished-house Panning **`2–4 FPS`** (up from `2`), RSS **`336.7 MiB`** (`0 MB` swap), `SIMS_PROFILE="0"`. All `218 + 19` upstream `sims-runtime` tests pass untouched.
       * **Remaining Long-Tail Profile (Flat — No Single VA > 3.3%)**: Isometric sprite/wall blitter cluster (`0x49fbdb` `2.87%`, `0x49ef5f` `1.97%`, `0x49db12` `1.80%`, `0x49d957` `1.54%`, `0x49da9e` `1.51%`, `0x49f832` `1.39%` = `~11.1%`), `0x434ffd` (`3.01%`), `0x5824c8` (`2.46%`), `0x4ba845` (`2.27%`), `0x4b14de` (`2.19%`).
+    * **M3.10–M3.11 Empirical Results (Verified 2026-12-04 on Physical R36H, 306.43s gameplay + 30s house-panning profile)**:
+      * **Compiler Global Optimizations (`native_mode` opt-in)**:
+        * **Intra-Segment Dead-Flag Elimination (`emit.rs`, `function.rs`)** + **Acyclic Leaf Checkpoint Elision** + **Pre-Checkpoint Whole-Function Kernels**: shrank `sims_guest.wasm` from `53.53 → 48.27 MiB` (**`-9.8%` / `-5.26 MiB`**), `sims_guest.aarch64.cwasm` from `92.02 → 89.77 MiB` (`-2.25 MiB`), `sims_guest.x86_64.cwasm` from `119 → 98.35 MiB` (`-17.3%`), and eliminated `_ftol` (`0x63604c`), `0x434ffd`, and `0x634c24` from Top 25 (`0.00%`).
+      * **Runtime Host Fast-Paths (`raster.rs`, `transfer.rs`, `profiler.rs`)**:
+        * In-place direction-aware `self_blit_slice` (`copy_within`) for `Surface_Blt` self-blit (`source_id == a[0]`): dropped `Surface_Blt` from `0.255 → 0.115 ms/call` (`2.2×` faster in mixed lot; `0.201 ms/call` during heavy 30s pan).
+        * Zero-copy direct `process.slice_mut` in `ReadFile` + deferred `linked` lookup in `SetFilePointer`: dropped `ReadFile` to `0.0146 ms/call` (`0.5%` wall) and `SetFilePointer` to `0.0012 ms/call` (`0.2%` wall).
+        * Added `tid=1` per-frame Wall-Time Breakdown in `BootProfiler`.
+      * **M3.10–M3.11 Native & Inline Wasm Kernels (`kernels.rs`, `fast_leaf.rs`, `native-host/src/kernels.rs`)**:
+        * `IsoWallCols` (`op=14`, `0x49da72`): **`355,810` hits, `0` fallbacks** (`0x49da9e` + `0x49db12` → `0.00%`).
+        * `IsoMaskedSpan` (`op=15`, `0x49ef5f→0x49efb3`): **`110,966` hits, `0` fallbacks** (`0x49ef5f` → `0.00%`).
+        * `IsoPalSpanClipped` (`0x49fbdb`), `IsoPalSpanUnclipped` (`0x49f832`), `Spr2PalSpan` (`0x4ba845`): inline Wasm tight loops → all `0.00%`.
+        * `CacheGcSweep` (`op=16`, `0x5a0457→0x5a0479`): `done=3,535`, `yield=577,235` (`0x5a0457` + `0x5a38fd` `24.25%` → `0.00%`).
+        * `IsoSpriteZBlit` (`op=17`, `0x4bbf78`, whole-function single-pass Z-tested sprite span): **`536,939` hits, `0` fallbacks** (`0x4bbfcc`/`0x4bc03a`/`0x4bc1d9`/`0x4bc241` `9.27%` → `0.00%`).
+        * `Mp3Reinterleave` (`op=18`, `0x5f8ff7→0x5f904e`): **`10,687` hits** (`0x5f8ff7` `3.60%` → `0.00%`).
+      * **Verified Live R36H Gameplay & Memory**: Neighborhood **`32–36 FPS`** (`12–36`), Pause **`34–36 FPS`** (up from `22–24`), Buy/Build **`34–37 FPS`** (up from `22`), Play **`10–26 FPS`** (up from `2–16`), Play+Pan **`0–4 FPS` (mostly `2`)**, RSS **`345.1 MiB`** (`0 MB` swap), `SIMS_PROFILE="0"`, `SIMS_LANG="Thai"`. All `218 + 19` upstream `sims-runtime` tests pass untouched.
+      * **Remaining Bottlenecks for M3.12 (`tid=1` Wall-Time: `76.5%` Guest Wasm + `23.4%` Host API)**:
+        1. `ddraw.dll!Surface_Blt` during heavy panning (`30,400 ms` / `150,951` calls = `0.201 ms/call`, `9.9%` wall) + `D3DDevice_DrawIndexedPrimitive` (`23,768 ms`, `7.8%` wall).
+        2. `0x5da3c9` (`6.87%`) + `0x5db10b` (`5.65%`) = **`12.52%`** Guest CPU.
+        3. `0x665540` (`4.66%`, `PACODE` mat3x3 — `op=19` had `ok=0` because `0x665540` is in a separate `PACODE` function/fingerprint; fix entry hook).
+        4. `CacheGcSweep` `op=16` still yields `577,235` times into `0x5979d5`; inline `0x5979d5`'s check in `op=16`.
+        5. `0x4c4bbf` (`3.21%`), `0x4b14de` (`3.15%`), `0x48d490` (`2.56%`), `0x479718` (`2.19%`), `0x5fbf78` + `0x5fc013` (`4.17%`).

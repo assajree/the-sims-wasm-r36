@@ -21,6 +21,15 @@ pub(super) enum Kernel {
     Mp3Deinterleave,
     IsoFloorSpan,
     HashIterNext,
+    IsoWallCols,
+    IsoMaskedSpan,
+    IsoPalSpanUnclipped,
+    IsoPalSpanClipped,
+    CacheGcSweep,
+    IsoSpriteZBlit,
+    Mp3Reinterleave,
+    PacodeMat3x3,
+    Spr2PalSpan,
 }
 
 mod compositor;
@@ -73,7 +82,16 @@ impl Kernel {
             | Self::Mp3DecodeFrame
             | Self::Mp3Deinterleave
             | Self::IsoFloorSpan
-            | Self::HashIterNext => None,
+            | Self::HashIterNext
+            | Self::IsoWallCols
+            | Self::IsoMaskedSpan
+            | Self::IsoPalSpanUnclipped
+            | Self::IsoPalSpanClipped
+            | Self::CacheGcSweep
+            | Self::IsoSpriteZBlit
+            | Self::Mp3Reinterleave
+            | Self::PacodeMat3x3
+            | Self::Spr2PalSpan => None,
         }
     }
 
@@ -204,6 +222,51 @@ impl Kernel {
                 0x58757c => Some(emit_whole_func_call(13)),
                 _ => None,
             },
+            Self::IsoWallCols => match address {
+                0x49da72 => Some(emit_whole_func_call(14)),
+                _ => None,
+            },
+            Self::IsoMaskedSpan => match address {
+                0x49ef5f => Some(emit_block_jump_call(15, *context.id.get(&0x49efb3)?)),
+                _ => None,
+            },
+            Self::IsoPalSpanUnclipped => match address {
+                0x49f832 => Some(fast_leaf::emit_iso_pal_span_unclipped(
+                    *context.id.get(&0x49f855)?,
+                    depth,
+                )),
+                _ => None,
+            },
+            Self::IsoPalSpanClipped => match address {
+                0x49fbdb => Some(fast_leaf::emit_iso_pal_span_clipped(
+                    *context.id.get(&0x49fbfb)?,
+                    depth,
+                )),
+                _ => None,
+            },
+            Self::CacheGcSweep => match address {
+                0x5a0457 => Some(emit_block_jump_call(16, *context.id.get(&0x5a0479)?)),
+                _ => None,
+            },
+            Self::IsoSpriteZBlit => match address {
+                0x4bbf78 => Some(emit_whole_func_call(17)),
+                _ => None,
+            },
+            Self::Mp3Reinterleave => match address {
+                0x5f8ff7 => Some(emit_block_jump_call(18, *context.id.get(&0x5f904e)?)),
+                _ => None,
+            },
+            Self::PacodeMat3x3 => match address {
+                0x665540 => Some(emit_block_jump_call(19, *context.id.get(&0x6655a9)?)),
+                _ => None,
+            },
+            Self::Spr2PalSpan => match address {
+                0x4ba845 => Some(fast_leaf::emit_spr2_pal_span(
+                    *context.id.get(&0x4ba862)?,
+                    depth,
+                )),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -225,6 +288,15 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x5f7b85 => (463, 0x66e428173f3ce06fu64, Kernel::Mp3Deinterleave),
         0x49db98 => (172, 0x6dcf1d81b8273e50u64, Kernel::IsoFloorSpan),
         0x58757c => (63, 0x81e6648af4ff1c5au64, Kernel::HashIterNext),
+        0x49da72 => (294, 0x531ab3504d38a6d5u64, Kernel::IsoWallCols),
+        0x49ee29 => (492, 0x5fd72761885292e1u64, Kernel::IsoMaskedSpan),
+        0x49f7a1 => (324, 0x5df69f3ecbe0603cu64, Kernel::IsoPalSpanUnclipped),
+        0x49fac2 => (517, 0xd7ede95187563d22u64, Kernel::IsoPalSpanClipped),
+        0x5a042b => (83, 0xacc03501ef451223u64, Kernel::CacheGcSweep),
+        0x4bbf78 => (761, 0xd24d7c7963b1def4u64, Kernel::IsoSpriteZBlit),
+        0x5f8eaa => (541, 0x03447870755bb2e5u64, Kernel::Mp3Reinterleave),
+        0x665413 => (1536, 0xd315a226b4fa08c0u64, Kernel::PacodeMat3x3),
+        0x4ba7cf => (309, 0x4257922ba18d91b2u64, Kernel::Spr2PalSpan),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;

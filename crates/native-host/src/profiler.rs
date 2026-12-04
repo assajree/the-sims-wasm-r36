@@ -29,6 +29,9 @@ struct FileStat {
 #[derive(Default)]
 struct ProfileState {
     apis: HashMap<String, ApiStat>,
+    tid1_apis: HashMap<String, ApiStat>,
+    tid1_api_exec_ns: u64,
+    tid1_api_wait_ns: u64,
     guest_vas: HashMap<u32, u64>,
     thread_checkpoints: HashMap<u32, u64>,
     thread_dispatches: HashMap<u32, u64>,
@@ -89,6 +92,14 @@ impl BootProfiler {
         e.calls += 1;
         e.exec_ns += exec_ns;
         e.wait_ns += wait_ns;
+        if tid == 1 {
+            st.tid1_api_exec_ns += exec_ns;
+            st.tid1_api_wait_ns += wait_ns;
+            let e1 = st.tid1_apis.entry(label.to_string()).or_default();
+            e1.calls += 1;
+            e1.exec_ns += exec_ns;
+            e1.wait_ns += wait_ns;
+        }
     }
 
     #[inline]
@@ -192,6 +203,47 @@ impl BootProfiler {
             st.ddraw_frame_copies,
             st.ddraw_frame_ns as f64 / 1e6
         );
+        let frames = st.ddraw_frame_copies.max(1) as f64;
+        let tid1_exec_ms = st.tid1_api_exec_ns as f64 / 1e6;
+        let tid1_wait_ms = st.tid1_api_wait_ns as f64 / 1e6;
+        let tid1_guest_ms = (elapsed_ms - tid1_exec_ms - tid1_wait_ms).max(0.0);
+        println!("\n--- Wall-Time Breakdown (tid=1, {} presented frames, {:.2} FPS avg, {:.1} ms/frame) ---",
+            st.ddraw_frame_copies,
+            st.ddraw_frame_copies as f64 / (elapsed_ms / 1000.0).max(0.001),
+            elapsed_ms / frames,
+        );
+        println!(
+            "  Guest Wasm + dispatch : {:8.1} ms ({:5.1}% | {:6.1} ms/frame)",
+            tid1_guest_ms,
+            tid1_guest_ms * 100.0 / elapsed_ms.max(1.0),
+            tid1_guest_ms / frames
+        );
+        println!(
+            "  tid=1 Host API exec   : {:8.1} ms ({:5.1}% | {:6.1} ms/frame)",
+            tid1_exec_ms,
+            tid1_exec_ms * 100.0 / elapsed_ms.max(1.0),
+            tid1_exec_ms / frames
+        );
+        println!(
+            "  tid=1 Host API wait   : {:8.1} ms ({:5.1}% | {:6.1} ms/frame)",
+            tid1_wait_ms,
+            tid1_wait_ms * 100.0 / elapsed_ms.max(1.0),
+            tid1_wait_ms / frames
+        );
+        let mut tid1_sorted: Vec<_> = st.tid1_apis.iter().collect();
+        tid1_sorted.sort_by(|a, b| b.1.exec_ns.cmp(&a.1.exec_ns));
+        println!("  Top 15 tid=1 APIs by Exec Time:");
+        for (label, a) in tid1_sorted.into_iter().take(15) {
+            let ms = a.exec_ns as f64 / 1e6;
+            println!(
+                "    {:8} calls | {:8.1} ms ({:5.1}% | {:5.2} ms/frame) | {}",
+                a.calls,
+                ms,
+                ms * 100.0 / elapsed_ms.max(1.0),
+                ms / frames,
+                label
+            );
+        }
 
         println!("\n--- Per-Thread Activity ---");
         let mut tids: Vec<u32> = st

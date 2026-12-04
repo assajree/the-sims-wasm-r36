@@ -32,6 +32,16 @@ static MP3_OK: AtomicU64 = AtomicU64::new(0);
 static MP3_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static MP3_RESETS: AtomicU64 = AtomicU64::new(0);
 static MP3_NONZERO: AtomicU64 = AtomicU64::new(0);
+static ISO_WALL_OK: AtomicU64 = AtomicU64::new(0);
+static ISO_WALL_FB: AtomicU64 = AtomicU64::new(0);
+static ISO_MASKED_OK: AtomicU64 = AtomicU64::new(0);
+static ISO_MASKED_FB: AtomicU64 = AtomicU64::new(0);
+static GC_SWEEP_OK: AtomicU64 = AtomicU64::new(0);
+static GC_SWEEP_YIELD: AtomicU64 = AtomicU64::new(0);
+static SPR_ZBLIT_OK: AtomicU64 = AtomicU64::new(0);
+static SPR_ZBLIT_FB: AtomicU64 = AtomicU64::new(0);
+static MP3_REINT_OK: AtomicU64 = AtomicU64::new(0);
+static PACODE_MAT_OK: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
 fn rle8_fb(reason: usize) -> i32 {
@@ -53,10 +63,36 @@ pub fn dump_kernel_stats() {
     let mp3_fb = MP3_FALLBACK.load(Ordering::Relaxed);
     let mp3_rst = MP3_RESETS.load(Ordering::Relaxed);
     let mp3_nz = MP3_NONZERO.load(Ordering::Relaxed);
-    if rle_ok > 0 || !rle_fb.is_empty() || mp3_ok > 0 || mp3_fb > 0 {
+    let wall_ok = ISO_WALL_OK.load(Ordering::Relaxed);
+    let wall_fb = ISO_WALL_FB.load(Ordering::Relaxed);
+    let mask_ok = ISO_MASKED_OK.load(Ordering::Relaxed);
+    let mask_fb = ISO_MASKED_FB.load(Ordering::Relaxed);
+    let gc_ok = GC_SWEEP_OK.load(Ordering::Relaxed);
+    let gc_yd = GC_SWEEP_YIELD.load(Ordering::Relaxed);
+    let sz_ok = SPR_ZBLIT_OK.load(Ordering::Relaxed);
+    let sz_fb = SPR_ZBLIT_FB.load(Ordering::Relaxed);
+    let reint_ok = MP3_REINT_OK.load(Ordering::Relaxed);
+    let mat_ok = PACODE_MAT_OK.load(Ordering::Relaxed);
+    if rle_ok > 0
+        || !rle_fb.is_empty()
+        || mp3_ok > 0
+        || mp3_fb > 0
+        || wall_ok > 0
+        || mask_ok > 0
+        || gc_ok > 0
+        || sz_ok > 0
+        || reint_ok > 0
+        || mat_ok > 0
+    {
         println!("\n--- Native Kernel Diagnostics ---");
         println!("  RLE8 (op=8): ok={rle_ok}, fallbacks={rle_fb:?}");
         println!("  MP3 (op=10): ok={mp3_ok}, nonzero={mp3_nz}, fallback={mp3_fb}, resets={mp3_rst}");
+        println!("  IsoWallCols (op=14): ok={wall_ok}, fallback={wall_fb}");
+        println!("  IsoMaskedSpan (op=15): ok={mask_ok}, fallback={mask_fb}");
+        println!("  CacheGcSweep (op=16): done={gc_ok}, yield={gc_yd}");
+        println!("  IsoSpriteZBlit (op=17): ok={sz_ok}, fallback={sz_fb}");
+        println!("  Mp3Reinterleave (op=18): ok={reint_ok}");
+        println!("  PacodeMat3x3 (op=19): ok={mat_ok}");
     }
 }
 
@@ -172,6 +208,12 @@ pub fn handle_native_kernel(
         11 => mp3_deinterleave_pcm(caller),
         12 => iso_floor_span(caller),
         13 => hash_iter_next(caller),
+        14 => iso_wall_cols(caller),
+        15 => iso_masked_span(caller),
+        16 => cache_gc_sweep(caller),
+        17 => iso_sprite_z_blit(caller),
+        18 => mp3_reinterleave(caller),
+        19 => pacode_mat3x3(caller),
         _ => 0,
     }
 }
@@ -1870,5 +1912,731 @@ fn hash_iter_next(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     set_reg(&regs, caller, EAX, iter);
     set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
     set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+    1
+}
+
+/// `op = 14`: Whole-function replacement for `0x0049da72` (294 bytes, `__thiscall`, `ret 8`).
+/// Draws isometric wall vertical color + Z-buffer columns (both clipped and unclipped paths),
+/// eliminating `0x49da9e` + `0x49db12` (`~3.31%` of house-panning Guest CPU).
+fn iso_wall_cols(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let this_ptr = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(esp, 12, mem_len)
+        || !within(this_ptr, 0x380, mem_len)
+        || !within(0x6f0bbc, 0x1c, mem_len)
+    {
+        ISO_WALL_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let ret_addr = unsafe { read_u32_le(base, esp) };
+
+    // Early-out if [this + 0x37c] != 0.
+    let guard = unsafe { read_u32_le(base, this_ptr.wrapping_add(0x37c)) };
+    if guard != 0 {
+        ISO_WALL_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+        return 1;
+    }
+
+    let list_ptr = unsafe { read_u32_le(base, esp.wrapping_add(4)) };
+    let clipped = (unsafe { read_u32_le(base, esp.wrapping_add(8)) } & 0xff) != 0;
+    if !within(list_ptr, 0x14, mem_len) {
+        ISO_WALL_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let z_val = unsafe { read_u16_le(base, this_ptr.wrapping_add(0x18)) as u16 };
+    let cur_start = unsafe { read_u32_le(base, list_ptr.wrapping_add(0x0c)) };
+    let cur_end = unsafe { read_u32_le(base, list_ptr.wrapping_add(0x10)) };
+    if cur_start == cur_end {
+        ISO_WALL_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+        return 1;
+    }
+    if cur_end < cur_start
+        || ((cur_end - cur_start) % 0x28) != 0
+        || !within(cur_start, cur_end - cur_start, mem_len)
+    {
+        ISO_WALL_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let color_stride = unsafe { read_u32_le(base, 0x6f0bbc) };
+    let color_base = unsafe { read_u32_le(base, 0x6f0bcc) };
+    let z_base = unsafe { read_u32_le(base, 0x6f0bd0) };
+    let z_stride = unsafe { read_u32_le(base, 0x6f0bd4) };
+    let clip_top = unsafe { read_u16_le(base, 0x6f0bc0) as i16 as i32 };
+    let clip_bottom = unsafe { read_u16_le(base, 0x6f0bc4) as i16 as i32 };
+    let clip_width = unsafe { read_u16_le(base, 0x6f0bc6) as i16 as i32 };
+
+    // Pre-validate all column writes before mutating memory so fallback is clean.
+    let mut cur = cur_start;
+    while cur < cur_end {
+        let y_bot = unsafe { read_u32_le(base, cur.wrapping_add(0x18)) as i32 };
+        let x = unsafe { read_u32_le(base, cur.wrapping_add(0x1c)) as i32 };
+        let h = unsafe { read_u32_le(base, cur.wrapping_add(0x24)) as i32 };
+        let (y_start, count) = if clipped {
+            let y_top = y_bot.wrapping_sub(h).wrapping_add(1);
+            if x < 0 || x >= clip_width || y_bot < clip_top || y_top >= clip_bottom {
+                cur += 0x28;
+                continue;
+            }
+            let y0 = y_top.max(clip_top);
+            let y1 = y_bot.min(clip_bottom - 1);
+            if y1 < y0 {
+                cur += 0x28;
+                continue;
+            }
+            (y1, (y1 - y0 + 1) as u32)
+        } else {
+            if h <= 0 {
+                cur += 0x28;
+                continue;
+            }
+            (y_bot, h as u32)
+        };
+        let c_hi = color_base
+            .wrapping_add((y_start as u32).wrapping_mul(color_stride))
+            .wrapping_add((x as u32).wrapping_shl(1));
+        let z_hi = z_base
+            .wrapping_add((y_start as u32).wrapping_mul(z_stride))
+            .wrapping_add((x as u32).wrapping_shl(1));
+        let c_span = (count - 1).checked_mul(color_stride);
+        let z_span = (count - 1).checked_mul(z_stride);
+        let (Some(cs), Some(zs)) = (c_span, z_span) else {
+            ISO_WALL_FB.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        };
+        if c_hi < cs
+            || z_hi < zs
+            || !within(c_hi, 2, mem_len)
+            || !within(z_hi, 2, mem_len)
+        {
+            ISO_WALL_FB.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+        cur += 0x28;
+    }
+
+    let z_bytes = z_val.to_le_bytes();
+    let c_step = color_stride as usize;
+    let z_step = z_stride as usize;
+    let mut cur = cur_start;
+    unsafe {
+        while cur < cur_end {
+            let y_bot = read_u32_le(base, cur.wrapping_add(0x18)) as i32;
+            let x = read_u32_le(base, cur.wrapping_add(0x1c)) as i32;
+            let color = (read_u16_le(base, cur.wrapping_add(0x20)) as u16).to_le_bytes();
+            let h = read_u32_le(base, cur.wrapping_add(0x24)) as i32;
+            let (y_start, mut count) = if clipped {
+                let y_top = y_bot.wrapping_sub(h).wrapping_add(1);
+                if x < 0 || x >= clip_width || y_bot < clip_top || y_top >= clip_bottom {
+                    cur += 0x28;
+                    continue;
+                }
+                let y0 = y_top.max(clip_top);
+                let y1 = y_bot.min(clip_bottom - 1);
+                if y1 < y0 {
+                    cur += 0x28;
+                    continue;
+                }
+                (y1, (y1 - y0 + 1) as u32)
+            } else {
+                if h <= 0 {
+                    cur += 0x28;
+                    continue;
+                }
+                (y_bot, h as u32)
+            };
+            let mut cp = base.add(
+                color_base
+                    .wrapping_add((y_start as u32).wrapping_mul(color_stride))
+                    .wrapping_add((x as u32).wrapping_shl(1)) as usize,
+            );
+            let mut zp = base.add(
+                z_base
+                    .wrapping_add((y_start as u32).wrapping_mul(z_stride))
+                    .wrapping_add((x as u32).wrapping_shl(1)) as usize,
+            );
+            while count > 0 {
+                *cp = color[0];
+                *cp.add(1) = color[1];
+                *zp = z_bytes[0];
+                *zp.add(1) = z_bytes[1];
+                count -= 1;
+                if count > 0 {
+                    cp = cp.sub(c_step);
+                    zp = zp.sub(z_step);
+                }
+            }
+            cur += 0x28;
+        }
+    }
+
+    ISO_WALL_OK.fetch_add(1, Ordering::Relaxed);
+    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+    set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+    1
+}
+
+/// `op = 15`: Mid-function block-jump kernel `0x49ef5f -> 0x49efb3` inside `0x0049ee29`.
+/// Performs masked Z-tested 8->16bpp isometric floor/wall span drawing, eliminating `0x49ef5f` (`~1.97%`).
+fn iso_masked_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let ebp = get_reg(&regs, caller, EBP);
+    let edx_i = get_reg(&regs, caller, EDX) as i32;
+    let ebx_i = get_reg(&regs, caller, EBX) as i32;
+    let edi = get_reg(&regs, caller, EDI);
+
+    if edx_i < 0 || ebx_i <= edx_i {
+        ISO_MASKED_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if ebp < 0x48
+        || !within(ebp - 0x48, 0x80, mem_len)
+        || !within(0x668440, 256, mem_len)
+    {
+        ISO_MASKED_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (mask_row, z_bias, src_row, palette, color_delta) = unsafe {
+        (
+            read_u32_le(base, ebp.wrapping_add(0x34)),
+            read_u32_le(base, ebp.wrapping_add(0x14)) as i32,
+            read_u32_le(base, ebp.wrapping_add(0x0c)),
+            read_u32_le(base, ebp.wrapping_add(0x1c)),
+            read_u32_le(base, ebp.wrapping_sub(0x08)),
+        )
+    };
+
+    let start_x = edx_i as u32;
+    let end_x = ebx_i as u32;
+    let span = end_x - start_x;
+    let color_start = edi.wrapping_add(color_delta);
+
+    if !within(mask_row.wrapping_add(start_x), span, mem_len)
+        || !within(src_row.wrapping_add(start_x), span, mem_len)
+        || !within(edi, span.saturating_mul(2), mem_len)
+        || !within(color_start, span.saturating_mul(2), mem_len)
+        || !within(palette, 512, mem_len)
+    {
+        ISO_MASKED_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    // Load the 8 possible Z-table pointers & biases from [ebp-0x48..ebp-0x28] and [ebp-0x28..ebp-0x08].
+    let mut z_ptrs = [0u32; 8];
+    let mut z_offs = [0i32; 8];
+    unsafe {
+        for k in 0..8usize {
+            z_ptrs[k] = read_u32_le(base, ebp - 0x48 + (k as u32) * 4);
+            z_offs[k] = read_u32_le(base, ebp - 0x28 + (k as u32) * 4) as i32;
+        }
+    }
+
+    // Pre-scan active mask bytes to verify every referenced k < 8 and z_ptrs[k] is in bounds.
+    unsafe {
+        let lut = base.add(0x668440);
+        let mask_p = base.add(mask_row as usize);
+        let mut x = start_x;
+        while x < end_x {
+            let m = *mask_p.add(x as usize);
+            if m != 0xff {
+                let k = *lut.add(m as usize) as usize;
+                if k >= 8 || !within(z_ptrs[k].wrapping_add(x.wrapping_mul(2)), 2, mem_len) {
+                    ISO_MASKED_FB.fetch_add(1, Ordering::Relaxed);
+                    return 0;
+                }
+            }
+            x += 1;
+        }
+    }
+
+    unsafe {
+        let lut = base.add(0x668440);
+        let mask_p = base.add(mask_row as usize);
+        let src_p = base.add(src_row as usize);
+        let pal_p = base.add(palette as usize);
+        let mut z_dst = base.add(edi as usize);
+        let mut c_dst = base.add(color_start as usize);
+        let mut x = start_x;
+        while x < end_x {
+            let mp = mask_p.add(x as usize);
+            let m = *mp;
+            if m != 0xff {
+                *mp = 0xff;
+                let k = *lut.add(m as usize) as usize;
+                let zp = base.add(z_ptrs[k].wrapping_add(x.wrapping_mul(2)) as usize);
+                let z_new = i32::from(u16::from_le_bytes([*zp, *zp.add(1)]))
+                    .wrapping_add(z_offs[k])
+                    .wrapping_add(z_bias);
+                let z_cur = i32::from(u16::from_le_bytes([*z_dst, *z_dst.add(1)])).wrapping_add(1);
+                if z_new <= z_cur {
+                    let zb = (z_new as u16).to_le_bytes();
+                    *z_dst = zb[0];
+                    *z_dst.add(1) = zb[1];
+                    let idx = usize::from(*src_p.add(x as usize));
+                    let pp = pal_p.add(idx * 2);
+                    *c_dst = *pp;
+                    *c_dst.add(1) = *pp.add(1);
+                }
+            }
+            x += 1;
+            z_dst = z_dst.add(2);
+            c_dst = c_dst.add(2);
+        }
+    }
+
+    ISO_MASKED_OK.fetch_add(1, Ordering::Relaxed);
+    set_reg(&regs, caller, EDX, end_x);
+    set_reg(&regs, caller, EDI, edi.wrapping_add(span.wrapping_mul(2)));
+    1
+}
+
+/// `op = 16`: Mid-function block-jump kernel `0x5a0457 -> 0x5a0479` inside `0x005a042b`.
+/// Fast-scans the hashtable iterator `[ebp-8]` skipping entries that fail `0x5a38fd`'s
+/// three null/zero guards (`[node+0x2c] != 0 && byte[node+0x30] != 0 && [node+0x34] != 0`),
+/// eliminating `0x5a0457` + `0x5a38fd` (`~24.25%` of Guest CPU).
+fn cache_gc_sweep(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let ebp = get_reg(&regs, caller, EBP);
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if ebp < 8 || !within(ebp - 8, 8, mem_len) {
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let mut node = unsafe { read_u32_le(base, ebp - 8) };
+    if node == 0 {
+        GC_SWEEP_OK.fetch_add(1, Ordering::Relaxed);
+        return 1;
+    }
+    let table = unsafe { read_u32_le(base, ebp - 4) };
+    if !within(table, 12, mem_len) {
+        return 0;
+    }
+    let (begin, end) = unsafe {
+        (
+            read_u32_le(base, table.wrapping_add(4)),
+            read_u32_le(base, table.wrapping_add(8)),
+        )
+    };
+    if end < begin || ((end - begin) & 3) != 0 {
+        return 0;
+    }
+    let count = (end - begin) >> 2;
+    if count == 0 || !within(begin, end - begin, mem_len) {
+        return 0;
+    }
+
+    let mut bucket_idx: Option<u32> = None;
+    let mut visited = 0u32;
+    const MAX_VISITED: u32 = 1_000_000;
+
+    while node != 0 {
+        if visited >= MAX_VISITED || !within(node, 0x38, mem_len) {
+            unsafe { write_u32_le(base, ebp - 8, node) };
+            return 0;
+        }
+        visited += 1;
+
+        // Check `0x5a0460` + `0x5a38fd` entry guards (note: ecx = node + 4):
+        //   [node + 0x2c] != 0  ([ecx + 0x28])
+        //   byte[node + 0x30] != 0  (byte[ecx + 0x2c])
+        //   [node + 0x34] != 0  ([ecx + 0x30])
+        let needs_call = unsafe {
+            let v2c = read_u32_le(base, node.wrapping_add(0x2c));
+            if v2c == 0 {
+                false
+            } else {
+                let b30 = *base.add(node.wrapping_add(0x30) as usize);
+                if b30 == 0 {
+                    false
+                } else {
+                    read_u32_le(base, node.wrapping_add(0x34)) != 0
+                }
+            }
+        };
+        if needs_call {
+            unsafe { write_u32_le(base, ebp - 8, node) };
+            GC_SWEEP_YIELD.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+
+        // Advance to next node in chain or next non-empty bucket.
+        let next = unsafe { read_u32_le(base, node) };
+        if next != 0 {
+            node = next;
+            continue;
+        }
+
+        // Chain ended: compute initial bucket index once via 0x5b8dba string hash if needed.
+        let mut idx = if let Some(b) = bucket_idx {
+            b.wrapping_add(1)
+        } else {
+            let str_ptr = unsafe { read_u32_le(base, node.wrapping_add(8)) };
+            if !within(str_ptr, 1, mem_len) {
+                unsafe { write_u32_le(base, ebp - 8, node) };
+                return 0;
+            }
+            let max_scan = (mem_len - (str_ptr as usize)).min(4096);
+            let mut hash = 0u32;
+            let mut terminated = false;
+            unsafe {
+                let sp = base.add(str_ptr as usize);
+                for i in 0..max_scan {
+                    let b = *sp.add(i);
+                    if b == 0 {
+                        terminated = true;
+                        break;
+                    }
+                    let sx = (b as i8) as i32 as u32;
+                    hash = hash.wrapping_add(sx).wrapping_mul(0x401);
+                    hash ^= hash >> 6;
+                }
+            }
+            if !terminated {
+                unsafe { write_u32_le(base, ebp - 8, node) };
+                return 0;
+            }
+            let t1 = hash.wrapping_mul(9);
+            let final_hash = (t1 ^ (t1 >> 11)).wrapping_mul(0x8001);
+            (final_hash % count).wrapping_add(1)
+        };
+
+        let mut found = 0u32;
+        unsafe {
+            while idx < count {
+                let b = read_u32_le(base, begin.wrapping_add(idx.wrapping_mul(4)));
+                if b != 0 {
+                    found = b;
+                    bucket_idx = Some(idx);
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        node = found;
+    }
+
+    unsafe { write_u32_le(base, ebp - 8, 0) };
+    GC_SWEEP_OK.fetch_add(1, Ordering::Relaxed);
+    1
+}
+
+/// `op = 17`: Whole-function replacement for `0x004bbf78` (761 bytes, `cdecl`, `ret`).
+/// Single-pass Z-tested 8->16bpp isometric sprite span blitter, eliminating
+/// `0x4bbfcc` + `0x4bc03a` + `0x4bc1d9` + `0x4bc241` (`~9.27%` of Guest CPU).
+fn iso_sprite_z_blit(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(esp, 0x24, mem_len) {
+        SPR_ZBLIT_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, count_i, src, dst_color, dst_z, pal, z_bias, z_lut, step_i) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp.wrapping_add(0x04)) as i32,
+            read_u32_le(base, esp.wrapping_add(0x08)),
+            read_u32_le(base, esp.wrapping_add(0x0c)),
+            read_u32_le(base, esp.wrapping_add(0x10)),
+            read_u32_le(base, esp.wrapping_add(0x14)),
+            read_u32_le(base, esp.wrapping_add(0x18)) as i32,
+            read_u32_le(base, esp.wrapping_add(0x1c)),
+            read_u32_le(base, esp.wrapping_add(0x20)) as i32,
+        )
+    };
+
+    if count_i <= 0 {
+        SPR_ZBLIT_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+        return 1;
+    }
+    if count_i > 160 {
+        SPR_ZBLIT_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let count = count_i as u32;
+    let dst_bytes = count * 2;
+    let Some((src_min, src_len)) = plane_bounds(src, step_i, 2, count, mem_len) else {
+        SPR_ZBLIT_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    };
+
+    if !within(dst_color, dst_bytes, mem_len)
+        || !within(dst_z, dst_bytes, mem_len)
+        || !within(pal, 512, mem_len)
+        || !within(z_lut, 512, mem_len)
+        || !disjoint(dst_color, dst_bytes, src_min, src_len)
+        || !disjoint(dst_z, dst_bytes, src_min, src_len)
+        || !disjoint(dst_color, dst_bytes, pal, 512)
+        || !disjoint(dst_z, dst_bytes, pal, 512)
+        || !disjoint(dst_color, dst_bytes, z_lut, 512)
+        || !disjoint(dst_z, dst_bytes, z_lut, 512)
+        || !disjoint(dst_color, dst_bytes, dst_z, dst_bytes)
+    {
+        SPR_ZBLIT_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    unsafe {
+        let mut sp = base.add(src as usize);
+        let mut dc = base.add(dst_color as usize);
+        let mut dz = base.add(dst_z as usize);
+        let pal_p = base.add(pal as usize);
+        let zlut_p = base.add(z_lut as usize);
+        let step = step_i as isize;
+        let mut rem = count;
+        while rem > 0 {
+            let z_idx = usize::from(*sp);
+            let p_idx = usize::from(*sp.add(1));
+            let zl = zlut_p.add(z_idx * 2);
+            let z_new = i32::from(i16::from_le_bytes([*zl, *zl.add(1)])).wrapping_add(z_bias);
+            let z_cur = i32::from(u16::from_le_bytes([*dz, *dz.add(1)]));
+            if z_new <= z_cur {
+                let zb = (z_new as u16).to_le_bytes();
+                *dz = zb[0];
+                *dz.add(1) = zb[1];
+                let pp = pal_p.add(p_idx * 2);
+                *dc = *pp;
+                *dc.add(1) = *pp.add(1);
+            }
+            rem -= 1;
+            if rem > 0 {
+                sp = sp.offset(step);
+                dc = dc.add(2);
+                dz = dz.add(2);
+            }
+        }
+    }
+
+    SPR_ZBLIT_OK.fetch_add(1, Ordering::Relaxed);
+    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+    set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+    1
+}
+
+/// `op = 18`: Mid-function block-jump kernel `0x5f8ff7 -> 0x5f904e` inside `0x005f8eaa`.
+/// Interleaves decoded MP3 PCM channels (`[esi+0x1060]` / `[esi+0x1064]`) into output
+/// buffer `ebx`, eliminating `0x5f8ff7` (`~3.60%` of Guest CPU).
+fn mp3_reinterleave(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let esi = get_reg(&regs, caller, ESI);
+    let ebp = get_reg(&regs, caller, EBP);
+    let ebx = get_reg(&regs, caller, EBX);
+    let ecx = get_reg(&regs, caller, ECX);
+    let eax = get_reg(&regs, caller, EAX);
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(esi, 0x1080, mem_len) || !within(ebp.wrapping_add(0x0c), 4, mem_len) {
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (written, limit, channels, right_ptr) = unsafe {
+        (
+            read_u32_le(base, esi.wrapping_add(0x1058)),
+            read_u32_le(base, ebp.wrapping_add(0x0c)),
+            read_u16_le(base, esi.wrapping_add(0x107c)) as u16,
+            read_u32_le(base, esi.wrapping_add(0x1064)),
+        )
+    };
+
+    if ecx >= eax || written >= limit {
+        MP3_REINT_OK.fetch_add(1, Ordering::Relaxed);
+        return 1;
+    }
+    if channels != 1 && channels != 2 {
+        return 0;
+    }
+    let left_bytes = eax - ecx;
+    if (left_bytes & 1) != 0 {
+        return 0;
+    }
+    let avail_src = left_bytes >> 1;
+    let avail_dst = limit - written;
+    let n = avail_src.min(avail_dst);
+    let src_bytes = n * 2;
+    let dst_bytes = n * u32::from(channels) * 2;
+
+    if !within(ecx, src_bytes, mem_len)
+        || !within(ebx, dst_bytes, mem_len)
+        || (channels == 2 && !within(right_ptr, src_bytes, mem_len))
+        || !disjoint(ebx, dst_bytes, ecx, src_bytes)
+        || (channels == 2 && !disjoint(ebx, dst_bytes, right_ptr, src_bytes))
+    {
+        return 0;
+    }
+
+    unsafe {
+        let lp = base.add(ecx as usize);
+        let dp = base.add(ebx as usize);
+        if channels == 2 {
+            let rp = base.add(right_ptr as usize);
+            let mut i = 0usize;
+            let count = n as usize;
+            while i < count {
+                let si = i * 2;
+                let di = i * 4;
+                *dp.add(di) = *lp.add(si);
+                *dp.add(di + 1) = *lp.add(si + 1);
+                *dp.add(di + 2) = *rp.add(si);
+                *dp.add(di + 3) = *rp.add(si + 1);
+                i += 1;
+            }
+            write_u32_le(base, esi.wrapping_add(0x1064), right_ptr.wrapping_add(src_bytes));
+        } else {
+            std::ptr::copy_nonoverlapping(lp, dp, src_bytes as usize);
+        }
+        let new_left = ecx.wrapping_add(src_bytes);
+        write_u32_le(base, esi.wrapping_add(0x1060), new_left);
+        write_u32_le(base, esi.wrapping_add(0x1058), written.wrapping_add(n));
+        set_reg(&regs, caller, ECX, new_left);
+        set_reg(&regs, caller, EBX, ebx.wrapping_add(dst_bytes));
+    }
+
+    MP3_REINT_OK.fetch_add(1, Ordering::Relaxed);
+    1
+}
+
+/// `op = 19`: Mid-function block-jump kernel `0x665540 -> 0x6655a9` inside `0x00665413` (`PACODE`).
+/// Transforms `esi` 3D vertices by 3x3 matrix `edx` + translation `ecx` in native f64->f32 math,
+/// eliminating `0x665540` (`~4.55%` of Guest CPU).
+fn pacode_mat3x3(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let ebx = get_reg(&regs, caller, EBX);
+    let eax = get_reg(&regs, caller, EAX);
+    let edx = get_reg(&regs, caller, EDX);
+    let ecx = get_reg(&regs, caller, ECX);
+    let esi = get_reg(&regs, caller, ESI);
+
+    if esi == 0 {
+        return 0;
+    }
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(0x6d200c, 8, mem_len) || !within(edx, 36, mem_len) || !within(ecx, 12, mem_len) {
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (src_stride, dst_stride) = unsafe {
+        (
+            read_u32_le(base, 0x6d200c) as i32,
+            read_u32_le(base, 0x6d2010) as i32,
+        )
+    };
+
+    let Some((src_min, src_len)) = plane_bounds(ebx, src_stride, 12, esi, mem_len) else {
+        return 0;
+    };
+    let Some((dst_min, dst_len)) = plane_bounds(eax, dst_stride, 12, esi, mem_len) else {
+        return 0;
+    };
+    if !disjoint(dst_min, dst_len, edx, 36)
+        || !disjoint(dst_min, dst_len, ecx, 12)
+        || (ebx != eax && !disjoint(dst_min, dst_len, src_min, src_len))
+    {
+        return 0;
+    }
+
+    #[inline(always)]
+    unsafe fn read_f32_le(p: *const u8) -> f64 {
+        f64::from(f32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]))
+    }
+    #[inline(always)]
+    unsafe fn write_f32_le(p: *mut u8, v: f64) {
+        let b = (v as f32).to_le_bytes();
+        *p = b[0];
+        *p.add(1) = b[1];
+        *p.add(2) = b[2];
+        *p.add(3) = b[3];
+    }
+
+    unsafe {
+        let mp = base.add(edx as usize);
+        let m00 = read_f32_le(mp);
+        let m01 = read_f32_le(mp.add(4));
+        let m02 = read_f32_le(mp.add(8));
+        let m10 = read_f32_le(mp.add(12));
+        let m11 = read_f32_le(mp.add(16));
+        let m12 = read_f32_le(mp.add(20));
+        let m20 = read_f32_le(mp.add(24));
+        let m21 = read_f32_le(mp.add(28));
+        let m22 = read_f32_le(mp.add(32));
+
+        let bp = base.add(ecx as usize);
+        let bx = read_f32_le(bp);
+        let by = read_f32_le(bp.add(4));
+        let bz = read_f32_le(bp.add(8));
+
+        let mut sp = base.add(ebx as usize);
+        let mut dp = base.add(eax as usize);
+        let ss = src_stride as isize;
+        let ds = dst_stride as isize;
+        let mut rem = esi;
+        while rem > 0 {
+            let x = read_f32_le(sp);
+            let y = read_f32_le(sp.add(4));
+            let z = read_f32_le(sp.add(8));
+            let ox = x * m00 + y * m10 + z * m20 + bx;
+            let oy = x * m01 + y * m11 + z * m21 + by;
+            let oz = x * m02 + y * m12 + z * m22 + bz;
+            write_f32_le(dp, ox);
+            write_f32_le(dp.add(4), oy);
+            write_f32_le(dp.add(8), oz);
+            rem -= 1;
+            if rem > 0 {
+                sp = sp.offset(ss);
+                dp = dp.offset(ds);
+            }
+        }
+    }
+
+    let new_ebx = ebx.wrapping_add(esi.wrapping_mul(src_stride as u32));
+    let last_edi = eax.wrapping_add((esi - 1).wrapping_mul(dst_stride as u32));
+    let new_eax = eax.wrapping_add(esi.wrapping_mul(dst_stride as u32));
+    set_reg(&regs, caller, EBX, new_ebx);
+    set_reg(&regs, caller, EDI, last_edi);
+    set_reg(&regs, caller, EAX, new_eax);
+    set_reg(&regs, caller, ESI, 0);
+
+    PACODE_MAT_OK.fetch_add(1, Ordering::Relaxed);
     1
 }

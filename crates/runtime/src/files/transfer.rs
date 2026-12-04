@@ -15,10 +15,6 @@ impl Files {
         let Some(file) = self.handles.get_mut(&args[0]) else {
             return Ok((failure, 6));
         };
-        let linked = self
-            .entries
-            .get(&file.path)
-            .is_some_and(|node| Rc::ptr_eq(node, &file.node));
         match name {
             "GetFileSize" => {
                 let size = file.node.borrow().size();
@@ -52,24 +48,34 @@ impl Files {
                     return Ok((0, 87));
                 }
                 write_u32(process, args[3], 0)?;
-                let node = file.node.borrow();
                 let req = args[2] as usize;
-                let length = if req <= 4096 {
-                    let mut stack_buf = [0u8; 4096];
-                    let n = node.read_into_slice(file.position, &mut stack_buf[..req])?;
-                    process.write(args[1], &stack_buf[..n])?;
-                    n
+                let length = if req == 0 {
+                    0
                 } else {
-                    let bytes = node.read(file.position, req)?;
-                    let n = bytes.len();
-                    process.write(args[1], &bytes)?;
-                    n
+                    let node = file.node.borrow();
+                    if let Some(dst) = process.slice_mut(args[1], req) {
+                        node.read_into_slice(file.position, dst)?
+                    } else if req <= 4096 {
+                        let mut stack_buf = [0u8; 4096];
+                        let n = node.read_into_slice(file.position, &mut stack_buf[..req])?;
+                        process.write(args[1], &stack_buf[..n])?;
+                        n
+                    } else {
+                        let bytes = node.read(file.position, req)?;
+                        let n = bytes.len();
+                        process.write(args[1], &bytes)?;
+                        n
+                    }
                 };
                 write_u32(process, args[3], length as u32)?;
                 file.position += length as u64;
                 Ok((1, 0))
             }
             "WriteFile" => {
+                let linked = self
+                    .entries
+                    .get(&file.path)
+                    .is_some_and(|node| Rc::ptr_eq(node, &file.node));
                 if !file.writable {
                     return Ok((0, 5));
                 }
@@ -116,6 +122,10 @@ impl Files {
                 Ok((1, 0))
             }
             "SetEndOfFile" => {
+                let linked = self
+                    .entries
+                    .get(&file.path)
+                    .is_some_and(|node| Rc::ptr_eq(node, &file.node));
                 if !file.writable {
                     return Ok((0, 5));
                 }
