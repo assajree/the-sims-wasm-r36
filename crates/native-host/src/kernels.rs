@@ -7,7 +7,7 @@
 
 use crate::scheduler::ThreadStoreData;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use symphonia::core::codecs::audio::{
     well_known::CODEC_ID_MP3, AudioCodecParameters, AudioDecoder,
@@ -47,12 +47,17 @@ static ZMASK_OK: AtomicU64 = AtomicU64::new(0);
 static ZMASK_FB: AtomicU64 = AtomicU64::new(0);
 static SHADOW_OK: AtomicU64 = AtomicU64::new(0);
 static SHADOW_FB: AtomicU64 = AtomicU64::new(0);
+static SHADOW_FB_MASK: AtomicU32 = AtomicU32::new(0);
 static EAXA_OK: AtomicU64 = AtomicU64::new(0);
 static EAXA_REFILL: AtomicU64 = AtomicU64::new(0);
 static AABB_OK: AtomicU64 = AtomicU64::new(0);
 static AABB_FB: AtomicU64 = AtomicU64::new(0);
 static UVSPAN_OK: AtomicU64 = AtomicU64::new(0);
 static UVSPAN_FB: AtomicU64 = AtomicU64::new(0);
+static ENTRY32_OK: AtomicU64 = AtomicU64::new(0);
+static ENTRY32_FB: AtomicU64 = AtomicU64::new(0);
+static TRIE_OK: AtomicU64 = AtomicU64::new(0);
+static TRIE_FB: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
 fn rle8_fb(reason: usize) -> i32 {
@@ -89,12 +94,17 @@ pub fn dump_kernel_stats() {
     let zm_fb = ZMASK_FB.load(Ordering::Relaxed);
     let sh_ok = SHADOW_OK.load(Ordering::Relaxed);
     let sh_fb = SHADOW_FB.load(Ordering::Relaxed);
+    let sh_mask = SHADOW_FB_MASK.load(Ordering::Relaxed);
     let xa_ok = EAXA_OK.load(Ordering::Relaxed);
     let xa_rf = EAXA_REFILL.load(Ordering::Relaxed);
     let ab_ok = AABB_OK.load(Ordering::Relaxed);
     let ab_fb = AABB_FB.load(Ordering::Relaxed);
     let uv_ok = UVSPAN_OK.load(Ordering::Relaxed);
     let uv_fb = UVSPAN_FB.load(Ordering::Relaxed);
+    let e32_ok = ENTRY32_OK.load(Ordering::Relaxed);
+    let e32_fb = ENTRY32_FB.load(Ordering::Relaxed);
+    let trie_ok = TRIE_OK.load(Ordering::Relaxed);
+    let trie_fb = TRIE_FB.load(Ordering::Relaxed);
     if rle_ok > 0
         || !rle_fb.is_empty()
         || mp3_ok > 0
@@ -108,9 +118,14 @@ pub fn dump_kernel_stats() {
         || mat_fb > 0
         || zm_ok > 0
         || sh_ok > 0
+        || sh_fb > 0
         || xa_ok > 0
         || ab_ok > 0
         || uv_ok > 0
+        || e32_ok > 0
+        || e32_fb > 0
+        || trie_ok > 0
+        || trie_fb > 0
     {
         println!("\n--- Native Kernel Diagnostics ---");
         println!("  RLE8 (op=8): ok={rle_ok}, fallbacks={rle_fb:?}");
@@ -122,10 +137,12 @@ pub fn dump_kernel_stats() {
         println!("  Mp3Reinterleave (op=18): ok={reint_ok}");
         println!("  PacodeMat3x3 (op=19): ok={mat_ok}, fallback={mat_fb}");
         println!("  IsoZMaskSpan (op=20): ok={zm_ok}, fallback={zm_fb}");
-        println!("  IsoShadowSpan (op=21): ok={sh_ok}, fallback={sh_fb}");
+        println!("  IsoShadowSpan (op=21): ok={sh_ok}, fallback={sh_fb}, mask=0x{sh_mask:x}");
         println!("  EaXaMono (op=22/23): ok={xa_ok}, refill_yield={xa_rf}");
         println!("  VertexAabb (op=24): ok={ab_ok}, fallback={ab_fb}");
         println!("  IsoUvSpan (op=25): ok={uv_ok}, fallback={uv_fb}");
+        println!("  Entry32VecFind (op=26): ok={e32_ok}, fallback={e32_fb}");
+        println!("  TrieStringMatch (op=27): ok={trie_ok}, fallback={trie_fb}");
     }
 }
 
@@ -253,6 +270,8 @@ pub fn handle_native_kernel(
         23 => ea_xa_step_mono_whole(caller),
         24 => vertex_aabb(caller),
         25 => iso_uv_span(caller),
+        26 => entry32_vec_find(caller),
+        27 => trie_string_match(caller),
         _ => 0,
     }
 }
@@ -2914,10 +2933,12 @@ unsafe fn iso_shadow_span_inner(
     g_shift: u8,
 ) -> bool {
     if width <= 0 || width > 4096 {
+        SHADOW_FB_MASK.fetch_or(1 << 2, Ordering::Relaxed);
         return false;
     }
     let shift = g_shift & 31;
     if shift < 2 || !within(lut_base, 0x12a0, mem_len) {
+        SHADOW_FB_MASK.fetch_or(1 << 3, Ordering::Relaxed);
         return false;
     }
     let vis_start_x = start_x.max(clip_left);
@@ -2933,16 +2954,28 @@ unsafe fn iso_shadow_span_inner(
     let dc_addr = dst_c_base.wrapping_add(i_start * 2);
     let dz_addr = dst_z_base.wrapping_add(i_start * 2);
     let bytes2 = span_len * 2;
-    if !within(sh_addr, span_len, mem_len)
-        || !within(dc_addr, bytes2, mem_len)
-        || !within(dz_addr, bytes2, mem_len)
-    {
+    if !within(sh_addr, span_len, mem_len) {
+        SHADOW_FB_MASK.fetch_or(1 << 4, Ordering::Relaxed);
         return false;
     }
-    if !disjoint(dc_addr, bytes2, sh_addr, span_len)
-        || !disjoint(dc_addr, bytes2, dz_addr, bytes2)
-        || !disjoint(dc_addr, bytes2, lut_base, 0x12a0)
-    {
+    if !within(dc_addr, bytes2, mem_len) {
+        SHADOW_FB_MASK.fetch_or(1 << 5, Ordering::Relaxed);
+        return false;
+    }
+    if !within(dz_addr, bytes2, mem_len) {
+        SHADOW_FB_MASK.fetch_or(1 << 6, Ordering::Relaxed);
+        return false;
+    }
+    if !disjoint(dc_addr, bytes2, sh_addr, span_len) {
+        SHADOW_FB_MASK.fetch_or(1 << 7, Ordering::Relaxed);
+        return false;
+    }
+    if !disjoint(dc_addr, bytes2, dz_addr, bytes2) {
+        SHADOW_FB_MASK.fetch_or(1 << 8, Ordering::Relaxed);
+        return false;
+    }
+    if !disjoint(dc_addr, bytes2, lut_base, 0x12a0) {
+        SHADOW_FB_MASK.fetch_or(1 << 9, Ordering::Relaxed);
         return false;
     }
 
@@ -3036,31 +3069,33 @@ unsafe fn iso_shadow_span_inner(
     true
 }
 
-/// `op = 21`: Mid-function block-jump kernel `0x4b14de -> 0x4b1555` inside `0x4b12d3`.
+/// `op = 21`: Mid-function block-jump kernel `0x4b14c7 -> 0x4b1555` inside `0x4b12d3`.
+/// Hooked at the pre-loop setup block (once per row, right after `width <= 0` guard) so
+/// `EDI` = `shadow_base`, `EBX` = `dst_c_base`, `[ebp-0x04]` = `dst_z_base`, `[ebp+0x08]` = `start_x`.
 fn iso_shadow_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     let regs = caller.data().regs();
     let ebp = get_reg(&regs, caller, EBP);
+    let ebx = get_reg(&regs, caller, EBX);
+    let edi = get_reg(&regs, caller, EDI);
 
     let mem = caller.data().memory();
     let data = mem.data_mut(caller.as_context_mut());
     let mem_len = data.len();
     if ebp < 0x24
-        || !within(ebp - 0x24, 0x44, mem_len)
+        || !within(ebp - 0x24, 0x40, mem_len)
         || !within(0x6f0bc2, 6, mem_len)
         || !within(0x6c66ec, 1, mem_len)
     {
+        SHADOW_FB_MASK.fetch_or(1 << 0, Ordering::Relaxed);
         SHADOW_FB.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
 
     let base = data.as_mut_ptr();
     let (
-        i_cur,
         start_x,
         width,
-        shadow_minus_x,
-        dst_c_base,
-        z_delta,
+        dst_z_base,
         shade_bias,
         z_threshold,
         color_stride_px,
@@ -3069,12 +3104,9 @@ fn iso_shadow_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         g_shift,
     ) = unsafe {
         (
-            read_u32_le(base, ebp - 0x0c) as i32,
-            read_u32_le(base, ebp - 0x10) as i32,
+            read_u32_le(base, ebp + 0x08) as i32,
             read_u32_le(base, ebp + 0x18) as i32,
-            read_u32_le(base, ebp + 0x0c),
-            read_u32_le(base, ebp + 0x1c),
-            read_u32_le(base, ebp - 0x14),
+            read_u32_le(base, ebp - 0x04),
             read_u32_le(base, ebp + 0x14) as i32,
             read_u32_le(base, ebp - 0x24) as i32,
             read_u32_le(base, ebp - 0x1c),
@@ -3084,19 +3116,12 @@ fn iso_shadow_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         )
     };
 
-    if i_cur != 0 {
-        SHADOW_FB.fetch_add(1, Ordering::Relaxed);
-        return 0;
-    }
-    let shadow_base = shadow_minus_x.wrapping_add(start_x as u32);
-    let dst_z_base = dst_c_base.wrapping_add(z_delta);
-
     if !unsafe {
         iso_shadow_span_inner(
             base,
             mem_len,
-            shadow_base,
-            dst_c_base,
+            edi,
+            ebx,
             dst_z_base,
             start_x,
             width,
@@ -3621,6 +3646,284 @@ fn iso_uv_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     }
 }
 
+/// Core inner implementation for `op = 26` (`0x5c10f4 -> 0x5c110a` inside `0x5c10b4`).
+/// Pure read-only linear search over a 32-byte `Entry32` vector (`cur..end`, stride `0x20`),
+/// matching `0x5c163f` -> `0x4317d5` (`memcmp` on `{+0x0c: begin, +0x10: end}`) + `u32` tag at `+0x1c`.
+/// Returns `Some(found_or_end_ptr)` on success, or `None` to fall back safely.
+#[inline]
+unsafe fn entry32_vec_find_inner(
+    base: *const u8,
+    mem_len: usize,
+    cur: u32,
+    end: u32,
+    needle: u32,
+) -> Option<u32> {
+    if cur == end {
+        return Some(end);
+    }
+    if end < cur {
+        return None;
+    }
+    let span = end - cur;
+    if (span & 0x1f) != 0 || !within(cur, span, mem_len) || !within(needle, 0x20, mem_len) {
+        return None;
+    }
+
+    let needle_begin = read_u32_le(base, needle + 0x0c);
+    let needle_end = read_u32_le(base, needle + 0x10);
+    let needle_len = needle_end.wrapping_sub(needle_begin);
+    let needle_tag = read_u32_le(base, needle + 0x1c);
+    if needle_len > 0 && !within(needle_begin, needle_len, mem_len) {
+        return None;
+    }
+    let needle_slice = if needle_len > 0 {
+        std::slice::from_raw_parts(base.add(needle_begin as usize), needle_len as usize)
+    } else {
+        &[]
+    };
+
+    let mut p = cur;
+    while p < end {
+        let e_begin = read_u32_le(base, p + 0x0c);
+        let e_end = read_u32_le(base, p + 0x10);
+        let e_len = e_end.wrapping_sub(e_begin);
+        if e_len == needle_len {
+            let e_tag = read_u32_le(base, p + 0x1c);
+            if e_tag == needle_tag {
+                if e_len == 0 {
+                    return Some(p);
+                }
+                if !within(e_begin, e_len, mem_len) {
+                    return None;
+                }
+                let e_slice =
+                    std::slice::from_raw_parts(base.add(e_begin as usize), e_len as usize);
+                if e_slice == needle_slice {
+                    return Some(p);
+                }
+            }
+        }
+        p += 0x20;
+    }
+    Some(end)
+}
+
+/// `op = 26`: Mid-function block-jump kernel `0x5c10f4 -> 0x5c110a` inside `0x5c10b4`.
+/// Eliminates `0x4317d5` (8.94%) + `0x5c10f4` (8.88%) + `0x5c163f` (8.40%) + `0x636310` (0.65%).
+fn entry32_vec_find(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let ebp = get_reg(&regs, caller, EBP);
+    let ebx = get_reg(&regs, caller, EBX);
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if ebp < 0x14 || !within(ebp - 0x14, 0x08, mem_len) {
+        ENTRY32_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_ptr();
+    let (end, needle) = unsafe { (read_u32_le(base, ebp - 0x14), read_u32_le(base, ebp - 0x10)) };
+
+    match unsafe { entry32_vec_find_inner(base, mem_len, ebx, end, needle) } {
+        Some(found) => {
+            set_reg(&regs, caller, EBX, found);
+            ENTRY32_OK.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+        None => {
+            ENTRY32_FB.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+    }
+}
+
+/// Core inner implementation for `op = 27` (`0x472947 -> 0x472aa3` inside `0x4728e9`).
+/// Pure read-only DFS over 20-byte trie nodes (`nodes_begin..nodes_end`), case-insensitive ASCII
+/// matching against `input_ptr[0..input_len]`, returning `Some(best_len)` or `None` to fall back.
+#[inline]
+unsafe fn trie_string_match_inner(
+    base: *const u8,
+    mem_len: usize,
+    this_ptr: u32,
+    str_obj: u32,
+    input_len: i32,
+) -> Option<i32> {
+    if input_len < 0 || !within(this_ptr, 0x10, mem_len) || !within(str_obj, 0x08, mem_len) {
+        return None;
+    }
+    let nodes_begin = read_u32_le(base, this_ptr);
+    let nodes_end = read_u32_le(base, this_ptr + 4);
+    let str_pool = read_u32_le(base, this_ptr + 0x0c);
+    let input_ptr = read_u32_le(base, str_obj + 4);
+
+    let node_count = (nodes_end.wrapping_sub(nodes_begin) as i32) / 20;
+    if node_count <= 0 {
+        return Some(0);
+    }
+    let nodes_bytes = (node_count as u32).checked_mul(20)?;
+    if !within(nodes_begin, nodes_bytes, mem_len) {
+        return None;
+    }
+    if input_len > 0 && !within(input_ptr, input_len as u32, mem_len) {
+        return None;
+    }
+
+    let input_slice = if input_len > 0 {
+        std::slice::from_raw_parts(base.add(input_ptr as usize), input_len as usize)
+    } else {
+        &[]
+    };
+
+    #[inline(always)]
+    fn ascii_lower(b: u8) -> u8 {
+        if (0x41..=0x5a).contains(&b) {
+            b + 0x20
+        } else {
+            b
+        }
+    }
+
+    // Fixed stack array (zero heap alloc): (node_idx, pos, child_slot) matching 12-byte Frame12 in 0x6e5460.
+    let mut stack = [(0i32, 0i32, 0i32); 256];
+    stack[0] = (0, 0, -1);
+    let mut sp: usize = 1;
+    let mut best_len: i32 = 0;
+    let mut steps: u32 = 0;
+
+    while sp > 0 {
+        let (node_idx, pos, _) = stack[sp - 1];
+        steps += 1;
+        if steps > 65536 {
+            return None;
+        }
+        if node_idx < 0 || node_idx >= node_count || pos < 0 {
+            return None;
+        }
+        let node_addr = nodes_begin + (node_idx as u32) * 20;
+        let kind = read_u32_le(base, node_addr + 8) as i32;
+
+        let matched_len: Option<i32> = if kind == 0 || kind == 1 {
+            let n_off = read_u32_le(base, node_addr);
+            let n_len = read_u32_le(base, node_addr + 4) as i32;
+            if n_len < 0 {
+                None
+            } else {
+                let avail = (input_len - pos).max(0);
+                let cmp_len = avail.min(n_len) as usize;
+                let pool_addr = str_pool.wrapping_add(n_off);
+                if cmp_len > 0 && !within(pool_addr, cmp_len as u32, mem_len) {
+                    return None;
+                }
+                let pool_slice = if cmp_len > 0 {
+                    std::slice::from_raw_parts(base.add(pool_addr as usize), cmp_len)
+                } else {
+                    &[]
+                };
+                let inp_off = pos as usize;
+                let mut j = 0usize;
+                while j < cmp_len {
+                    if ascii_lower(input_slice[inp_off + j]) != ascii_lower(pool_slice[j]) {
+                        break;
+                    }
+                    j += 1;
+                }
+                if (j as i32) == n_len {
+                    Some(n_len)
+                } else {
+                    None
+                }
+            }
+        } else {
+            let wild = kind.wrapping_sub(2);
+            if wild >= 0 && (input_len - pos) >= wild {
+                Some(wild)
+            } else {
+                None
+            }
+        };
+
+        if let Some(mlen) = matched_len {
+            let next_pos = pos.wrapping_add(mlen);
+            let child0 = read_u32_le(base, node_addr + 0x0c) as i32;
+            if child0 != -1 {
+                if sp >= stack.len() {
+                    return None;
+                }
+                stack[sp] = (child0, next_pos, 0);
+                sp += 1;
+                continue;
+            }
+            if next_pos > best_len {
+                best_len = next_pos;
+            }
+        }
+
+        // Backtrack: matches 0x472a4a..0x472b0e.
+        while sp > 0 {
+            if sp == 1 {
+                sp = 0;
+                break;
+            }
+            let parent_idx = stack[sp - 2].0;
+            let parent_addr = nodes_begin + (parent_idx as u32) * 20;
+            let child0 = read_u32_le(base, parent_addr + 0x0c) as i32;
+            let child1 = read_u32_le(base, parent_addr + 0x10) as i32;
+            let top = &mut stack[sp - 1];
+            if top.2 == 0 && child0 != child1 {
+                top.2 = 1;
+                top.0 = child1;
+                break;
+            }
+            sp -= 1;
+        }
+    }
+
+    Some(best_len)
+}
+
+/// `op = 27`: Mid-function block-jump kernel `0x472947 -> 0x472aa3` inside `0x4728e9`.
+/// Eliminates `0x472c1a` (4.30%) + `0x472bb6` (2.90%) + `0x472997`/`0x4728e9`/`0x472a89`/`0x4729c2` (7.35%).
+fn trie_string_match(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    let regs = caller.data().regs();
+    let ebp = get_reg(&regs, caller, EBP);
+
+    let mem = caller.data().memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if ebp < 0x1c || !within(ebp - 0x1c, 0x28, mem_len) || !within(0x6e5460, 8, mem_len) {
+        TRIE_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (this_ptr, str_obj, input_len) = unsafe {
+        (
+            read_u32_le(base, ebp - 0x10),
+            read_u32_le(base, ebp + 0x08),
+            read_u32_le(base, ebp - 0x14) as i32,
+        )
+    };
+
+    match unsafe { trie_string_match_inner(base, mem_len, this_ptr, str_obj, input_len) } {
+        Some(best_len) => {
+            unsafe {
+                // Clear static stack vector `0x6e5460` (`end = begin`) and store return value at `[ebp-0x1c]`.
+                let vec_begin = read_u32_le(base, 0x6e5460);
+                write_u32_le(base, 0x6e5464, vec_begin);
+                write_u32_le(base, ebp - 0x1c, best_len as u32);
+            }
+            TRIE_OK.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+        None => {
+            TRIE_FB.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4128,5 +4431,129 @@ mod tests {
             )
         };
         assert_eq!(overlap_res, Err(elem as u32));
+    }
+
+    #[test]
+    fn entry32_vec_find_matches_and_handles_edges() {
+        let mut mem = vec![0u8; 4096];
+        let vec_base = 0x100usize;
+        let needle = 0x200usize;
+        let s_a = 0x300usize;
+        let s_b = 0x320usize;
+        let s_n = 0x340usize;
+        mem[s_a..s_a + 4].copy_from_slice(b"abCD");
+        mem[s_b..s_b + 4].copy_from_slice(b"test");
+        mem[s_n..s_n + 4].copy_from_slice(b"test");
+
+        // Entry 0: same bytes as needle ("test"), wrong tag (1 vs 7)
+        put_u32(&mut mem, vec_base + 0x0c, s_b as u32);
+        put_u32(&mut mem, vec_base + 0x10, (s_b + 4) as u32);
+        put_u32(&mut mem, vec_base + 0x1c, 1);
+
+        // Entry 1: different bytes ("abCD"), same tag (7)
+        put_u32(&mut mem, vec_base + 0x20 + 0x0c, s_a as u32);
+        put_u32(&mut mem, vec_base + 0x20 + 0x10, (s_a + 4) as u32);
+        put_u32(&mut mem, vec_base + 0x20 + 0x1c, 7);
+
+        // Entry 2: exact match ("test", tag 7)
+        put_u32(&mut mem, vec_base + 0x40 + 0x0c, s_b as u32);
+        put_u32(&mut mem, vec_base + 0x40 + 0x10, (s_b + 4) as u32);
+        put_u32(&mut mem, vec_base + 0x40 + 0x1c, 7);
+
+        // Needle: ("test", tag 7)
+        put_u32(&mut mem, needle + 0x0c, s_n as u32);
+        put_u32(&mut mem, needle + 0x10, (s_n + 4) as u32);
+        put_u32(&mut mem, needle + 0x1c, 7);
+
+        let end = (vec_base + 0x60) as u32;
+        let found = unsafe {
+            entry32_vec_find_inner(mem.as_ptr(), mem.len(), vec_base as u32, end, needle as u32)
+        };
+        assert_eq!(found, Some((vec_base + 0x40) as u32));
+
+        // Non-matching tag -> returns end
+        put_u32(&mut mem, needle + 0x1c, 99);
+        let not_found = unsafe {
+            entry32_vec_find_inner(mem.as_ptr(), mem.len(), vec_base as u32, end, needle as u32)
+        };
+        assert_eq!(not_found, Some(end));
+
+        // Empty range -> returns end
+        let empty = unsafe {
+            entry32_vec_find_inner(mem.as_ptr(), mem.len(), end, end, needle as u32)
+        };
+        assert_eq!(empty, Some(end));
+
+        // Unaligned span -> fallback (None)
+        let bad = unsafe {
+            entry32_vec_find_inner(mem.as_ptr(), mem.len(), vec_base as u32, end + 4, needle as u32)
+        };
+        assert_eq!(bad, None);
+    }
+
+    #[test]
+    fn trie_string_match_backtracks_case_insensitive_and_wildcard() {
+        let mut mem = vec![0u8; 4096];
+        let this_ptr = 0x100usize;
+        let str_obj = 0x120usize;
+        let nodes = 0x200usize;
+        let pool = 0x300usize;
+        let input = 0x400usize;
+
+        // Pool strings: "fo" @0 (len 2), "o" @2 (len 1), "obar" @2 (len 4)
+        mem[pool..pool + 6].copy_from_slice(b"foobar");
+        // Input: "FoOBaR!" (len 7)
+        mem[input..input + 7].copy_from_slice(b"FoOBaR!");
+
+        // Node 0: literal "fo", children = (1, 2)
+        put_u32(&mut mem, nodes + 0, 0);
+        put_u32(&mut mem, nodes + 4, 2);
+        put_u32(&mut mem, nodes + 8, 0);
+        put_u32(&mut mem, nodes + 12, 1);
+        put_u32(&mut mem, nodes + 16, 2);
+
+        // Node 1: literal "o", leaf (-1) -> match len 3
+        put_u32(&mut mem, nodes + 20, 2);
+        put_u32(&mut mem, nodes + 24, 1);
+        put_u32(&mut mem, nodes + 28, 1);
+        put_u32(&mut mem, nodes + 32, u32::MAX);
+        put_u32(&mut mem, nodes + 36, u32::MAX);
+
+        // Node 2: literal "obar", child0 = 3, child1 = 3 -> match len 6, then child 3
+        put_u32(&mut mem, nodes + 40, 2);
+        put_u32(&mut mem, nodes + 44, 4);
+        put_u32(&mut mem, nodes + 48, 0);
+        put_u32(&mut mem, nodes + 52, 3);
+        put_u32(&mut mem, nodes + 56, 3);
+
+        // Node 3: wildcard kind = 3 (matches 3-2 = 1 char), leaf (-1) -> match len 7
+        put_u32(&mut mem, nodes + 60, 0);
+        put_u32(&mut mem, nodes + 64, 0);
+        put_u32(&mut mem, nodes + 68, 3);
+        put_u32(&mut mem, nodes + 72, u32::MAX);
+        put_u32(&mut mem, nodes + 76, u32::MAX);
+
+        put_u32(&mut mem, this_ptr, nodes as u32);
+        put_u32(&mut mem, this_ptr + 4, (nodes + 80) as u32);
+        put_u32(&mut mem, this_ptr + 12, pool as u32);
+        put_u32(&mut mem, str_obj + 4, input as u32);
+
+        let best = unsafe {
+            trie_string_match_inner(mem.as_ptr(), mem.len(), this_ptr as u32, str_obj as u32, 7)
+        };
+        assert_eq!(best, Some(7));
+
+        // Shorter input "FOO" (len 3) -> node 1 matches 3, node 2 fails -> best = 3
+        let best3 = unsafe {
+            trie_string_match_inner(mem.as_ptr(), mem.len(), this_ptr as u32, str_obj as u32, 3)
+        };
+        assert_eq!(best3, Some(3));
+
+        // Non-matching input "xx" -> best = 0
+        mem[input..input + 2].copy_from_slice(b"xx");
+        let best0 = unsafe {
+            trie_string_match_inner(mem.as_ptr(), mem.len(), this_ptr as u32, str_obj as u32, 2)
+        };
+        assert_eq!(best0, Some(0));
     }
 }

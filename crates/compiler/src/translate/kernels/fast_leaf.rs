@@ -990,3 +990,124 @@ pub(super) fn emit_bin_search_40_native() -> Seq {
     code.extend([Op::RETURN, Op::END]);
     code
 }
+
+/// Whole-function inline Wasm replacement for `0x41ddb4` (69 bytes, `thiscall(ecx)`, `ret 0`).
+/// Advances a hash-table iterator `this` (`{node_ptr, table_ptr}`) to the next non-null bucket
+/// node (using `movsx key, word [node+4]` unsigned modulo `num_buckets`), returning `eax = ecx`.
+pub(super) fn emit_hash_iter_next2_native() -> Seq {
+    let mut code = vec![Op::BLOCK, 0x40]; // outer fallback block (br 0 -> fallback)
+
+    // Guard 1: esp + 4 <= mem && ecx + 8 <= mem
+    code.extend(within_length(reg(abi::ESP), i64c(4)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(within_length(reg(abi::ECX), i64c(8)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // T1 = node = [ecx]
+    code.extend(load(reg(abi::ECX), Op::I32_LOAD, 2));
+    code.extend(local_set(T1));
+
+    // Guard 2: node + 6 <= mem (covers [node] u32 and [node+4] i16)
+    code.extend(within_length(local_get(T1), i64c(6)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // T2 = next = [node]
+    code.extend(load(local_get(T1), Op::I32_LOAD, 2));
+    code.extend(local_set(T2));
+
+    // If next == 0, scan subsequent hash buckets; otherwise just store [ecx] = next.
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::IF, 0x40]); // br 1 = outer fallback
+
+    // A = table = [ecx + 4]
+    code.extend(load(
+        binary(reg(abi::ECX), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(A));
+    code.extend(within_length(local_get(A), i64c(12)));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+
+    // B = buckets_begin = [table + 4], RES = buckets_end = [table + 8]
+    code.extend(load(
+        binary(local_get(A), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(B));
+    code.extend(load(
+        binary(local_get(A), i32c(8), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(RES));
+
+    // RES = num_buckets = (buckets_end - buckets_begin) >> 2 (arithmetic, matches `sar ebx, 2`)
+    code.extend(binary(
+        binary(local_get(RES), local_get(B), Op::I32_SUB),
+        i32c(2),
+        Op::I32_SHR_S,
+    ));
+    code.extend(local_set(RES));
+    code.extend(binary(local_get(RES), i32c(0), Op::I32_GT_S));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+    code.extend(within_length(
+        local_get(B),
+        binary(extend(local_get(RES)), i64c(2), Op::I64_SHL),
+    ));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+
+    // All guards passed: store [ecx] = 0, compute starting bucket_idx = (key as u32) % num_buckets
+    code.extend(store(reg(abi::ECX), i32c(0)));
+    code.extend(binary(
+        load(
+            binary(local_get(T1), i32c(4), Op::I32_ADD),
+            Op::I32_LOAD16_S,
+            1,
+        ),
+        local_get(RES),
+        Op::I32_REM_U,
+    ));
+    code.extend(local_set(T3));
+
+    // Bucket scan loop: while ++bucket_idx < num_buckets (unsigned)
+    code.extend([Op::BLOCK, 0x40]); // br 1 = break
+    code.extend([Op::LOOP, 0x40]); // br 0 = continue
+    code.extend(binary(local_get(T3), i32c(1), Op::I32_ADD));
+    code.extend(local_set(T3));
+    code.extend(binary(local_get(T3), local_get(RES), Op::I32_GE_U));
+    code.extend([Op::BR_IF, 1]);
+    code.extend(load(
+        binary(
+            local_get(B),
+            binary(local_get(T3), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T2));
+    code.extend(store(reg(abi::ECX), local_get(T2)));
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend([Op::BR, 1, Op::END, Op::END]);
+
+    code.push(Op::ELSE);
+    // Fast path: next != 0 -> [ecx] = next
+    code.extend(store(reg(abi::ECX), local_get(T2)));
+    code.push(Op::END);
+
+    // Return EAX = ECX, ACTUAL_RETURN = [ESP], ESP += 4
+    code.extend(set_reg(abi::EAX, reg(abi::ECX)));
+    code.extend(set_reg(
+        abi::ACTUAL_RETURN,
+        load(reg(abi::ESP), Op::I32_LOAD, 2),
+    ));
+    code.extend(set_reg(
+        abi::ESP,
+        binary(reg(abi::ESP), i32c(4), Op::I32_ADD),
+    ));
+    code.extend([Op::RETURN, Op::END]);
+    code
+}

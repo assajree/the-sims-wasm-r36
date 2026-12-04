@@ -42,6 +42,9 @@ pub(super) enum Kernel {
     EaXaStepMono,
     VertexAabb,
     IsoUvSpan,
+    Entry32VecFind,
+    TrieStringMatch,
+    HashIterNext2,
 }
 
 mod compositor;
@@ -115,7 +118,10 @@ impl Kernel {
             | Self::EaXaDecodeMono
             | Self::EaXaStepMono
             | Self::VertexAabb
-            | Self::IsoUvSpan => None,
+            | Self::IsoUvSpan
+            | Self::Entry32VecFind
+            | Self::TrieStringMatch
+            | Self::HashIterNext2 => None,
         }
     }
 
@@ -327,7 +333,9 @@ impl Kernel {
                 _ => None,
             },
             Self::IsoShadowSpan => match address {
-                0x4b14de => Some(emit_block_jump_call(21, *context.id.get(&0x4b1555)?)),
+                // Hook pre-loop setup block `0x4b14c7` (once per row, after `jle 0x4b1555`) instead
+                // of loop header `0x4b14de` so fallback never crosses Wasm->Host per pixel.
+                0x4b14c7 => Some(emit_block_jump_call(21, *context.id.get(&0x4b1555)?)),
                 _ => None,
             },
             Self::EaXaDecodeMono => match address {
@@ -344,6 +352,20 @@ impl Kernel {
             },
             Self::IsoUvSpan => match address {
                 0x49d957 => Some(emit_block_jump_call(25, *context.id.get(&0x49d9e7)?)),
+                _ => None,
+            },
+            Self::Entry32VecFind => match address {
+                0x5c10f4 => Some(emit_block_jump_call(26, *context.id.get(&0x5c110a)?)),
+                _ => None,
+            },
+            Self::TrieStringMatch => match address {
+                // `0x472945` (`xor edi, edi`, the 99.9999% post-init hot path) falls straight through
+                // to `0x472947`, so `build_segments()` inlines `0x472947` into `0x472945`. Hook both!
+                0x472945 | 0x472947 => Some(emit_block_jump_call(27, *context.id.get(&0x472aa3)?)),
+                _ => None,
+            },
+            Self::HashIterNext2 => match address {
+                0x41ddb4 => Some(fast_leaf::emit_hash_iter_next2_native()),
                 _ => None,
             },
             _ => None,
@@ -389,6 +411,9 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x5fc013 => (341, 0x64626783d24cfb4fu64, Kernel::EaXaStepMono),
         0x5c74c0 => (384, 0x5700db91eb7a3f55u64, Kernel::VertexAabb),
         0x49d914 => (234, 0x428258fbf4692570u64, Kernel::IsoUvSpan),
+        0x5c10b4 => (177, 0x3d5c625da2e479e4u64, Kernel::Entry32VecFind),
+        0x4728e9 => (554, 0x1efc59e0f4ce0eafu64, Kernel::TrieStringMatch),
+        0x41ddb4 => (69, 0x6e281a2f4332cb5au64, Kernel::HashIterNext2),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;
