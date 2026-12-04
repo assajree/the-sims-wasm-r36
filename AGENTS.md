@@ -33,6 +33,7 @@ This document is the authoritative operational and development reference for AI 
 3. **Synchronous Execution**: Prefer synchronous commands (`WaitMsBeforeAsync: 10000`) and avoid manual polling loops; wait for reactive system notifications on long Docker/compiler builds.
 4. **Frontend Restart Ban**: **NEVER** run `systemctl restart playfe.service` or `emulationstation.service` from any menu-launched script (causes 90s systemd cgroup deadlock).
 5. **On-Demand Hardware Testing Only**: Do **NOT** SSH/SFTP deploy to the physical R36H automatically on every edit; deploy and test on hardware when requested or at phase milestones.
+6. **User FPS Report Format**: The user reports live R36H FPS as `<low>-<normal>-<high>` (e.g., `12-32-36` = min `12`, typical `32`, max `36`), or `<low>-<high>` (e.g., `12-36`) when fluctuating without a steady typical value.
 
 ---
 
