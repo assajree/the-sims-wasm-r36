@@ -21,7 +21,8 @@ description: >-
   -e CARGO_HOME=/cargo-cache/cargo -e RUSTUP_HOME=/cargo-cache/rustup -e CARGO_TARGET_DIR=/cargo-cache/target
   ```
   **Always include `-e RUSTUP_HOME=/cargo-cache/rustup`** whenever the repo contains `rust-toolchain.toml` (e.g., pinning `stable` + `wasm32-unknown-unknown` on a `rust:1.88-slim` image); omitting it causes `rustup` to re-download the entire toolchain inside every ephemeral `--rm` container.
-- Base ARM64 cross-compile Docker images on Debian 12 Bookworm (`rust:1.88-slim`, glibc 2.36 <= playOS Debian 13 Trixie glibc 2.41) with `gcc-aarch64-linux-gnu` + `libc6-dev-arm64-cross` + `binutils-aarch64-linux-gnu`.
+- Base ARM64 cross-compile Docker images on Debian 12 Bookworm (`rust:1.88-slim`, glibc 2.36 <= playOS Debian 13 Trixie glibc 2.41) with `gcc-aarch64-linux-gnu` + `libc6-dev-arm64-cross` + `binutils-aarch64-linux-gnu` + `lld`.
+- **Cross-GCC `lld` Symlink & Env-Only `RUSTFLAGS` Trap**: Debian's `lld` package installs only `/usr/bin/ld.lld`, so `aarch64-linux-gnu-gcc -fuse-ld=lld` fails with `collect2: fatal error: cannot find 'ld'` unless you symlink both `/usr/bin/aarch64-linux-gnu-ld.lld` and `/usr/aarch64-linux-gnu/bin/ld.lld` -> `/usr/bin/ld.lld` in the Dockerfile. Pass `-C link-arg=-fuse-ld=lld` strictly via Docker `ENV` (`CARGO_TARGET_{AARCH64,X86_64}_UNKNOWN_LINUX_GNU_RUSTFLAGS`) — **never** hardcode it in `.cargo/config.toml` (breaks Windows MSVC / CI runners without `lld`), and verify via `aarch64-linux-gnu-readelf -p .comment <bin>` (`Linker: Debian LLD`).
 
 ## 2. Large Game WASM -> ARM64 AOT (Wasmtime 51 Feature Parity)
 - **Avoid `wasm2c`** on statically translated PC game binaries (`>10 MiB` / `>10k` functions): it explodes into `>675 MiB` of C source.
@@ -29,11 +30,11 @@ description: >-
   1. Validate: `wasm-validate guest.wasm`.
   2. Compile: `wasmtime compile --target aarch64-unknown-linux-gnu -O opt-level=2 guest.wasm -o guest.aarch64.cwasm` (or in-process via `Config::cranelift_opt_level(OptLevel::Speed)` + `generate_address_map(false)` to shed ~23.5 MiB of `.wasmtime.addrmap`, e.g. `137 MiB -> 113.5 MiB`). **Never use `OptLevel::SpeedAndSize` (`-Os`)** — empirical benchmarks show translated x86→WASM runs **~1.5× slower** under `-Os`.
   3. Verify ARMv8.0-A Cortex-A35 safety via `readelf -x .wasmtime.engine guest.aarch64.cwasm` (`has_lse=0`, `use_bti=0`, `has_pauth=0`).
-  4. **Critical `Cargo.toml` feature parity (no Cranelift!)**: Default `wasmtime 51 compile` CLI embeds GC (`gc-copying`), `threads`, `component-model-async` (`concurrency_support`), and `stack-switching` in `.wasmtime.engine`. Using only `["runtime", "std"]` fails `Module::deserialize_file`. Pin the exact major version with all runtime-side features while excluding `cranelift` (and add `wasmtime/all-arch` to the host-only `jit` feature so the host binary can cross-AOT `aarch64-unknown-linux-gnu` directly):
+  4. **Critical `Cargo.toml` feature parity (no Cranelift + Parallel Host AOT!)**: Default `wasmtime 51 compile` CLI embeds GC (`gc-copying`), `threads`, `component-model-async` (`concurrency_support`), and `stack-switching` in `.wasmtime.engine`. Using only `["runtime", "std"]` fails `Module::deserialize_file`. Pin the exact major version with all runtime-side features while excluding `cranelift`, and add `wasmtime/all-arch` + `wasmtime/parallel-compilation` to the host-only `jit` feature (with `config.parallel_compilation(true)`; override threads via `RAYON_NUM_THREADS`) — omitting `parallel-compilation` under `default-features = false` silently forces 1-core AOT, whereas enabling it cuts AOT time multi-fold with bit-exact `.cwasm` output and zero impact on `--no-default-features` R36H builds:
      ```toml
      [features]
      default = []
-     jit = ["wasmtime/cranelift", "wasmtime/all-arch"]
+     jit = ["wasmtime/cranelift", "wasmtime/all-arch", "wasmtime/parallel-compilation"]
 
      [dependencies]
      wasmtime = { version = "51", default-features = false, features = [

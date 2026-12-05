@@ -232,12 +232,13 @@ fn run(args: &Args) -> Result<PathBuf> {
         #[cfg(feature = "jit")]
         {
             println!(
-                "\n[3/3] Cross-compiling AOT binary for {} (OptLevel::Speed, no address map)...",
+                "\n[3/3] Cross-compiling AOT binary for {} (OptLevel::Speed, parallel Cranelift, no address map)...",
                 args.target
             );
-            println!("      This may take 1-3 minutes depending on your CPU...");
+            println!("      Using all available CPU cores (set RAYON_NUM_THREADS to limit)...");
             let t_aot = Instant::now();
             let mut config = wasmtime::Config::new();
+            config.parallel_compilation(true);
             config.generate_address_map(false);
             config.cranelift_opt_level(wasmtime::OptLevel::Speed);
             config

@@ -9,7 +9,7 @@ CACHE_VOL="sims1-cargo-cache"
 echo "[build-aarch64] Building cross-compile Docker image ($IMAGE_TAG)..."
 docker build -f "$SCRIPT_DIR/Dockerfile.aarch64" -t "$IMAGE_TAG" "$SCRIPT_DIR"
 
-echo "[build-aarch64] Cross-compiling sims-r36h.aarch64 (wasmtime 51 runtime-only, no Cranelift)..."
+echo "[build-aarch64] Cross-compiling sims-r36h.aarch64 (wasmtime 51 runtime-only, no Cranelift, lld linker)..."
 docker run --rm \
     -v "$REPO_ROOT:/work" \
     -v "$CACHE_VOL:/cargo-cache" \
@@ -27,7 +27,10 @@ ln -s /cargo-cache/git /usr/local/cargo/git
 rustup target add aarch64-unknown-linux-gnu >/dev/null 2>&1 || true
 
 # Build strictly with --no-default-features so Cranelift is excluded from target binary.
+T0=$(date +%s)
 cargo build --release --no-default-features --target aarch64-unknown-linux-gnu --bin sims-native-host
+T1=$(date +%s)
+echo "[build-aarch64] Cargo build finished in $((T1 - T0))s (RUSTFLAGS=${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-none})"
 
 OUT=/work/build_cache/sims-r36h.aarch64
 cp /cargo-cache/target/aarch64-unknown-linux-gnu/release/sims-native-host "$OUT"

@@ -10,7 +10,7 @@ description = "Native Linux / R36H ARM64 host for The Sims 1 (Complete Collectio
 # Default: AOT runtime-only (tiny binary, no Cranelift — ideal for R36H ARM64).
 default = []
 # Enable JIT/AOT cross-compilation for PC/WSL development without waiting for external wasmtime CLI.
-jit = ["wasmtime/cranelift", "wasmtime/all-arch"]
+jit = ["wasmtime/cranelift", "wasmtime/all-arch", "wasmtime/parallel-compilation"]
 
 [dependencies]
 ab_glyph_rasterizer = "0.1"

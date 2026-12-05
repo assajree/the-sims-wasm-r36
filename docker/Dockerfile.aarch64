@@ -4,9 +4,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc-aarch64-linux-gnu \
         libc6-dev-arm64-cross \
         binutils-aarch64-linux-gnu \
+        lld \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# Cross GCC looks for aarch64-linux-gnu-ld.lld / /usr/aarch64-linux-gnu/bin/ld.lld when passed -fuse-ld=lld.
+RUN ln -sf /usr/bin/ld.lld /usr/bin/aarch64-linux-gnu-ld.lld \
+    && ln -sf /usr/bin/ld.lld /usr/aarch64-linux-gnu/bin/ld.lld
+
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 ENV CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 ENV AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar

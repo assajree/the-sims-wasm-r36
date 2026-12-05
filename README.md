@@ -170,42 +170,41 @@ Runtime on R36H (ARM64 / dArkOS, ArkOS, PlayOS — 1 GB RAM)
 | `crates/runtime` | Upstream Rust Win32/DDraw/D3D3/Audio runtime + snapshot serialization & zero-copy I/O |
 | `crates/native-host` | Standalone R36H native Linux/ARM64 host crate (`[workspace]` isolated from upstream root `Cargo.toml`) |
 | `ports/` | R36H / PortMaster launcher scripts (`sims.sh`, `Sims_Config.sh`), default `sims.cfg`, and Ports menu cover art |
-| `docker/` | Debian 12 Bookworm (`rust:1.88-slim`) ARM64 cross-compilation Dockerfile and build script |
+| `docker/` | Debian 12 Bookworm (`rust:1.88-slim` + `lld`) ARM64 cross-compilation Dockerfile and build script |
 | `PLAN.md` / `KNOWLEDGE.md` | Phased engineering roadmap and reverse-engineering / empirical findings |
 
 ---
 
 ## Building from Source
 
-Builds are self-contained inside Docker (`rust:1.88-slim`, glibc 2.36 — compatible with ARM64 Linux distributions using glibc ≥ 2.36).
+Builds are self-contained inside Docker (`sims1-r36h-aarch64-build:latest` based on `rust:1.88-slim`, glibc 2.36 + `lld` — compatible with ARM64 Linux distributions using glibc ≥ 2.36).
 
-### 1. Translate Game Binaries & Cross-AOT to ARM64
-Provide a read-only mount to your copy of *The Sims: Complete Collection*:
-
-```bash
-# 1. Build host tools (with JIT/all-arch enabled) and compile guest WASM + metadata
-docker run --rm \
-  -v "$PWD":/work -w /work/crates/native-host \
-  -v "/path/to/The Sims":/gamedata:ro \
-  -v sims1-cargo-cache:/cargo-cache \
-  -e CARGO_HOME=/cargo-cache/cargo \
-  -e CARGO_TARGET_DIR=/cargo-cache/target-x86_64 \
-  rust:1.88-slim bash -c '
-    export PATH="/usr/local/cargo/bin:$PATH"
-    cargo run --release --bin compile_guest -- /gamedata /work/build_cache/sims_guest.wasm
-  '
-
-# 2. Cross-AOT compile to ARM64 (.cwasm) using OptLevel::Speed + address_map(false)
-#    (Avoid OptLevel::SpeedAndSize / -Os, which is ~1.5x slower on translated x86->WASM)
-```
-
-### 2. Cross-Compile Native ARM64 Host (`sims-r36h.aarch64`)
+### 1. Cross-Compile Native ARM64 Host (`sims-r36h.aarch64`)
 
 ```bash
 ./docker/build-aarch64.sh
 ```
 
-The resulting stripped binary (`build_cache/sims-r36h.aarch64`, ~5.4 MiB) is compiled with `--no-default-features --target aarch64-unknown-linux-gnu` so Cranelift is completely excluded from the handheld executable.
+This builds the `sims1-r36h-aarch64-build:latest` Docker image (with `gcc-aarch64-linux-gnu` + `lld`) and outputs the stripped binary (`build_cache/sims-r36h.aarch64`, ~6.5 MiB) compiled with `--no-default-features --target aarch64-unknown-linux-gnu` so Cranelift is completely excluded from the handheld executable.
+
+### 2. Translate Game Binaries & Parallel Cross-AOT to ARM64
+
+Provide a read-only mount to your copy of *The Sims: Complete Collection* using the same Docker image and Cargo cache (enables `wasmtime/parallel-compilation` across all CPU cores with `OptLevel::Speed` + `generate_address_map(false)`; avoid `OptLevel::SpeedAndSize` / `-Os`, which is ~1.5× slower on translated x86→WASM):
+
+```bash
+docker run --rm \
+  -v "$PWD":/work -w /work/crates/native-host \
+  -v "/path/to/The Sims":/gamedata:ro \
+  -v sims1-cargo-cache:/cargo-cache \
+  -e RUSTUP_HOME=/cargo-cache/rustup \
+  -e CARGO_TARGET_DIR=/cargo-cache/target \
+  sims1-r36h-aarch64-build:latest bash -c '
+    export PATH="/usr/local/cargo/bin:$PATH"
+    cargo run --release --features jit --bin compile_guest -- /gamedata /work/build_cache
+  '
+```
+
+This generates `sims_guest.aarch64.cwasm`, `sims_guest.meta.json`, and `sims_guest.blocks.bin` in one step (set `RAYON_NUM_THREADS` to cap parallel AOT threads if needed).
 
 ---
 
