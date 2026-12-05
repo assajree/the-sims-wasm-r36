@@ -135,10 +135,10 @@ This roadmap guides subsequent sessions working inside `/mnt/d/r36h/sims1` to br
 * [x] **M3.12d Isometric Inline Wasm, Whole-Sprite Z-Blit (`op=28/29`) & Per-Kernel Timing (`a38527f`)**:
   1. Confirmed 331.76s R36H Panning profile (`IsoShadowSpan op=21: ok=175,924, fb=0, mask=0x0`; flat Top 25 led by `0x49xxxx`–`0x4cxxxx` isometric cluster + `~8.0M` kernel crossings).
   2. Added 12 isometric/CRT kernels (`IsoBoundsSearch`, `CrtFloor`, `IsoTileLightAvg`, `IsoTileFlagCheck`, `HashFind32`, `PtrArrayFind18`, `VecContainsU32`, atomic `Spr2RowSkip`, `IsoUvSpan`, `IsoWallCols` early-out, `IsoSpriteZBlitWhole` `op=28/29`) + `--profile-boot` per-kernel timing.
-* [ ] **M3.13 Structural Gains — Loop/Function-Wide Register Promotion (Built & Tested; Pending R36H Deploy & Live FPS Verification)**:
+* [ ] **M3.13 Structural Gains — Loop/Function-Wide Register Promotion (Deployed on R36H; Awaiting Live FPS Verification)**:
   1. Implemented opt-in `promote_native_function` in `crates/compiler/src/translate/optimize.rs` (with zero-bloat single-segment 0-call loop hoisting), shrinking `.wasm` `48.28 → 48.18 MiB` and `.cwasm` `89.83 → 89.33 MiB` (`-524 KiB`).
-  2. Verified `4/4` `sims-compiler`, `218 + 19` `sims-runtime`, `12/12` `sims-native-host` (including Wasmtime JIT equivalence), and 10-frame x86_64 headless boot.
-  3. **Next**: When R36H is powered on, `scp` the 4 artifacts from `build_cache/` (`sims-r36h.aarch64`, `sims_guest.aarch64.cwasm`, `sims_guest.meta.json`, `sims_guest.blocks.bin`) to `/roms/ports/sims/`, run ARM64 unit tests on R36H, confirm `warmboot_v1.snap` deleted & `SIMS_PROFILE="0"`, and measure live FPS.
+  2. Verified `4/4` `sims-compiler`, `218 + 19` `sims-runtime`, `12/12` x86_64 `sims-native-host` (including Wasmtime JIT equivalence), **`11/11` ARM64 `sims-native-host` tests on physical R36H (`0.01s`)**, and 10-frame x86_64 headless boot.
+  3. Deployed all 4 artifacts (`sims-r36h.aarch64`, `sims_guest.aarch64.cwasm`, `sims_guest.meta.json`, `sims_guest.blocks.bin`) to `/roms/ports/sims/` on R36H (`warmboot_v1.snap` deleted, `SIMS_PROFILE="0"`). **Next**: live cold boot + in-lot FPS & RSS verification.
 
 ---
 
