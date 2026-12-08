@@ -152,7 +152,8 @@ fi
 
 SIMS_CFG="$SIMS_DIR/sims.cfg"
 CONTROLS_CFG="$SIMS_DIR/controls.cfg"
-SNAP_FILE="$SIMS_DIR/saves/warmboot_v1.snap"
+SNAP_FILE="$SIMS_DIR/saves/warmboot.snap"
+LEGACY_SNAP_FILE="$SIMS_DIR/saves/warmboot_v1.snap"
 
 # ------------------------------------------------------------------------------
 # 3. Configuration State (sims.cfg & controls.cfg)
@@ -166,6 +167,11 @@ SIMS_SWAP_AB="auto"
 SIMS_SPLASH_SECONDS="30"
 SIMS_FONT_BOOST="0"
 SIMS_SHOW_FPS="0"
+SIMS_PAN_MODE="smooth"
+SIMS_PAN_SPEED="320"
+SIMS_PAN_INVERT="1"
+SIMS_GPU_SMOOTH_PAN="0"
+SIMS_PAN_LOD="auto"
 
 CTRL_PRESET="R36H_Default"
 BTN_X="build_mode"
@@ -175,7 +181,7 @@ BTN_R1="speed_up"
 BTN_L2="wall_up"
 BTN_R2="wall_down"
 BTN_L3="floor_toggle"
-BTN_R3="zoom_1x1"
+BTN_R3="osk"
 BTN_SELECT="switch_sim"
 BTN_START="play_pause"
 
@@ -199,6 +205,11 @@ SIMS_SWAP_AB="${SIMS_SWAP_AB}"
 SIMS_SPLASH_SECONDS="${SIMS_SPLASH_SECONDS}"
 SIMS_FONT_BOOST="${SIMS_FONT_BOOST}"
 SIMS_SHOW_FPS="${SIMS_SHOW_FPS}"
+SIMS_PAN_MODE="${SIMS_PAN_MODE}"
+SIMS_PAN_SPEED="${SIMS_PAN_SPEED}"
+SIMS_PAN_INVERT="${SIMS_PAN_INVERT}"
+SIMS_GPU_SMOOTH_PAN="${SIMS_GPU_SMOOTH_PAN}"
+SIMS_PAN_LOD="${SIMS_PAN_LOD}"
 EOF
 }
 
@@ -254,6 +265,7 @@ action_label() {
         wall_up)      echo "Walls Up (Home)" ;;
         floor_toggle) echo "Floor Up/Down" ;;
         zoom_1x1)     echo "Toggle 1:1 Zoom" ;;
+        osk)          echo "On-Screen Keyboard" ;;
         switch_sim)   echo "Switch Sim (Space)" ;;
         play_pause)   echo "Smart Play/Pause" ;;
         rotate_left)  echo "Rotate Left (,)" ;;
@@ -318,7 +330,7 @@ menu_presets() {
                 BTN_L2="wall_up"
                 BTN_R2="wall_down"
                 BTN_L3="floor_toggle"
-                BTN_R3="zoom_1x1"
+                BTN_R3="osk"
                 BTN_SELECT="switch_sim"
                 BTN_START="play_pause"
                 save_controls_cfg
@@ -351,10 +363,11 @@ menu_presets() {
                 summary+="  L3/R3  : $(action_label "$BTN_L3") / $(action_label "$BTN_R3")\n"
                 summary+="  Select : $(action_label "$BTN_SELECT")\n"
                 summary+="  Start  : $(action_label "$BTN_START")\n"
+                summary+="  Sel+R3 : Toggle 1:1 Pixel Zoom (Always Active)\n"
                 summary+="  Sel+St : Clean Quit (Always Active)"
                 dialog --backtitle "The Sims 1 Config" --title "Current Mapping" \
                     --msgbox "\n$summary\n\n  Press OK or Enter to continue." \
-                    18 64 < "$DIALOG_IN" > "$DIALOG_OUT" 2>/dev/null
+                    19 64 < "$DIALOG_IN" > "$DIALOG_OUT" 2>/dev/null
                 ;;
         esac
     done
@@ -373,6 +386,7 @@ pick_action_for_button() {
         "wall_up"      "Walls Up (Home)" \
         "floor_toggle" "Toggle Floor Up/Down (PgUp/PgDn)" \
         "zoom_1x1"     "Toggle 1:1 Pixel Zoom" \
+        "osk"          "Toggle On-Screen Keyboard (OSK)" \
         "switch_sim"   "Switch Sim / Rotate Object (Space)" \
         "play_pause"   "Smart Play/Pause & Return to Live" \
         "rotate_left"  "Rotate Camera Left (,)" \
@@ -530,7 +544,9 @@ menu_settings() {
 menu_maintenance() {
     while true; do
         local snap_status="Missing"
-        [ -f "$SNAP_FILE" ] && snap_status="Present"
+        if [ -f "$SNAP_FILE" ] || [ -f "$LEGACY_SNAP_FILE" ]; then
+            snap_status="Present"
+        fi
         if ! run_menu "Maintenance & Reset" "\nReset configs or clear warm-boot snapshot ($snap_status):" "1" \
             "1" "Reset Controls to R36H Default (controls.cfg)" \
             "2" "Reset Game Settings to Default (sims.cfg)" \
@@ -547,7 +563,7 @@ menu_maintenance() {
                 BTN_L2="wall_up"
                 BTN_R2="wall_down"
                 BTN_L3="floor_toggle"
-                BTN_R3="zoom_1x1"
+                BTN_R3="osk"
                 BTN_SELECT="switch_sim"
                 BTN_START="play_pause"
                 save_controls_cfg
@@ -563,15 +579,20 @@ menu_maintenance() {
                 SIMS_SPLASH_SECONDS="30"
                 SIMS_FONT_BOOST="0"
                 SIMS_SHOW_FPS="0"
+                SIMS_PAN_MODE="smooth"
+                SIMS_PAN_SPEED="320"
+                SIMS_PAN_INVERT="1"
+                SIMS_GPU_SMOOTH_PAN="0"
+                SIMS_PAN_LOD="auto"
                 save_sims_cfg
                 show_msg "Reset Complete" "  sims.cfg reset to defaults."
                 ;;
             3)
-                if [ -f "$SNAP_FILE" ]; then
-                    rm -f "$SNAP_FILE"
-                    show_msg "Snapshot Cleared" "  Removed warmboot_v1.snap.\n  Next launch will cold-boot and rebuild it."
+                if [ -f "$SNAP_FILE" ] || [ -f "$LEGACY_SNAP_FILE" ]; then
+                    rm -f "$SNAP_FILE" "$LEGACY_SNAP_FILE"
+                    show_msg "Snapshot Cleared" "  Removed warmboot.snap.\n  Next launch will cold-boot and rebuild it."
                 else
-                    show_msg "No Snapshot" "  warmboot_v1.snap does not exist."
+                    show_msg "No Snapshot" "  warmboot.snap does not exist."
                 fi
                 ;;
         esac

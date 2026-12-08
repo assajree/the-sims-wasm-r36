@@ -14,8 +14,9 @@
 //! - `b13` = Start            -> `P` (Pause / Resume) & Skip Nostalgic Splash
 //! - `Select + Start`         -> Clean Quit
 //! - `b14` = L3               -> Floor Up/Down toggle (`PageUp` / `PageDown`)
-//! - `b15` = R3               -> Toggle 1:1 Pixel Zoom centered on cursor
+//! - `b15` = R3               -> Toggle On-Screen Keyboard (`Select + R3` = 1:1 Pixel Zoom)
 
+use crate::osk::{OskOverlay, OskPressAction, OskState, VK_BACK, VK_RETURN, VK_SHIFT};
 use crate::sdl2_ffi::*;
 use crate::smooth_pan::SmoothPanState;
 use std::collections::VecDeque;
@@ -59,6 +60,7 @@ pub enum PadAction {
     WallUp,
     FloorToggle,
     Zoom1x1,
+    OnScreenKeyboard,
     SwitchSim,
     PlayPause,
     RotateLeft,
@@ -81,6 +83,7 @@ impl PadAction {
             "wall_up" => Some(Self::WallUp),
             "floor_toggle" => Some(Self::FloorToggle),
             "zoom_1x1" => Some(Self::Zoom1x1),
+            "osk" | "keyboard" | "vkbd" => Some(Self::OnScreenKeyboard),
             "switch_sim" | "space" => Some(Self::SwitchSim),
             "play_pause" | "pause" => Some(Self::PlayPause),
             "rotate_left" => Some(Self::RotateLeft),
@@ -118,7 +121,7 @@ impl Default for PadBindings {
             l2: PadAction::WallUp,
             r2: PadAction::WallDown,
             l3: PadAction::FloorToggle,
-            r3: PadAction::Zoom1x1,
+            r3: PadAction::OnScreenKeyboard,
             select: PadAction::SwitchSim,
             start: PadAction::PlayPause,
         }
@@ -259,6 +262,7 @@ pub struct SdlInputState {
     stick_ly: f32,
     stick_rx: f32,
     stick_ry: f32,
+    pan_invert: bool,
     smooth_pan: Arc<SmoothPanState>,
     pan_left: bool,
     pan_right: bool,
@@ -287,6 +291,13 @@ pub struct SdlInputState {
     /// across multiple frames (~80 ms) and multi-key sequences (e.g. `F1` -> speed)
     /// are never dropped in the same frame by `GetAsyncKeyState` / `PeekMessageA`.
     pending_keys: Vec<(f32, InputEvent)>,
+    osk: OskState,
+    osk_dpad_mask: u8,
+    osk_stick_dx: i32,
+    osk_stick_dy: i32,
+    osk_nav_dx: i32,
+    osk_nav_dy: i32,
+    osk_nav_timer: f32,
     pub zoom_1x1: bool,
     pub linear_filter: bool,
 }
@@ -371,6 +382,7 @@ impl SdlInputState {
         swap_ab_mode: &str,
         controls_cfg: Option<&std::path::Path>,
         smooth_pan: Arc<SmoothPanState>,
+        pan_invert: bool,
     ) -> Self {
         let bindings = PadBindings::load(controls_cfg);
         let (ok_is_b, ab_src) = resolve_ok_is_b(swap_ab_mode);
@@ -412,6 +424,7 @@ impl SdlInputState {
             stick_ly: 0.0,
             stick_rx: 0.0,
             stick_ry: 0.0,
+            pan_invert,
             smooth_pan,
             pan_left: false,
             pan_right: false,
@@ -432,6 +445,13 @@ impl SdlInputState {
             upper_floor: false,
             bindings,
             pending_keys: Vec::with_capacity(8),
+            osk: OskState::new(),
+            osk_dpad_mask: 0,
+            osk_stick_dx: 0,
+            osk_stick_dy: 0,
+            osk_nav_dx: 0,
+            osk_nav_dy: 0,
+            osk_nav_timer: 0.0,
             zoom_1x1: false,
             linear_filter,
         }
@@ -467,6 +487,159 @@ impl SdlInputState {
             self.pending_keys.push((delay_secs, down_ev));
         }
         self.pending_keys.push((delay_secs + hold_secs, up_ev));
+    }
+
+    /// Emit a timed Win32 virtual key tap from the On-Screen Keyboard.
+    /// When `with_shift` is true, holds `VK_SHIFT` before `vk` down and releases it after `vk` up
+    /// so `TranslateMessage` reliably observes the shifted state.
+    fn schedule_osk_tap(&mut self, vk: u32, with_shift: bool, queue: &InputQueue) {
+        if with_shift {
+            queue.push(InputEvent::Key {
+                vk: VK_SHIFT,
+                down: true,
+                repeat: false,
+            });
+            self.schedule_tap(vk, 0.015, 0.08, queue);
+            self.pending_keys.push((
+                0.115,
+                InputEvent::Key {
+                    vk: VK_SHIFT,
+                    down: false,
+                    repeat: false,
+                },
+            ));
+        } else {
+            self.schedule_tap(vk, 0.0, 0.08, queue);
+        }
+    }
+
+    /// Toggle On-Screen Keyboard visibility, releasing any held game mouse/pan state on open.
+    fn toggle_osk(&mut self, queue: &InputQueue) {
+        let opened = self.osk.toggle_visible();
+        self.osk_dpad_mask = 0;
+        self.osk_stick_dx = 0;
+        self.osk_stick_dy = 0;
+        self.osk_nav_dx = 0;
+        self.osk_nav_dy = 0;
+        self.osk_nav_timer = 0.0;
+        if opened {
+            if self.mouse_buttons != 0 {
+                self.mouse_buttons = 0;
+                queue.push(InputEvent::Mouse {
+                    x: self.cursor_x as i32,
+                    y: self.cursor_y as i32,
+                    buttons: 0,
+                });
+            }
+            Self::set_pan_key(queue, &mut self.pan_left, false, VK_LEFT);
+            Self::set_pan_key(queue, &mut self.pan_right, false, VK_RIGHT);
+            Self::set_pan_key(queue, &mut self.pan_up, false, VK_UP);
+            Self::set_pan_key(queue, &mut self.pan_down, false, VK_DOWN);
+            self.pan_repeat_accum = 0.0;
+            let _ = self.smooth_pan.update_stick(0.0, 0.0, 0.0);
+        }
+    }
+
+    fn update_osk_nav_direction(&mut self) {
+        let dpad_dx = i32::from((self.osk_dpad_mask & HAT_RIGHT) != 0)
+            - i32::from((self.osk_dpad_mask & HAT_LEFT) != 0);
+        let dpad_dy = i32::from((self.osk_dpad_mask & HAT_DOWN) != 0)
+            - i32::from((self.osk_dpad_mask & HAT_UP) != 0);
+        let dx = if dpad_dx != 0 {
+            dpad_dx
+        } else {
+            self.osk_stick_dx
+        };
+        let dy = if dpad_dy != 0 {
+            dpad_dy
+        } else {
+            self.osk_stick_dy
+        };
+        if dx != self.osk_nav_dx || dy != self.osk_nav_dy {
+            let step_dx = if dx != self.osk_nav_dx { dx } else { 0 };
+            let step_dy = if dy != self.osk_nav_dy { dy } else { 0 };
+            self.osk_nav_dx = dx;
+            self.osk_nav_dy = dy;
+            if step_dx != 0 || step_dy != 0 {
+                self.osk.move_cursor(step_dx, step_dy);
+                self.osk_nav_timer = 0.30; // initial hold repeat delay
+            } else {
+                self.osk_nav_timer = 0.0;
+            }
+        }
+    }
+
+    fn is_osk_bound_button(&self, btn: u8) -> bool {
+        let act = match btn {
+            2 => self.bindings.x,
+            3 => self.bindings.y,
+            4 => self.bindings.l1,
+            5 => self.bindings.r1,
+            6 => self.bindings.l2,
+            7 => self.bindings.r2,
+            12 => self.bindings.select,
+            13 => self.bindings.start,
+            14 => self.bindings.l3,
+            15 => self.bindings.r3,
+            _ => return false,
+        };
+        act == PadAction::OnScreenKeyboard
+    }
+
+    fn handle_osk_button(&mut self, btn: u8, down: bool, queue: &InputQueue) {
+        // Track R36H D-Pad button holds (b8=Up, b9=Down, b10=Left, b11=Right)
+        let dpad_bit = match btn {
+            8 => HAT_UP,
+            9 => HAT_DOWN,
+            10 => HAT_LEFT,
+            11 => HAT_RIGHT,
+            _ => 0,
+        };
+        if dpad_bit != 0 {
+            if down {
+                self.osk_dpad_mask |= dpad_bit;
+            } else {
+                self.osk_dpad_mask &= !dpad_bit;
+            }
+            self.update_osk_nav_direction();
+            return;
+        }
+
+        if !down {
+            return;
+        }
+
+        // Pressing R3 or whichever button is bound to OnScreenKeyboard closes the OSK.
+        if btn == 15 || self.is_osk_bound_button(btn) {
+            self.toggle_osk(queue);
+            return;
+        }
+
+        let ok_btn = if self.ok_is_b { 0 } else { 1 };
+        let back_btn = if self.ok_is_b { 1 } else { 0 };
+
+        if btn == ok_btn {
+            match self.osk.press_selected() {
+                OskPressAction::Tap { vk, with_shift } => {
+                    self.schedule_osk_tap(vk, with_shift, queue);
+                }
+                OskPressAction::TapAndClose { vk } => {
+                    self.schedule_osk_tap(vk, false, queue);
+                }
+                OskPressAction::None => {}
+            }
+        } else if btn == back_btn {
+            self.toggle_osk(queue);
+        } else if btn == 2 {
+            // X (North/Top): Toggle Shift
+            self.osk.toggle_shift();
+        } else if btn == 3 {
+            // Y (West/Left): Backspace
+            self.schedule_osk_tap(VK_BACK, false, queue);
+        } else if btn == 4 || btn == 5 {
+            // L1 / R1: Swap OSK dock position (Bottom <-> Top)
+            self.osk.toggle_dock_position();
+        }
     }
 
     fn emit_game_speed(&mut self, delay_secs: f32, queue: &InputQueue) {
@@ -605,6 +778,9 @@ impl SdlInputState {
                     PadAction::Zoom1x1 => {
                         self.zoom_1x1 = !self.zoom_1x1;
                     }
+                    PadAction::OnScreenKeyboard => {
+                        self.toggle_osk(queue);
+                    }
                     PadAction::SwitchSim => {
                         self.schedule_tap(VK_SPACE, 0.0, 0.08, queue);
                     }
@@ -709,8 +885,32 @@ impl SdlInputState {
                         let (axis, val) = ev.joy_axis();
                         let norm = (val as f32) / 32767.0;
                         match axis {
-                            0 => self.stick_lx = norm,
-                            1 => self.stick_ly = norm,
+                            0 => {
+                                self.stick_lx = norm;
+                                if self.osk.is_visible() {
+                                    self.osk_stick_dx = if norm < -0.50 {
+                                        -1
+                                    } else if norm > 0.50 {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    self.update_osk_nav_direction();
+                                }
+                            }
+                            1 => {
+                                self.stick_ly = norm;
+                                if self.osk.is_visible() {
+                                    self.osk_stick_dy = if norm < -0.50 {
+                                        -1
+                                    } else if norm > 0.50 {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    self.update_osk_nav_direction();
+                                }
+                            }
                             2 => self.stick_rx = norm,
                             3 => self.stick_ry = norm,
                             _ => {}
@@ -719,22 +919,27 @@ impl SdlInputState {
                     SDL_JOYHATMOTION => {
                         let (hat, val) = ev.joy_hat();
                         if hat == 0 {
-                            let prev = self.last_hat;
-                            self.last_hat = val;
-                            for (bit, vk) in [
-                                (HAT_UP, VK_OEM_PLUS),
-                                (HAT_DOWN, VK_OEM_MINUS),
-                                (HAT_LEFT, VK_OEM_COMMA),
-                                (HAT_RIGHT, VK_OEM_PERIOD),
-                            ] {
-                                let was = (prev & bit) != 0;
-                                let now = (val & bit) != 0;
-                                if was != now {
-                                    queue.push(InputEvent::Key {
-                                        vk,
-                                        down: now,
-                                        repeat: false,
-                                    });
+                            if self.osk.is_visible() {
+                                self.osk_dpad_mask = val;
+                                self.update_osk_nav_direction();
+                            } else {
+                                let prev = self.last_hat;
+                                self.last_hat = val;
+                                for (bit, vk) in [
+                                    (HAT_UP, VK_OEM_PLUS),
+                                    (HAT_DOWN, VK_OEM_MINUS),
+                                    (HAT_LEFT, VK_OEM_COMMA),
+                                    (HAT_RIGHT, VK_OEM_PERIOD),
+                                ] {
+                                    let was = (prev & bit) != 0;
+                                    let now = (val & bit) != 0;
+                                    if was != now {
+                                        queue.push(InputEvent::Key {
+                                            vk,
+                                            down: now,
+                                            repeat: false,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -742,102 +947,148 @@ impl SdlInputState {
                     SDL_JOYBUTTONDOWN | SDL_JOYBUTTONUP => {
                         let down = ev.event_type() == SDL_JOYBUTTONDOWN;
                         let btn = ev.joy_button();
-                        match btn {
-                            // GO-Super Gamepad: b0=B, b1=A (Left/Right Click follows OS OK/Cancel setting)
-                            0 => {
-                                let bit = if self.ok_is_b { 1 } else { 2 };
-                                if down {
-                                    self.mouse_buttons |= bit;
-                                } else {
-                                    self.mouse_buttons &= !bit;
+                        if self.osk.is_visible() {
+                            match btn {
+                                12 => {
+                                    // Keep Select+Start clean quit active while OSK is open.
+                                    if down {
+                                        self.btn_select = true;
+                                        if self.btn_start {
+                                            self.select_combo_used = true;
+                                            self.start_combo_used = true;
+                                            quit = true;
+                                        }
+                                    } else {
+                                        self.btn_select = false;
+                                        self.select_combo_used = false;
+                                    }
                                 }
-                                mouse_dirty = true;
-                            }
-                            1 => {
-                                let bit = if self.ok_is_b { 2 } else { 1 };
-                                if down {
-                                    self.mouse_buttons |= bit;
-                                } else {
-                                    self.mouse_buttons &= !bit;
+                                13 => {
+                                    // Start: Select+Start quits; otherwise sends Enter and closes OSK.
+                                    if down {
+                                        self.btn_start = true;
+                                        if self.btn_select {
+                                            self.select_combo_used = true;
+                                            self.start_combo_used = true;
+                                            quit = true;
+                                        }
+                                    } else {
+                                        self.btn_start = false;
+                                        if !self.start_combo_used {
+                                            self.schedule_osk_tap(VK_RETURN, false, queue);
+                                            self.toggle_osk(queue);
+                                        }
+                                        self.start_combo_used = false;
+                                    }
                                 }
-                                mouse_dirty = true;
+                                _ => self.handle_osk_button(btn, down, queue),
                             }
-                            2 => self.trigger_action(self.bindings.x, down, false, queue),
-                            3 => self.trigger_action(self.bindings.y, down, false, queue),
-                            4 => self.trigger_action(self.bindings.l1, down, false, queue),
-                            5 => self.trigger_action(self.bindings.r1, down, false, queue),
-                            6 => self.trigger_action(self.bindings.l2, down, false, queue),
-                            7 => self.trigger_action(self.bindings.r2, down, false, queue),
-                            // R36H GO-Super Gamepad D-Pad buttons (Camera panel: Up/Down=Zoom, Left/Right=Rotate)
-                            8 => {
-                                queue.push(InputEvent::Key {
-                                    vk: VK_OEM_PLUS,
-                                    down,
-                                    repeat: false,
-                                });
-                            }
-                            9 => {
-                                queue.push(InputEvent::Key {
-                                    vk: VK_OEM_MINUS,
-                                    down,
-                                    repeat: false,
-                                });
-                            }
-                            10 => {
-                                queue.push(InputEvent::Key {
-                                    vk: VK_OEM_COMMA,
-                                    down,
-                                    repeat: false,
-                                });
-                            }
-                            11 => {
-                                queue.push(InputEvent::Key {
-                                    vk: VK_OEM_PERIOD,
-                                    down,
-                                    repeat: false,
-                                });
-                            }
-                            12 => {
-                                // Select -> remappable action on release unless combo with Start (Quit)
-                                if down {
-                                    self.btn_select = true;
-                                    if self.btn_start {
+                        } else {
+                            match btn {
+                                // GO-Super Gamepad: b0=B, b1=A (Left/Right Click follows OS OK/Cancel setting)
+                                0 => {
+                                    let bit = if self.ok_is_b { 1 } else { 2 };
+                                    if down {
+                                        self.mouse_buttons |= bit;
+                                    } else {
+                                        self.mouse_buttons &= !bit;
+                                    }
+                                    mouse_dirty = true;
+                                }
+                                1 => {
+                                    let bit = if self.ok_is_b { 2 } else { 1 };
+                                    if down {
+                                        self.mouse_buttons |= bit;
+                                    } else {
+                                        self.mouse_buttons &= !bit;
+                                    }
+                                    mouse_dirty = true;
+                                }
+                                2 => self.trigger_action(self.bindings.x, down, false, queue),
+                                3 => self.trigger_action(self.bindings.y, down, false, queue),
+                                4 => self.trigger_action(self.bindings.l1, down, false, queue),
+                                5 => self.trigger_action(self.bindings.r1, down, false, queue),
+                                6 => self.trigger_action(self.bindings.l2, down, false, queue),
+                                7 => self.trigger_action(self.bindings.r2, down, false, queue),
+                                // R36H GO-Super Gamepad D-Pad buttons (Camera panel: Up/Down=Zoom, Left/Right=Rotate)
+                                8 => {
+                                    queue.push(InputEvent::Key {
+                                        vk: VK_OEM_PLUS,
+                                        down,
+                                        repeat: false,
+                                    });
+                                }
+                                9 => {
+                                    queue.push(InputEvent::Key {
+                                        vk: VK_OEM_MINUS,
+                                        down,
+                                        repeat: false,
+                                    });
+                                }
+                                10 => {
+                                    queue.push(InputEvent::Key {
+                                        vk: VK_OEM_COMMA,
+                                        down,
+                                        repeat: false,
+                                    });
+                                }
+                                11 => {
+                                    queue.push(InputEvent::Key {
+                                        vk: VK_OEM_PERIOD,
+                                        down,
+                                        repeat: false,
+                                    });
+                                }
+                                12 => {
+                                    // Select -> remappable action on release unless combo with Start (Quit) or R3 (1:1 Zoom)
+                                    if down {
+                                        self.btn_select = true;
+                                        if self.btn_start {
+                                            self.select_combo_used = true;
+                                            self.start_combo_used = true;
+                                            quit = true;
+                                        }
+                                    } else {
+                                        self.btn_select = false;
+                                        if !self.select_combo_used {
+                                            self.trigger_action(self.bindings.select, false, true, queue);
+                                        }
+                                        self.select_combo_used = false;
+                                    }
+                                }
+                                13 => {
+                                    // Start -> remappable action on release unless combo with Select (Quit);
+                                    //          also skips Nostalgic Splash immediately on press.
+                                    if down {
+                                        if !self.btn_start {
+                                            self.start_just_pressed = true;
+                                        }
+                                        self.btn_start = true;
+                                        if self.btn_select {
+                                            self.select_combo_used = true;
+                                            self.start_combo_used = true;
+                                            quit = true;
+                                        }
+                                    } else {
+                                        self.btn_start = false;
+                                        if !self.start_combo_used {
+                                            self.trigger_action(self.bindings.start, false, true, queue);
+                                        }
+                                        self.start_combo_used = false;
+                                    }
+                                }
+                                14 => self.trigger_action(self.bindings.l3, down, false, queue),
+                                15 => {
+                                    // Select + R3 toggles 1:1 Pixel Zoom without opening OSK or firing Select action.
+                                    if down && self.btn_select {
                                         self.select_combo_used = true;
-                                        self.start_combo_used = true;
-                                        quit = true;
+                                        self.zoom_1x1 = !self.zoom_1x1;
+                                    } else {
+                                        self.trigger_action(self.bindings.r3, down, false, queue);
                                     }
-                                } else {
-                                    self.btn_select = false;
-                                    if !self.select_combo_used {
-                                        self.trigger_action(self.bindings.select, false, true, queue);
-                                    }
-                                    self.select_combo_used = false;
                                 }
+                                _ => {}
                             }
-                            13 => {
-                                // Start -> remappable action on release unless combo with Select (Quit);
-                                //          also skips Nostalgic Splash immediately on press.
-                                if down {
-                                    if !self.btn_start {
-                                        self.start_just_pressed = true;
-                                    }
-                                    self.btn_start = true;
-                                    if self.btn_select {
-                                        self.select_combo_used = true;
-                                        self.start_combo_used = true;
-                                        quit = true;
-                                    }
-                                } else {
-                                    self.btn_start = false;
-                                    if !self.start_combo_used {
-                                        self.trigger_action(self.bindings.start, false, true, queue);
-                                    }
-                                    self.start_combo_used = false;
-                                }
-                            }
-                            14 => self.trigger_action(self.bindings.l3, down, false, queue),
-                            15 => self.trigger_action(self.bindings.r3, down, false, queue),
-                            _ => {}
                         }
                     }
                     _ => {}
@@ -859,16 +1110,29 @@ impl SdlInputState {
             }
         }
 
+        // While OSK is open, run D-pad/Left-Stick hold auto-repeat and skip game pan/cursor.
+        if self.osk.is_visible() {
+            if self.osk_nav_dx != 0 || self.osk_nav_dy != 0 {
+                self.osk_nav_timer -= dt_secs;
+                if self.osk_nav_timer <= 0.0 {
+                    self.osk.move_cursor(self.osk_nav_dx, self.osk_nav_dy);
+                    self.osk_nav_timer = 0.11;
+                }
+            }
+            return quit;
+        }
+
         // Right Stick Camera Pan:
         // - In `smooth` mode inside a Lot: advance continuous 60 Hz target_cam in `SmoothPanState`
         //   and release any held classic arrow keys.
         // - In `classic` mode OR outside a Lot (automatic fallback): emit 20 Hz arrow-key repeats.
-        let use_classic_pan = self.smooth_pan.update_stick(self.stick_rx, self.stick_ry, dt_secs);
+        let (pan_rx, pan_ry) = apply_pan_axis_invert(self.stick_rx, self.stick_ry, self.pan_invert);
+        let use_classic_pan = self.smooth_pan.update_stick(pan_rx, pan_ry, dt_secs);
         if use_classic_pan {
-            Self::set_pan_key(queue, &mut self.pan_left, self.stick_rx < -0.30, VK_LEFT);
-            Self::set_pan_key(queue, &mut self.pan_right, self.stick_rx > 0.30, VK_RIGHT);
-            Self::set_pan_key(queue, &mut self.pan_up, self.stick_ry < -0.30, VK_UP);
-            Self::set_pan_key(queue, &mut self.pan_down, self.stick_ry > 0.30, VK_DOWN);
+            Self::set_pan_key(queue, &mut self.pan_left, pan_rx < -0.30, VK_LEFT);
+            Self::set_pan_key(queue, &mut self.pan_right, pan_rx > 0.30, VK_RIGHT);
+            Self::set_pan_key(queue, &mut self.pan_up, pan_ry < -0.30, VK_UP);
+            Self::set_pan_key(queue, &mut self.pan_down, pan_ry > 0.30, VK_DOWN);
             if self.pan_left || self.pan_right || self.pan_up || self.pan_down {
                 self.pan_repeat_accum += dt_secs;
                 if self.pan_repeat_accum >= 0.05 {
@@ -948,6 +1212,15 @@ impl SdlInputState {
         (self.cursor_x, self.cursor_y)
     }
 
+    pub fn is_osk_visible(&self) -> bool {
+        self.osk.is_visible()
+    }
+
+    /// Borrow the On-Screen Keyboard overlay when visible (lazily re-rasterized on state change).
+    pub fn osk_overlay(&mut self) -> Option<OskOverlay<'_>> {
+        self.osk.overlay(self.ok_is_b)
+    }
+
     pub fn take_start_pressed(&mut self) -> bool {
         std::mem::take(&mut self.start_just_pressed)
     }
@@ -1003,5 +1276,39 @@ fn sdl_sym_to_vk(sym: i32) -> Option<u32> {
         0x2c => Some(0xbc),                       // ','
         0x2e => Some(0xbe),                       // '.'
         _ => None,
+    }
+}
+
+/// Apply optional X/Y inversion to raw Right Stick pan axes (`-1.0..=1.0`).
+#[inline]
+pub(crate) fn apply_pan_axis_invert(rx: f32, ry: f32, invert: bool) -> (f32, f32) {
+    if invert {
+        (-rx, -ry)
+    } else {
+        (rx, ry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pan_axis_invert_flips_both_axes_when_enabled() {
+        assert_eq!(apply_pan_axis_invert(0.75, -0.5, true), (-0.75, 0.5));
+        assert_eq!(apply_pan_axis_invert(-1.0, 1.0, true), (1.0, -1.0));
+        assert_eq!(apply_pan_axis_invert(0.75, -0.5, false), (0.75, -0.5));
+        assert_eq!(apply_pan_axis_invert(0.0, 0.0, true), (-0.0, -0.0));
+    }
+
+    #[test]
+    fn osk_binding_defaults_to_r3_and_parses_aliases() {
+        assert_eq!(PadBindings::default().r3, PadAction::OnScreenKeyboard);
+        assert_eq!(PadAction::parse("osk"), Some(PadAction::OnScreenKeyboard));
+        assert_eq!(
+            PadAction::parse("keyboard"),
+            Some(PadAction::OnScreenKeyboard)
+        );
+        assert_eq!(PadAction::parse("vkbd"), Some(PadAction::OnScreenKeyboard));
     }
 }

@@ -17,6 +17,7 @@ mod host_memory;
 mod input;
 mod kernels;
 mod linker;
+mod osk;
 mod profiler;
 mod scheduler;
 mod sdl2_ffi;
@@ -180,6 +181,18 @@ struct Args {
     /// Dynamic Pan LOD mode: `auto` (defer GC / skip transient ground shadows only during >50 ms Lot pan spikes) or `off`.
     #[arg(long, default_value = "auto")]
     pan_lod: String,
+
+    /// Invert Right Stick X/Y camera pan axes (`1`/`true` = drag-style invert X/Y, `0`/`false` = standard).
+    #[arg(long, default_value = "1")]
+    pan_invert: String,
+}
+
+fn parse_bool_flag(raw: &str, default: bool) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
 }
 
 fn load_guest_module(engine: &Engine, path: &Path) -> Result<Module> {
@@ -325,6 +338,7 @@ fn main() -> Result<()> {
     kernels::set_pass0_skip_enabled(!args.no_pass0_skip);
     let pan_mode = PanMode::parse(&args.pan_mode);
     let pan_lod_mode = PanLodMode::parse(&args.pan_lod);
+    let pan_invert = parse_bool_flag(&args.pan_invert, true);
     let smooth_pan = SmoothPanState::new_with_lod(
         pan_mode,
         args.pan_speed,
@@ -332,9 +346,10 @@ fn main() -> Result<()> {
         pan_lod_mode,
     );
     println!(
-        "[pan] mode={} speed={:.0} px/s gpu_smooth_pan={} pass0_skip={} pan_lod={}",
+        "[pan] mode={} speed={:.0} px/s invert={} gpu_smooth_pan={} pass0_skip={} pan_lod={}",
         pan_mode.as_str(),
         args.pan_speed.clamp(120.0, 800.0),
+        if pan_invert { "on" } else { "off" },
         if !args.no_gpu_smooth_pan && pan_mode == PanMode::Smooth {
             "on"
         } else {
@@ -494,6 +509,7 @@ fn main() -> Result<()> {
             &args.swap_ab,
             args.controls_cfg.as_deref(),
             Arc::clone(&smooth_pan),
+            pan_invert,
         )
     });
 
@@ -633,7 +649,9 @@ fn main() -> Result<()> {
             }
             if let Some(frame) = last_frame.as_ref() {
                 let present_t0 = Instant::now();
-                let cursor_snap = cursor_state.active_sprite();
+                let cursor_snap = (!input_state.is_osk_visible())
+                    .then(|| cursor_state.active_sprite())
+                    .flatten();
                 let (cx, cy) = input_state.cursor_pos();
                 let cursor_overlay = cursor_snap.as_ref().map(|(version, sprite)| CursorOverlay {
                     version: *version,
@@ -643,7 +661,9 @@ fn main() -> Result<()> {
                     scale: args.cursor_scale,
                 });
                 let gpu_pan = smooth_pan.gpu_pan_params(frame.cam);
-                disp.present(frame, input_state.uv_rect(), gpu_pan, cursor_overlay);
+                let uv_rect = input_state.uv_rect();
+                let osk_overlay = input_state.osk_overlay();
+                disp.present(frame, uv_rect, gpu_pan, cursor_overlay, osk_overlay);
                 // Guard against non-vsync drivers spinning above 60 Hz.
                 let elapsed = present_t0.elapsed();
                 if elapsed < Duration::from_millis(4) {

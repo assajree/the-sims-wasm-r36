@@ -4,6 +4,7 @@
 //!   with `GL_LINEAR`/`GL_NEAREST` toggle and UV crop uniform ready for Phase 2 1:1 Zoom.
 
 use crate::cursor::CursorSprite;
+use crate::osk::OskOverlay;
 use crate::sdl2_ffi::*;
 use crate::smooth_pan::{FrameCameraMeta, GpuPanParams};
 use anyhow::{Context, Result};
@@ -401,6 +402,8 @@ pub struct SdlGlesDisplay {
     fps_tex_w: u32,
     fps_tex_h: u32,
     fps_text: String,
+    osk_tex: u32,
+    osk_tex_version: u64,
     u_uv_rect: i32,
     u_world_bounds: i32,
     u_edge_params: i32,
@@ -506,6 +509,8 @@ impl SdlGlesDisplay {
             fps_tex_w: 0,
             fps_tex_h: 0,
             fps_text: String::new(),
+            osk_tex: p.osk_tex,
+            osk_tex_version: 0,
             u_uv_rect: p.u_uv_rect,
             u_world_bounds: p.u_world_bounds,
             u_edge_params: p.u_edge_params,
@@ -551,6 +556,7 @@ impl SdlGlesDisplay {
         uv_rect: [f32; 4],
         pan: GpuPanParams,
         cursor: Option<CursorOverlay<'_>>,
+        osk: Option<OskOverlay<'_>>,
     ) {
         let mut draw_w = 0;
         let mut draw_h = 0;
@@ -728,6 +734,10 @@ impl SdlGlesDisplay {
             self.draw_cursor_overlay(cur, uv_rect, draw_w, draw_h, frame.width, frame.height);
         }
 
+        if let Some(panel) = osk {
+            self.draw_osk_overlay(panel);
+        }
+
         if !self.fps_text.is_empty() && self.fps_tex_w > 0 && self.fps_tex_h > 0 {
             self.draw_fps_overlay(draw_w, draw_h);
         }
@@ -902,6 +912,73 @@ impl SdlGlesDisplay {
             (self.gl.disable)(GL_BLEND);
         }
     }
+
+    fn draw_osk_overlay(&mut self, osk: OskOverlay<'_>) {
+        // Virtual 640x480 layout (matches NFSU2 vkbd): x=20..620, bottom y=236..470 or top y=10..244.
+        let virt_w = 640.0f32;
+        let virt_h = 480.0f32;
+        let x0 = 20.0f32;
+        let x1 = x0 + osk.width as f32;
+        let y0 = if osk.top_docked { 10.0f32 } else { 236.0f32 };
+        let y1 = y0 + osk.height as f32;
+
+        let ndc_x0 = (x0 / virt_w) * 2.0 - 1.0;
+        let ndc_x1 = (x1 / virt_w) * 2.0 - 1.0;
+        let ndc_y0 = 1.0 - (y0 / virt_h) * 2.0; // top
+        let ndc_y1 = 1.0 - (y1 / virt_h) * 2.0; // bottom
+
+        #[rustfmt::skip]
+        let verts: [f32; 16] = [
+            ndc_x0, ndc_y1, 0.0, 1.0,
+            ndc_x1, ndc_y1, 1.0, 1.0,
+            ndc_x0, ndc_y0, 0.0, 0.0,
+            ndc_x1, ndc_y0, 1.0, 0.0,
+        ];
+
+        let stride = (4 * std::mem::size_of::<f32>()) as i32;
+        let uv_offset = (2 * std::mem::size_of::<f32>()) as *const c_void;
+
+        unsafe {
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.osk_tex);
+            if osk.version != self.osk_tex_version {
+                (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+                (self.gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as i32,
+                    osk.width as i32,
+                    osk.height as i32,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    osk.rgba.as_ptr() as *const c_void,
+                );
+                self.osk_tex_version = osk.version;
+            }
+
+            if self.u_edge_params >= 0 {
+                (self.gl.uniform_4f)(self.u_edge_params, 0.0, 0.025, 0.0, 0.0);
+            }
+            (self.gl.enable)(GL_BLEND);
+            (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (self.gl.uniform_4f)(self.u_uv_rect, 0.0, 0.0, 1.0, 1.0);
+            (self.gl.bind_buffer)(GL_ARRAY_BUFFER, self.cursor_vbo);
+            (self.gl.buffer_sub_data)(
+                GL_ARRAY_BUFFER,
+                0,
+                std::mem::size_of_val(&verts) as isize,
+                verts.as_ptr() as *const c_void,
+            );
+            if self.a_pos >= 0 {
+                (self.gl.vertex_attrib_pointer)(self.a_pos as u32, 2, GL_FLOAT, 0, stride, std::ptr::null());
+            }
+            if self.a_uv >= 0 {
+                (self.gl.vertex_attrib_pointer)(self.a_uv as u32, 2, GL_FLOAT, 0, stride, uv_offset);
+            }
+            (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            (self.gl.disable)(GL_BLEND);
+        }
+    }
 }
 
 impl Drop for SdlGlesDisplay {
@@ -910,6 +987,7 @@ impl Drop for SdlGlesDisplay {
             (self.gl.delete_textures)(1, &self.texture);
             (self.gl.delete_textures)(1, &self.cursor_tex);
             (self.gl.delete_textures)(1, &self.fps_tex);
+            (self.gl.delete_textures)(1, &self.osk_tex);
             (self.gl.delete_buffers)(1, &self.vbo);
             (self.gl.delete_buffers)(1, &self.cursor_vbo);
             (self.gl.delete_program)(self.program);
@@ -949,6 +1027,7 @@ struct GlesPipeline {
     texture: u32,
     cursor_tex: u32,
     fps_tex: u32,
+    osk_tex: u32,
     u_uv_rect: i32,
     u_world_bounds: i32,
     u_edge_params: i32,
@@ -1063,6 +1142,14 @@ fn init_gles_pipeline(gl: &Gles2, linear_filter: bool) -> Result<GlesPipeline> {
         (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+        let mut osk_tex = 0u32;
+        (gl.gen_textures)(1, &mut osk_tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, osk_tex);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
         (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
         (gl.clear)(GL_COLOR_BUFFER_BIT);
 
@@ -1075,6 +1162,7 @@ fn init_gles_pipeline(gl: &Gles2, linear_filter: bool) -> Result<GlesPipeline> {
             texture: tex,
             cursor_tex,
             fps_tex,
+            osk_tex,
             u_uv_rect,
             u_world_bounds,
             u_edge_params,

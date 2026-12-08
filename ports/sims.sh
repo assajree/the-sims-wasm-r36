@@ -51,7 +51,7 @@ trap restore_clocks EXIT
 sync
 echo 3 | $SUDO tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
 
-# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE, SIMS_CURSOR_SCALE, SIMS_CURSOR_SPEED, SIMS_SWAP_AB, SIMS_SHOW_FPS, SIMS_SPLASH_SECONDS, SIMS_FONT_BOOST, SIMS_PAN_MODE, SIMS_PAN_SPEED, SIMS_GPU_SMOOTH_PAN, SIMS_PAN_LOD)
+# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE, SIMS_CURSOR_SCALE, SIMS_CURSOR_SPEED, SIMS_SWAP_AB, SIMS_SHOW_FPS, SIMS_SPLASH_SECONDS, SIMS_FONT_BOOST, SIMS_PAN_MODE, SIMS_PAN_SPEED, SIMS_PAN_INVERT, SIMS_GPU_SMOOTH_PAN, SIMS_PAN_LOD)
 SIMS_LANG="USEnglish"
 SIMS_FILTER="linear"
 SIMS_AUDIO_RATE="44100"
@@ -64,11 +64,17 @@ SIMS_SPLASH_SECONDS="30"
 SIMS_FONT_BOOST="0"
 SIMS_PAN_MODE="smooth"
 SIMS_PAN_SPEED="320"
+SIMS_PAN_INVERT="1"
 SIMS_GPU_SMOOTH_PAN="0"
 SIMS_PAN_LOD="auto"
 if [ -f "$GAMEDIR/sims.cfg" ]; then
     # shellcheck disable=SC1091
     source "$GAMEDIR/sims.cfg"
+fi
+
+# Migrate legacy warmboot_v1.snap -> warmboot.snap seamlessly on first launch
+if [ -f "$SAVE_DIR/warmboot_v1.snap" ] && [ ! -f "$SAVE_DIR/warmboot.snap" ]; then
+    mv "$SAVE_DIR/warmboot_v1.snap" "$SAVE_DIR/warmboot.snap"
 fi
 
 EXTRA_ARGS=()
@@ -88,7 +94,7 @@ echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"
     --save-dir "$SAVE_DIR" \
     --guest "$GAMEDIR/sims_guest.aarch64.cwasm" \
     --metadata "$GAMEDIR/sims_guest.meta.json" \
-    --snapshot "$SAVE_DIR/warmboot_v1.snap" \
+    --snapshot "$SAVE_DIR/warmboot.snap" \
     --splash-seconds "$SIMS_SPLASH_SECONDS" \
     --font-dir "$GAMEDIR/fonts" \
     --font-size-boost "$SIMS_FONT_BOOST" \
@@ -100,6 +106,7 @@ echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"
     --swap-ab "$SIMS_SWAP_AB" \
     --pan-mode "$SIMS_PAN_MODE" \
     --pan-speed "$SIMS_PAN_SPEED" \
+    --pan-invert "$SIMS_PAN_INVERT" \
     --pan-lod "$SIMS_PAN_LOD" \
     --controls-cfg "$GAMEDIR/controls.cfg" \
     "${EXTRA_ARGS[@]}" \

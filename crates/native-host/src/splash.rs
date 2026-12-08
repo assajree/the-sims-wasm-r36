@@ -623,7 +623,7 @@ pub fn run_nostalgic_splash(
         );
 
         frame.seq += 1;
-        disp.present(&frame, [0.0, 0.0, 1.0, 1.0], GpuPanParams::default(), None);
+        disp.present(&frame, [0.0, 0.0, 1.0, 1.0], GpuPanParams::default(), None, None);
         thread::sleep(Duration::from_millis(25));
     }
 
