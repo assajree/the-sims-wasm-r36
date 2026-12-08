@@ -5,7 +5,12 @@ use super::{
 
 /// Width-correct flags for byte/word arithmetic and logic. A/B/RES are unsigned
 /// operands and the untruncated result; keep unrelated architectural flags.
+#[allow(dead_code)]
 pub fn flag_narrow_alu(mnem: crate::x86::types::Mnem, size: u8) -> Seq {
+    flag_narrow_alu_opt(mnem, size, true)
+}
+
+pub(crate) fn flag_narrow_alu_opt(mnem: crate::x86::types::Mnem, size: u8, emit_pf: bool) -> Seq {
     use crate::x86::types::Mnem::*;
     let mask = if size == 1 { 0xff } else { 0xffff };
     let sign = (mask + 1) >> 1;
@@ -30,8 +35,10 @@ pub fn flag_narrow_alu(mnem: crate::x86::types::Mnem, size: u8) -> Seq {
     out.push(Op::I32_AND);
     out.extend(zf_seq());
     out.push(Op::I32_OR);
-    out.extend(pf_seq());
-    out.push(Op::I32_OR);
+    if emit_pf {
+        out.extend(pf_seq());
+        out.push(Op::I32_OR);
+    }
     let mut negative = local_get(RES);
     negative.extend(i32c(sign));
     negative.push(Op::I32_AND);

@@ -1,12 +1,17 @@
 //! Full-width arithmetic flags, carry propagation and double shifts.
 use super::{
-    abi, i32c, local_get, local_set, pick, reg, set_flags, sleb, zs_pf, Op, Seq, A, B, FULL, RES,
-    T1, T3,
+    abi, i32c, local_get, local_set, pick, reg, set_flags, sleb, zs_pf_opt, Op, Seq, A, B, FULL,
+    RES, T1, T3,
 };
 
 /// add: CF = unsigned overflow, OF = signed overflow.
+#[allow(dead_code)]
 pub fn flag_add() -> Seq {
-    let mut v = zs_pf();
+    flag_add_opt(true)
+}
+
+pub(crate) fn flag_add_opt(emit_pf: bool) -> Seq {
+    let mut v = zs_pf_opt(emit_pf);
     v.extend(pick(i32c(abi::CF), i32c(0), {
         // CF = sum <u a (unsigned overflow)
         let mut x = local_get(RES);
@@ -32,8 +37,13 @@ pub fn flag_add() -> Seq {
 }
 
 /// sub/cmp: CF = borrow, OF = signed overflow.
+#[allow(dead_code)]
 pub fn flag_sub() -> Seq {
-    let mut v = zs_pf();
+    flag_sub_opt(true)
+}
+
+pub(crate) fn flag_sub_opt(emit_pf: bool) -> Seq {
+    let mut v = zs_pf_opt(emit_pf);
     v.extend(pick(i32c(abi::CF), i32c(0), {
         let mut x = local_get(A);
         x.extend(local_get(B));
@@ -58,8 +68,13 @@ pub fn flag_sub() -> Seq {
 }
 
 /// sbb: borrow propagates — CF = (a <u b) || (a == b && carry_in).
+#[allow(dead_code)]
 pub fn flag_sub_borrow() -> Seq {
-    let mut v = zs_pf();
+    flag_sub_borrow_opt(true)
+}
+
+pub(crate) fn flag_sub_borrow_opt(emit_pf: bool) -> Seq {
+    let mut v = zs_pf_opt(emit_pf);
     v.extend(pick(i32c(abi::CF), i32c(0), {
         let mut x = local_get(A);
         x.extend(local_get(B));
@@ -96,8 +111,13 @@ pub fn flag_sub_borrow() -> Seq {
 }
 
 /// adc: carry propagates — CF = (res <u a) || (res == a && carry_in).
+#[allow(dead_code)]
 pub fn flag_add_carry() -> Seq {
-    let mut v = zs_pf();
+    flag_add_carry_opt(true)
+}
+
+pub(crate) fn flag_add_carry_opt(emit_pf: bool) -> Seq {
+    let mut v = zs_pf_opt(emit_pf);
     v.extend(pick(i32c(abi::CF), i32c(0), {
         let mut x = local_get(RES);
         x.extend(local_get(A));
@@ -134,8 +154,13 @@ pub fn flag_add_carry() -> Seq {
 
 /// SHLD/SHRD flags (call with RES/A already set, c = count&31 in local T1; the
 /// caller guards on c≠0 — count 0 changes no flags).
+#[allow(dead_code)]
 pub fn flag_sh_double(left: bool) -> Seq {
-    let mut v = zs_pf();
+    flag_sh_double_opt(left, true)
+}
+
+pub(crate) fn flag_sh_double_opt(left: bool, emit_pf: bool) -> Seq {
+    let mut v = zs_pf_opt(emit_pf);
     v.extend(pick(
         i32c(abi::CF),
         i32c(0),
@@ -181,12 +206,21 @@ pub fn flag_sh_double(left: bool) -> Seq {
 }
 
 /// inc/dec: CF is preserved.
+#[allow(dead_code)]
 pub fn flag_inc_dec(is_add: bool) -> Seq {
+    flag_inc_dec_opt(is_add, true)
+}
+
+pub(crate) fn flag_inc_dec_opt(is_add: bool, emit_pf: bool) -> Seq {
     let mut v = reg(abi::FLAGS);
     v.extend(i32c(abi::CF));
     v.push(Op::I32_AND);
     v.extend(local_set(T3));
-    v.extend(if is_add { flag_add() } else { flag_sub() });
+    v.extend(if is_add {
+        flag_add_opt(emit_pf)
+    } else {
+        flag_sub_opt(emit_pf)
+    });
     // clear the newly computed CF (x86 inc/dec preserve CF), restore the saved one
     v.extend(reg(abi::FLAGS));
     v.extend(i32c(!abi::CF));
@@ -197,7 +231,12 @@ pub fn flag_inc_dec(is_add: bool) -> Seq {
 }
 
 /// imul low 32 bits: CF=OF when the full product doesn't fit.
+#[allow(dead_code)]
 pub fn flag_mul() -> Seq {
+    flag_mul_opt(true)
+}
+
+pub(crate) fn flag_mul_opt(emit_pf: bool) -> Seq {
     let mut v = local_get(A);
     v.push(Op::I64_EXTEND_I32_S);
     v.extend(local_get(B));
@@ -214,18 +253,23 @@ pub fn flag_mul() -> Seq {
         x.push(Op::I64_NE);
         x
     }));
-    v.extend(zs_pf());
+    v.extend(zs_pf_opt(emit_pf));
     v.push(Op::I32_OR);
     set_flags(v)
 }
 
 /// neg: 0-a; CF = a != 0; OF = a was INT_MIN.
+#[allow(dead_code)]
 pub fn flag_neg() -> Seq {
+    flag_neg_opt(true)
+}
+
+pub(crate) fn flag_neg_opt(emit_pf: bool) -> Seq {
     let mut v = i32c(0);
     v.extend(local_get(A));
     v.push(Op::I32_SUB);
     v.extend(local_set(RES));
-    v.extend(zs_pf());
+    v.extend(zs_pf_opt(emit_pf));
     // x86 NEG: CF = 1 iff operand != 0 (was inverted — broke neg/sbb/and thunk idiom)
     v.extend(pick(i32c(abi::CF), i32c(0), {
         let mut x = local_get(A);

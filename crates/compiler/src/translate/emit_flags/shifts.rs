@@ -1,14 +1,19 @@
 //! Carry, overflow and result flags for shifts and rotations.
 
 use super::{
-    abi, i32c, local_get, local_set, pf_seq, pick, reg, set_flags, sleb, zf_seq, zs_pf, Op, Seq, A,
-    B, FLAGS_G, RES, T1, T2, T3,
+    abi, i32c, local_get, local_set, pf_seq, pick, reg, set_flags, sleb, zf_seq, zs_pf_opt, Op,
+    Seq, A, B, FLAGS_G, RES, T1, T2, T3,
 };
 
 /// Narrow shifts use the operand's sign/carry bits, not i32 bit 31.
 /// At most 31 one-bit steps also handle rotate-through-carry and counts wider
 /// than the operand without relying on Wasm's modulo-32 shift semantics.
+#[allow(dead_code)]
 pub fn flag_narrow_shift(kind: Kind, bits: u32) -> Seq {
+    flag_narrow_shift_opt(kind, bits, true)
+}
+
+pub(crate) fn flag_narrow_shift_opt(kind: Kind, bits: u32, emit_pf: bool) -> Seq {
     let mask = (u32::MAX >> (32 - bits)) as i32;
     let sign = 1i32 << (bits - 1);
     let left = matches!(kind, "shl" | "rol" | "rcl");
@@ -96,8 +101,10 @@ pub fn flag_narrow_shift(kind: Kind, bits: u32) -> Seq {
         v.extend(i32c(bits as i32 - 8));
         v.push(Op::I32_SHR_U);
         v.push(Op::I32_OR);
-        v.extend(pf_seq());
-        v.push(Op::I32_OR);
+        if emit_pf {
+            v.extend(pf_seq());
+            v.push(Op::I32_OR);
+        }
     }
     v.extend(local_set(T3));
     v.extend(local_get(B));
@@ -145,11 +152,16 @@ pub fn flag_narrow_shift(kind: Kind, bits: u32) -> Seq {
 }
 
 /// Shift/rotate; B holds the count. Guarded: count 0 changes nothing.
+#[allow(dead_code)]
 pub fn flag_shift(kind: Kind) -> Seq {
+    flag_shift_opt(kind, true)
+}
+
+pub(crate) fn flag_shift_opt(kind: Kind, emit_pf: bool) -> Seq {
     let mut v = cnt_seq();
     v.push(Op::IF);
     v.push(0x40);
-    v.extend(shift_body(kind));
+    v.extend(shift_body(kind, emit_pf));
     v.push(Op::END);
     v
 }
@@ -174,7 +186,7 @@ pub(super) fn compose() -> Seq {
     vec![Op::I32_OR, Op::I32_OR, Op::GLOBAL_SET, FLAGS_G as u8]
 }
 
-pub(super) fn shift_body(kind: Kind) -> Seq {
+pub(super) fn shift_body(kind: Kind, emit_pf: bool) -> Seq {
     match kind {
         "shl" => {
             let mut v = set_res(|v| {
@@ -182,7 +194,7 @@ pub(super) fn shift_body(kind: Kind) -> Seq {
                 v.extend(cnt_seq());
                 v.push(Op::I32_SHL);
             });
-            v.extend(zs_pf());
+            v.extend(zs_pf_opt(emit_pf));
             v.extend(cf_bit(|v| {
                 v.extend(local_get(A));
                 v.extend(i32c(32));
@@ -209,7 +221,7 @@ pub(super) fn shift_body(kind: Kind) -> Seq {
                 v.extend(cnt_seq());
                 v.push(Op::I32_SHR_U);
             });
-            v.extend(zs_pf());
+            v.extend(zs_pf_opt(emit_pf));
             v.extend(cf_bit(|v| {
                 v.extend(local_get(A));
                 v.extend(cnt_seq());
@@ -240,7 +252,7 @@ pub(super) fn shift_body(kind: Kind) -> Seq {
                 v.extend(cnt_seq());
                 v.push(Op::I32_SHR_S);
             });
-            v.extend(zs_pf());
+            v.extend(zs_pf_opt(emit_pf));
             v.extend(cf_bit(|v| {
                 v.extend(local_get(A));
                 v.extend(cnt_seq());

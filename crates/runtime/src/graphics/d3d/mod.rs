@@ -6,6 +6,7 @@ mod enumerate;
 pub(super) mod interfaces;
 mod math;
 mod objects;
+mod parallel;
 mod query;
 mod raster;
 mod resources;

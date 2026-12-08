@@ -65,7 +65,16 @@ pub mod abi {
     pub const API_BASE: u32 = 0x0080_0000;
     pub const API_END: u32 = 0x0090_0000; // program.ts local constant
     pub const TAB_ADDR: u32 = 0x00a0_0000; // program.ts local constant
+    /// L1D-resident direct-mapped `$idxOf` cache (`2048 × 8 B = 16 KiB`) inside the
+    /// reserved host range `TAB_ADDR..TAB_ADDR+0x10_0000`, well above the ~102 KiB function table.
+    pub const IDX_CACHE_ADDR: u32 = 0x00a2_0000;
+    pub const IDX_CACHE_SLOTS: u32 = 2048;
+    pub const IDX_CACHE_MASK: u32 = IDX_CACHE_SLOTS - 1;
     pub const COMMAND_LINE_ADDR: u32 = 0x00d0_0000;
+
+    /// Magic tag written at `[CRITICAL_SECTION + 12]` when host `cs_mirror` is active,
+    /// enabling 0-FFI inline Wasm `EnterCriticalSection`/`LeaveCriticalSection` fast paths.
+    pub const CS_MIRROR_MAGIC: u32 = 0x4353_4d31;
 
     /// FPU helper ids (src/runtime/api-space.ts FPU_HELPER) — dispatched via the
     /// dispatch import (wasm function index 0).

@@ -10,6 +10,7 @@
 
 use crate::cursor::CursorSnapshot;
 use crate::host_memory::{HostMemory, SharedGuestMemory};
+use crate::linker::{IDX_CACHE_ADDR, IDX_CACHE_SIZE};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sims_runtime::kernel::{Kernel, KernelSnapshot};
@@ -21,8 +22,20 @@ use std::path::Path;
 use std::time::Instant;
 
 const SNAP_MAGIC: &[u8; 12] = b"SIMS1SNAP01\0";
-const SNAP_VERSION: u32 = 3;
+const SNAP_VERSION: u32 = 4;
 const PAGE_SIZE: usize = 4096;
+
+/// Compute CRC32 of a file (used to bind warm snapshots to exact `sims_guest.blocks.bin` builds).
+pub fn file_crc32(path: &Path) -> u32 {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let mut h = crc32fast::Hasher::new();
+            h.update(&bytes);
+            h.finalize()
+        }
+        Err(_) => 0,
+    }
+}
 
 /// O(1) lookup from any x86 basic-block VA to `(func_va, block_id)` for `RESUME_NEXT` + `runAt`.
 pub struct ResumeMap {
@@ -97,6 +110,7 @@ struct SnapshotHeader {
     lang: String,
     entry: u32,
     func_count: u32,
+    blocks_crc32: u32,
     save_journal_len: u64,
     save_journal_crc32: u32,
     committed_bytes: u64,
@@ -181,6 +195,7 @@ pub fn save_warm_snapshot(
     lang: &str,
     entry: u32,
     func_count: u32,
+    blocks_crc32: u32,
     mono_ms: f64,
     threads: Vec<ThreadSnapshot>,
     cursor: CursorSnapshot,
@@ -205,6 +220,7 @@ pub fn save_warm_snapshot(
         lang: lang.to_string(),
         entry,
         func_count,
+        blocks_crc32,
         save_journal_len,
         save_journal_crc32,
         committed_bytes: committed as u64,
@@ -277,6 +293,7 @@ pub fn try_load_warm_snapshot(
     lang: &str,
     entry: u32,
     func_count: u32,
+    blocks_crc32: u32,
     shared_mem: &SharedGuestMemory,
     process: &mut Process<HostMemory>,
     kernel: &mut Kernel,
@@ -309,11 +326,16 @@ pub fn try_load_warm_snapshot(
         || header.lang != lang
         || header.entry != entry
         || header.func_count != func_count
+        || header.blocks_crc32 != blocks_crc32
         || !journal_compatible
     {
         println!(
-            "[snapshot] stale snapshot {} (lang={}/{}, journal={}B:{:#x}/{}B:{:#x}) — falling back to cold boot",
+            "[snapshot] stale snapshot {} (ver={}/{}, blocks={:#x}/{:#x}, lang={}/{}, journal={}B:{:#x}/{}B:{:#x}) — falling back to cold boot",
             path.display(),
+            header.version,
+            SNAP_VERSION,
+            header.blocks_crc32,
+            blocks_crc32,
             header.lang,
             lang,
             header.save_journal_len,
@@ -355,6 +377,13 @@ pub fn try_load_warm_snapshot(
         restored_bytes += len;
     }
 
+    // Clear the volatile L1D `$idxOf` cache after RAM restore so it always starts clean.
+    let cache_start = IDX_CACHE_ADDR as usize;
+    let cache_end = cache_start + IDX_CACHE_SIZE as usize;
+    if cache_end <= committed {
+        mem_slice[cache_start..cache_end].fill(0);
+    }
+
     process.restore_snapshot(proc_snap);
     kernel
         .restore_snapshot(kern_snap)
@@ -374,4 +403,105 @@ pub fn try_load_warm_snapshot(
         threads: header.threads,
         cursor: header.cursor,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linker::{ADDRESS_LIMIT, ALLOCATION_START};
+    use std::sync::Arc;
+
+    #[test]
+    fn snapshot_validates_blocks_crc_and_clears_idx_cache_on_restore() {
+        let dir = std::env::temp_dir().join(format!(
+            "sims1_snap_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("test.snap");
+
+        let shared_mem = SharedGuestMemory::new(32 * 1024 * 1024).unwrap();
+        shared_mem.ensure_bytes(16 * 1024 * 1024).unwrap();
+        // Dirty both regular guest memory and the volatile L1D idx cache.
+        shared_mem.write_u32(0x0040_1000, 0xdead_beef).unwrap();
+        shared_mem.write_u32(IDX_CACHE_ADDR, 0x0040_1000).unwrap();
+        shared_mem.write_u32(IDX_CACHE_ADDR + 4, 42).unwrap();
+
+        let mut process = Process::new(
+            HostMemory::new(Arc::clone(&shared_mem)),
+            ALLOCATION_START,
+            ADDRESS_LIMIT,
+        )
+        .unwrap();
+        process.adopt(IDX_CACHE_ADDR, IDX_CACHE_SIZE, true).unwrap();
+        let mut kernel = Kernel::default();
+        let cursor = CursorSnapshot {
+            path_handles: Vec::new(),
+            next_handle: 1,
+            active_handle: 0,
+            visible: true,
+            ever_set: false,
+        };
+
+        save_warm_snapshot(
+            &snap_path,
+            &dir,
+            "USEnglish",
+            0x0063_8274,
+            25530,
+            0x1234_abcd,
+            100.0,
+            Vec::new(),
+            cursor,
+            &shared_mem,
+            &process,
+            &kernel,
+        )
+        .unwrap();
+
+        // 1. Mismatched blocks_crc32 cleanly invalidates snapshot -> Ok(None).
+        let stale = try_load_warm_snapshot(
+            &snap_path,
+            &dir,
+            "USEnglish",
+            0x0063_8274,
+            25530,
+            0xdead_0000,
+            &shared_mem,
+            &mut process,
+            &mut kernel,
+        )
+        .unwrap();
+        assert!(stale.is_none());
+
+        // 2. Matching blocks_crc32 restores normal RAM AND zeroes IDX_CACHE_ADDR!
+        let mem2 = SharedGuestMemory::new(32 * 1024 * 1024).unwrap();
+        mem2.ensure_bytes(16 * 1024 * 1024).unwrap();
+        let mut proc2 = Process::new(
+            HostMemory::new(Arc::clone(&mem2)),
+            ALLOCATION_START,
+            ADDRESS_LIMIT,
+        )
+        .unwrap();
+        let mut kern2 = Kernel::default();
+        let loaded = try_load_warm_snapshot(
+            &snap_path,
+            &dir,
+            "USEnglish",
+            0x0063_8274,
+            25530,
+            0x1234_abcd,
+            &mem2,
+            &mut proc2,
+            &mut kern2,
+        )
+        .unwrap();
+        assert!(loaded.is_some());
+        assert_eq!(mem2.read_u32(0x0040_1000).unwrap(), 0xdead_beef);
+        assert_eq!(mem2.read_u32(IDX_CACHE_ADDR).unwrap(), 0);
+        assert_eq!(mem2.read_u32(IDX_CACHE_ADDR + 4).unwrap(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

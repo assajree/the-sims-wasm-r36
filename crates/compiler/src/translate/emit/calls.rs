@@ -46,6 +46,12 @@ pub(super) fn call_indirect(target: &Operand, ctx: &EmitCtx, fake_ret: Option<u3
                     v.extend(set_reg(ESP, next_sp));
                     return v;
                 }
+                Some(ImportTarget::InlineFunc(idx)) if !m.fs && m.size == 4 && idx >= 0 => {
+                    let mut v = pre;
+                    v.push(Op::CALL);
+                    v.extend(sleb(idx));
+                    return v;
+                }
                 Some(ImportTarget::Table(idx)) if idx >= 0 => {
                     let mut v = pre;
                     v.push(Op::I32_CONST);

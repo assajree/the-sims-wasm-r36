@@ -14,7 +14,23 @@ use symphonia::core::codecs::audio::{
     well_known::CODEC_ID_MP3, AudioCodecParameters, AudioDecoder,
 };
 use symphonia::core::packet::Packet;
-use wasmtime::{AsContextMut, Caller, Global, Val};
+use wasmtime::{AsContextMut, Caller, Global, Memory, Val};
+
+pub(crate) trait KernelStore {
+    fn k_regs(&self) -> [Global; 16];
+    fn k_memory(&self) -> Memory;
+}
+
+impl KernelStore for ThreadStoreData {
+    #[inline(always)]
+    fn k_regs(&self) -> [Global; 16] {
+        self.regs()
+    }
+    #[inline(always)]
+    fn k_memory(&self) -> Memory {
+        self.memory()
+    }
+}
 
 static RLE8_OK: AtomicU64 = AtomicU64::new(0);
 static RLE8_FALLBACK: [AtomicU64; 10] = [
@@ -61,8 +77,32 @@ static TRIE_OK: AtomicU64 = AtomicU64::new(0);
 static TRIE_FB: AtomicU64 = AtomicU64::new(0);
 static SPR_ZWHOLE_OK: AtomicU64 = AtomicU64::new(0);
 static SPR_ZWHOLE_FB: AtomicU64 = AtomicU64::new(0);
+static PASS0_SKIP_ENABLED: AtomicBool = AtomicBool::new(true);
+static PASS0_SKIP_OK: AtomicU64 = AtomicU64::new(0);
+static PASS0_SKIP_PASS: AtomicU64 = AtomicU64::new(0);
+static SMOOTH_PAN_TICKS: AtomicU64 = AtomicU64::new(0);
+static SMOOTH_PAN_SCROLLS: AtomicU64 = AtomicU64::new(0);
+static SMOOTH_PAN_STOPS: AtomicU64 = AtomicU64::new(0);
+static SPR2_DECODE_OK: AtomicU64 = AtomicU64::new(0);
+static SPR2_DECODE_FB: AtomicU64 = AtomicU64::new(0);
+static WALL_FLAGS_OK: AtomicU64 = AtomicU64::new(0);
+static WALL_FLAGS_FB: AtomicU64 = AtomicU64::new(0);
+static PROJ_SYZ_OK: AtomicU64 = AtomicU64::new(0);
+static PROJ_SYZ_FB: AtomicU64 = AtomicU64::new(0);
+static TILE_SCR_OK: AtomicU64 = AtomicU64::new(0);
+static TILE_SCR_FB: AtomicU64 = AtomicU64::new(0);
+static SUBTILE_SCR_OK: AtomicU64 = AtomicU64::new(0);
+static SUBTILE_SCR_FB: AtomicU64 = AtomicU64::new(0);
+static AABB8_OK: AtomicU64 = AtomicU64::new(0);
+static AABB8_FB: AtomicU64 = AtomicU64::new(0);
+static PROJ_CTX_OK: AtomicU64 = AtomicU64::new(0);
+static PROJ_CTX_FB: AtomicU64 = AtomicU64::new(0);
+static POS_PROJ_OK: AtomicU64 = AtomicU64::new(0);
+static POS_PROJ_FB: AtomicU64 = AtomicU64::new(0);
+static FLOOR_LIGHT_OK: AtomicU64 = AtomicU64::new(0);
+static FLOOR_LIGHT_FB: AtomicU64 = AtomicU64::new(0);
 
-const MAX_KERNEL_OP: usize = 32;
+const MAX_KERNEL_OP: usize = 48;
 static KERNEL_PROFILING: AtomicBool = AtomicBool::new(false);
 static KERNEL_CALLS: [AtomicU64; MAX_KERNEL_OP] = [const { AtomicU64::new(0) }; MAX_KERNEL_OP];
 static KERNEL_NS: [AtomicU64; MAX_KERNEL_OP] = [const { AtomicU64::new(0) }; MAX_KERNEL_OP];
@@ -70,6 +110,11 @@ static KERNEL_NS: [AtomicU64; MAX_KERNEL_OP] = [const { AtomicU64::new(0) }; MAX
 /// Enable/disable per-kernel wall-time profiling (strictly gated behind `--profile-boot`).
 pub fn set_kernel_profiling(enabled: bool) {
     KERNEL_PROFILING.store(enabled, Ordering::Relaxed);
+}
+
+/// Enable/disable the redundant Pass 0 skip (`op = 30`, default `true`; disable via `--no-pass0-skip`).
+pub fn set_pass0_skip_enabled(enabled: bool) {
+    PASS0_SKIP_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
 fn kernel_op_name(op: usize) -> &'static str {
@@ -103,6 +148,17 @@ fn kernel_op_name(op: usize) -> &'static str {
         27 => "TrieStringMatch",
         28 => "IsoSpriteZBlitWhole",
         29 => "IsoSpriteZBlitClipped",
+        30 => "Pass0DrawSkip",
+        31 => "HouseViewerSmoothPan",
+        32 => "Spr2DecodeRow",
+        33 => "IsoWallFlagsRot",
+        34 => "IsoProjectScreenYZ",
+        35 => "IsoTileToScreen",
+        36 => "IsoSubtileToScreen",
+        37 => "Aabb8CornerProject",
+        38 => "IsoProjectToDrawCtx",
+        39 => "IsoPosSetupAndProject",
+        40 => "IsoFloorLightLookup",
         _ => "Unknown",
     }
 }
@@ -155,6 +211,29 @@ pub fn dump_kernel_stats(elapsed_ms: f64, frames: u64) {
     let trie_fb = TRIE_FB.load(Ordering::Relaxed);
     let szw_ok = SPR_ZWHOLE_OK.load(Ordering::Relaxed);
     let szw_fb = SPR_ZWHOLE_FB.load(Ordering::Relaxed);
+    let p0_ok = PASS0_SKIP_OK.load(Ordering::Relaxed);
+    let p0_pass = PASS0_SKIP_PASS.load(Ordering::Relaxed);
+    let sp_ticks = SMOOTH_PAN_TICKS.load(Ordering::Relaxed);
+    let sp_scrolls = SMOOTH_PAN_SCROLLS.load(Ordering::Relaxed);
+    let sp_stops = SMOOTH_PAN_STOPS.load(Ordering::Relaxed);
+    let s2d_ok = SPR2_DECODE_OK.load(Ordering::Relaxed);
+    let s2d_fb = SPR2_DECODE_FB.load(Ordering::Relaxed);
+    let wf_ok = WALL_FLAGS_OK.load(Ordering::Relaxed);
+    let wf_fb = WALL_FLAGS_FB.load(Ordering::Relaxed);
+    let syz_ok = PROJ_SYZ_OK.load(Ordering::Relaxed);
+    let syz_fb = PROJ_SYZ_FB.load(Ordering::Relaxed);
+    let ts_ok = TILE_SCR_OK.load(Ordering::Relaxed);
+    let ts_fb = TILE_SCR_FB.load(Ordering::Relaxed);
+    let sts_ok = SUBTILE_SCR_OK.load(Ordering::Relaxed);
+    let sts_fb = SUBTILE_SCR_FB.load(Ordering::Relaxed);
+    let ab8_ok = AABB8_OK.load(Ordering::Relaxed);
+    let ab8_fb = AABB8_FB.load(Ordering::Relaxed);
+    let pctx_ok = PROJ_CTX_OK.load(Ordering::Relaxed);
+    let pctx_fb = PROJ_CTX_FB.load(Ordering::Relaxed);
+    let ppr_ok = POS_PROJ_OK.load(Ordering::Relaxed);
+    let ppr_fb = POS_PROJ_FB.load(Ordering::Relaxed);
+    let fl_ok = FLOOR_LIGHT_OK.load(Ordering::Relaxed);
+    let fl_fb = FLOOR_LIGHT_FB.load(Ordering::Relaxed);
     if rle_ok > 0
         || !rle_fb.is_empty()
         || mp3_ok > 0
@@ -178,6 +257,18 @@ pub fn dump_kernel_stats(elapsed_ms: f64, frames: u64) {
         || trie_fb > 0
         || szw_ok > 0
         || szw_fb > 0
+        || p0_ok > 0
+        || p0_pass > 0
+        || sp_ticks > 0
+        || s2d_ok > 0
+        || wf_ok > 0
+        || syz_ok > 0
+        || ts_ok > 0
+        || sts_ok > 0
+        || ab8_ok > 0
+        || pctx_ok > 0
+        || ppr_ok > 0
+        || fl_ok > 0
     {
         println!("\n--- Native Kernel Diagnostics ---");
         println!("  RLE8 (op=8): ok={rle_ok}, fallbacks={rle_fb:?}");
@@ -196,6 +287,17 @@ pub fn dump_kernel_stats(elapsed_ms: f64, frames: u64) {
         println!("  Entry32VecFind (op=26): ok={e32_ok}, fallback={e32_fb}");
         println!("  TrieStringMatch (op=27): ok={trie_ok}, fallback={trie_fb}");
         println!("  IsoSpriteZBlitWhole (op=28/29): ok={szw_ok}, fallback={szw_fb}");
+        println!("  Pass0DrawSkip (op=30): skipped={p0_ok}, passed={p0_pass}");
+        println!("  HouseViewerSmoothPan (op=31): ticks={sp_ticks}, scrolls={sp_scrolls}, stops={sp_stops}");
+        println!("  Spr2DecodeRow (op=32): ok={s2d_ok}, fallback={s2d_fb}");
+        println!("  IsoWallFlagsRot (op=33): ok={wf_ok}, fallback={wf_fb}");
+        println!("  IsoProjectScreenYZ (op=34): ok={syz_ok}, fallback={syz_fb}");
+        println!("  IsoTileToScreen (op=35): ok={ts_ok}, fallback={ts_fb}");
+        println!("  IsoSubtileToScreen (op=36): ok={sts_ok}, fallback={sts_fb}");
+        println!("  Aabb8CornerProject (op=37): ok={ab8_ok}, fallback={ab8_fb}");
+        println!("  IsoProjectToDrawCtx (op=38): ok={pctx_ok}, fallback={pctx_fb}");
+        println!("  IsoPosSetupAndProject (op=39): ok={ppr_ok}, fallback={ppr_fb}");
+        println!("  IsoFloorLightLookup (op=40): ok={fl_ok}, fallback={fl_fb}");
     }
 
     if KERNEL_PROFILING.load(Ordering::Relaxed) {
@@ -249,8 +351,10 @@ const EBP: usize = 5;
 const ESI: usize = 6;
 const EDI: usize = 7;
 const FLAGS: usize = 8;
+const FP_TOP: usize = 9;
 const TRAP_VA: usize = 11;
 const ACTUAL_RETURN: usize = 14;
+const TEB_BASE: usize = 15;
 
 const ZF: u32 = 0x40;
 const PF: u32 = 0x04;
@@ -263,12 +367,12 @@ const BLEND: u32 = 0x6e5e5c;
 const DATA_BYTES: u32 = BLEND + 32768 - ALPHA;
 
 #[inline(always)]
-fn get_reg(regs: &[Global; 16], caller: &mut Caller<'_, ThreadStoreData>, idx: usize) -> u32 {
+fn get_reg<T>(regs: &[Global; 16], caller: &mut Caller<'_, T>, idx: usize) -> u32 {
     regs[idx].get(caller.as_context_mut()).unwrap_i32() as u32
 }
 
 #[inline(always)]
-fn set_reg(regs: &[Global; 16], caller: &mut Caller<'_, ThreadStoreData>, idx: usize, val: u32) {
+fn set_reg<T>(regs: &[Global; 16], caller: &mut Caller<'_, T>, idx: usize, val: u32) {
     let _ = regs[idx].set(caller.as_context_mut(), Val::I32(val as i32));
 }
 
@@ -386,6 +490,17 @@ fn dispatch_native_kernel(
         27 => trie_string_match(caller),
         28 => iso_sprite_z_blit_whole(caller, false),
         29 => iso_sprite_z_blit_whole(caller, true),
+        30 => pass0_draw_skip(caller),
+        31 => house_viewer_smooth_pan(caller),
+        32 => spr2_decode_row(caller),
+        33 => iso_wall_flags_rot(caller),
+        34 => iso_project_screen_yz(caller),
+        35 => iso_tile_to_screen(caller),
+        36 => iso_subtile_to_screen(caller),
+        37 => aabb_8corner_project(caller),
+        38 => iso_project_to_draw_ctx(caller),
+        39 => iso_pos_setup_and_project(caller),
+        40 => iso_floor_light_lookup(caller),
         _ => 0,
     }
 }
@@ -2422,6 +2537,7 @@ fn cache_gc_sweep(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     let regs = caller.data().regs();
     let ebp = get_reg(&regs, caller, EBP);
     let deadline = get_reg(&regs, caller, ESI);
+    let smooth_pan = caller.data().smooth_pan();
 
     let mem = caller.data().memory();
     let data = mem.data_mut(caller.as_context_mut());
@@ -2429,6 +2545,14 @@ fn cache_gc_sweep(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
 
     if ebp < 8 || !within(ebp - 8, 8, mem_len) || !within(0x6d1a4c, 4, mem_len) {
         return 0;
+    }
+
+    // Dynamic Pan LOD: defer background LRU cache GC sweep while actively panning under
+    // frame-time pressure (`> 50 ms`); sweeps resume immediately once panning stops.
+    if smooth_pan.is_pan_lod_active() {
+        unsafe { write_u32_le(data.as_mut_ptr(), ebp - 8, 0) };
+        smooth_pan.record_lod_gc_deferred();
+        return 1;
     }
 
     let base = data.as_mut_ptr();
@@ -3191,10 +3315,21 @@ fn iso_shadow_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     let ebp = get_reg(&regs, caller, EBP);
     let ebx = get_reg(&regs, caller, EBX);
     let edi = get_reg(&regs, caller, EDI);
+    let smooth_pan = caller.data().smooth_pan();
 
     let mem = caller.data().memory();
     let data = mem.data_mut(caller.as_context_mut());
     let mem_len = data.len();
+
+    // Dynamic Pan LOD: skip transient ground shadow darkening spans strictly during >50 ms
+    // Lot pan spikes (does not touch walls/floors/objects or Z-buffer); `HouseViewer` triggers
+    // a clean full redraw immediately on pan stop so shadows return 100% cleanly.
+    if smooth_pan.is_pan_lod_active() && ebp >= 0x24 && within(ebp - 0x1c, 4, mem_len) {
+        let color_stride_px = unsafe { read_u32_le(data.as_ptr(), ebp - 0x1c) };
+        set_reg(&regs, caller, EAX, color_stride_px);
+        smooth_pan.record_lod_shadow_skipped();
+        return 1;
+    }
     if ebp < 0x24
         || !within(ebp - 0x24, 0x40, mem_len)
         || !within(0x6f0bc2, 6, mem_len)
@@ -4412,6 +4547,1862 @@ fn iso_sprite_z_blit_whole(caller: &mut Caller<'_, ThreadStoreData>, clipped: bo
     }
 }
 
+const GLOBAL_COLOR_PTR: u32 = 0x6f0bcc;
+const GLOBAL_Z_PTR: u32 = 0x6f0bd0;
+pub(crate) const GLOBAL_CAM_X: u32 = 0x6f0080;
+pub(crate) const GLOBAL_CAM_Y: u32 = 0x6f0084;
+const GLOBAL_ZOOM: u32 = 0x6f0088;
+const GLOBAL_SCROLLING: u32 = 0x6e4870;
+const GLOBAL_SCROLL_TIMER_SAVED: u32 = 0x6fe838;
+const GLOBAL_LOT_ROT_ROOT: u32 = 0x6e54d8;
+const GLOBAL_UI_ROOT: u32 = 0x6f2a08;
+
+/// Pure safety check for `op = 30` (`Pass0DrawSkip` at `0x4ad3ba` inside `0x4ad0c7`).
+/// Returns `Some(saved_esi)` when it is 100% provably safe to skip the redundant Pass 0
+/// `0x4ad3ba..0x4ad595` tile/roof loop and jump straight to `0x4ad59c`.
+fn pass0_draw_skip_check(data: &[u8], ebp: u32) -> Option<u32> {
+    let mem_len = data.len();
+    if ebp < 0x20 || !within(ebp - 0x1c, 0x2c, mem_len) {
+        return None;
+    }
+    if !within(GLOBAL_COLOR_PTR, 8, mem_len) {
+        return None;
+    }
+    let base = data.as_ptr();
+    unsafe {
+        // Strictly guard to the main `HouseViewer::Draw` (`opt_rect == NULL`) path.
+        let opt_rect = read_u32_le(base, ebp + 0x0c);
+        if opt_rect != 0 {
+            return None;
+        }
+        let draw_ctx = read_u32_le(base, ebp + 0x08);
+        if draw_ctx == 0 || !within(draw_ctx, 0x68, mem_len) {
+            return None;
+        }
+        // `flags[0]` must have color (bit 0), Z (bit 1), and bit 2 all clear (Pass 0 = 0x8).
+        let flags0 = read_u32_le(base, draw_ctx + 0x58);
+        if (flags0 & 0x7) != 0 {
+            return None;
+        }
+        // `flags[3]` must be 0 (not a custom-origin thumbnail render).
+        let flags3 = read_u32_le(base, draw_ctx + 0x64);
+        if flags3 != 0 {
+            return None;
+        }
+        // Double-confirm both locked framebuffer pointers are NULL (`0x4b038a` left them 0).
+        if read_u32_le(base, GLOBAL_COLOR_PTR) != 0 || read_u32_le(base, GLOBAL_Z_PTR) != 0 {
+            return None;
+        }
+        Some(read_u32_le(base, ebp - 0x1c))
+    }
+}
+
+/// `op = 30`: `0x4ad3ba -> 0x4ad59c` inside `0x4ad0c7` (`HouseViewer::DrawTiles`).
+/// Skips the redundant Pass 0 traversal (`bitmask = 0x8`: no color, no Z, color/Z ptrs NULL)
+/// after pre-loop dirty-rect clipping (`0x4ad126`), cache flush (`0x4ad69b`), and lock (`0x4b038a`)
+/// have already completed, jumping straight to post-loop unlock (`0x4ad59c`).
+fn pass0_draw_skip(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    if !PASS0_SKIP_ENABLED.load(Ordering::Relaxed) {
+        PASS0_SKIP_PASS.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let regs = caller.data().regs();
+    let ebp = get_reg(&regs, caller, EBP);
+    let mem = caller.data().memory();
+    let saved_esi = {
+        let data = mem.data(caller.as_context_mut());
+        pass0_draw_skip_check(data, ebp)
+    };
+    if let Some(esi_val) = saved_esi {
+        set_reg(&regs, caller, ESI, esi_val);
+        PASS0_SKIP_OK.fetch_add(1, Ordering::Relaxed);
+        1
+    } else {
+        PASS0_SKIP_PASS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
+/// `op = 31`: `0x4a8d7c -> 0x4a8d72` inside `0x4a8b45` (`HouseViewer::Draw`).
+/// Records live Lot camera telemetry (`cam_x`, `cam_y`, `zoom`, `rotation`, `hud_top_y`)
+/// and, when `SIMS_PAN_MODE=smooth`, drives continuous 4-px-aligned direct-delta scrolling
+/// via `HouseViewer::SetScrollPos` (`0x4a83dc`) without hijacking the mouse cursor or
+/// triggering `StopScrolling`/`InvalidateAll` thrashing.
+fn house_viewer_smooth_pan(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+    use crate::smooth_pan::{GuestPanAction, HUD_TOP_LIVE, HUD_TOP_TALL};
+
+    SMOOTH_PAN_TICKS.fetch_add(1, Ordering::Relaxed);
+    let regs = caller.data().regs();
+    let esi = get_reg(&regs, caller, ESI);
+    let esp = get_reg(&regs, caller, ESP);
+    let mem = caller.data().memory();
+    let smooth_pan = caller.data().smooth_pan();
+
+    let (cam_x, cam_y, pending_dx, pending_dy, zoom, rotation, hud_top_y, g_scrolling, can_scroll) = {
+        let data = mem.data(caller.as_context_mut());
+        let mem_len = data.len();
+        if esi == 0
+            || !within(esi, 0x1c0, mem_len)
+            || !within(GLOBAL_CAM_X, 12, mem_len)
+            || !within(GLOBAL_SCROLLING, 1, mem_len)
+        {
+            return 0;
+        }
+        let base = data.as_ptr();
+        unsafe {
+            let cam_x = read_u32_le(base, GLOBAL_CAM_X) as i32;
+            let cam_y = read_u32_le(base, GLOBAL_CAM_Y) as i32;
+            let zoom = read_u32_le(base, GLOBAL_ZOOM);
+            let pending_dx = read_u32_le(base, esi + 0x170) as i32;
+            let pending_dy = read_u32_le(base, esi + 0x174) as i32;
+            let m_initialized = *base.add((esi + 0x178) as usize);
+            let m_in_draw = *base.add((esi + 0x179) as usize);
+            let g_scrolling = *base.add(GLOBAL_SCROLLING as usize) != 0;
+
+            let rotation = if within(GLOBAL_LOT_ROT_ROOT, 4, mem_len) {
+                let rot_root = read_u32_le(base, GLOBAL_LOT_ROT_ROOT);
+                if rot_root != 0 && within(rot_root, 0x88, mem_len) {
+                    read_u32_le(base, rot_root + 0x84) & 3
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            // Determine HUD split line from `[[0x6f2a08] + 0xb0] + 0x8` (`0x401f6f`):
+            // `2` = Live Mode (100px panel -> `y = 500`), Buy/Build/Options = 150px (`y = 450`).
+            let hud_top_y = if within(GLOBAL_UI_ROOT, 4, mem_len) {
+                let ui_root = read_u32_le(base, GLOBAL_UI_ROOT);
+                if ui_root != 0 && within(ui_root, 0xb4, mem_len) {
+                    let mode_obj = read_u32_le(base, ui_root + 0xb0);
+                    if mode_obj != 0 && within(mode_obj, 0x0c, mem_len) {
+                        let ui_mode = read_u32_le(base, mode_obj + 0x08);
+                        if ui_mode == 2 {
+                            HUD_TOP_LIVE
+                        } else {
+                            HUD_TOP_TALL
+                        }
+                    } else {
+                        HUD_TOP_LIVE
+                    }
+                } else {
+                    HUD_TOP_LIVE
+                }
+            } else {
+                HUD_TOP_LIVE
+            };
+
+            (
+                cam_x,
+                cam_y,
+                pending_dx,
+                pending_dy,
+                zoom,
+                rotation,
+                hud_top_y,
+                g_scrolling,
+                m_initialized != 0 && m_in_draw == 0,
+            )
+        }
+    };
+
+    if !can_scroll {
+        return 0;
+    }
+
+    match smooth_pan.guest_house_viewer_tick(
+        cam_x,
+        cam_y,
+        pending_dx,
+        pending_dy,
+        zoom,
+        rotation,
+        hud_top_y,
+        g_scrolling,
+    ) {
+        GuestPanAction::None => 0,
+        GuestPanAction::StopScrolling => {
+            let data = mem.data_mut(caller.as_context_mut());
+            let mem_len = data.len();
+            if within(esi, 0x1c0, mem_len) {
+                data[(esi + 0x17a) as usize] = 1;
+                SMOOTH_PAN_STOPS.fetch_add(1, Ordering::Relaxed);
+            }
+            // Fall through to `0x4a8d7c` (`cmp [esi+0x17a], 0; call 0x4b0542`).
+            0
+        }
+        GuestPanAction::ForceInvalidate => {
+            let data = mem.data_mut(caller.as_context_mut());
+            let mem_len = data.len();
+            if within(esi, 0x1c0, mem_len)
+                && within(GLOBAL_SCROLLING, 1, mem_len)
+                && within(GLOBAL_SCROLL_TIMER_SAVED, 4, mem_len)
+            {
+                unsafe {
+                    let base = data.as_mut_ptr();
+                    if *base.add(GLOBAL_SCROLLING as usize) == 0 {
+                        // Preserve `0x6fe838` across `0x4b0542` (`StopScrolling -> InvalidateAll`),
+                        // which restores `[esi+0x1b8]` back to `0x6fe838` and clears `GLOBAL_SCROLLING`.
+                        let cur_timer = read_u32_le(base, GLOBAL_SCROLL_TIMER_SAVED);
+                        write_u32_le(base, esi + 0x1b8, cur_timer);
+                        *base.add(GLOBAL_SCROLLING as usize) = 1;
+                    }
+                    *base.add((esi + 0x17a) as usize) = 1;
+                }
+            }
+            // Fall through to `0x4a8d7c` so `HouseViewer::Draw` calls `0x4b0542` (`InvalidateAll`).
+            0
+        }
+        GuestPanAction::ScrollTo {
+            new_x,
+            new_y,
+            start_scrolling,
+        } => {
+            if esp < 16 {
+                return 0;
+            }
+            let new_esp = esp - 8;
+            let data = mem.data_mut(caller.as_context_mut());
+            let mem_len = data.len();
+            if !within(new_esp, 8, mem_len)
+                || !within(esi, 0x1c0, mem_len)
+                || !within(GLOBAL_SCROLLING, 1, mem_len)
+                || !within(GLOBAL_SCROLL_TIMER_SAVED, 4, mem_len)
+            {
+                return 0;
+            }
+            unsafe {
+                let base = data.as_mut_ptr();
+                if start_scrolling && *base.add(GLOBAL_SCROLLING as usize) == 0 {
+                    // Exact mirror of `0x4b050c` (`HouseViewer::StartScrolling`).
+                    let saved = read_u32_le(base, GLOBAL_SCROLL_TIMER_SAVED);
+                    write_u32_le(base, esi + 0x1b8, saved);
+                    write_u32_le(base, GLOBAL_SCROLL_TIMER_SAVED, 0);
+                    *base.add(GLOBAL_SCROLLING as usize) = 1;
+                }
+                // Stage stack arguments for `0x4a8d72`:
+                //   push eax          (arg1 = new_x)
+                //   mov ecx, esi      (this = HouseViewer*)
+                //   call 0x4a83dc     (ret 0xc pops new_x, new_y, bImmediate=0)
+                //   jmp 0x4a8d8b
+                write_u32_le(base, new_esp + 4, 0);
+                write_u32_le(base, new_esp, new_y as u32);
+            }
+            set_reg(&regs, caller, ESP, new_esp);
+            set_reg(&regs, caller, EAX, new_x as u32);
+            SMOOTH_PAN_SCROLLS.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+    }
+}
+
+// =============================================================================
+// Phase D1 — Macro Native Lifting Kernels (`op = 32..=40`)
+// =============================================================================
+
+#[inline(always)]
+unsafe fn read_f32_bits(base: *const u8, addr: u32) -> f32 {
+    f32::from_bits(read_u32_le(base, addr))
+}
+
+#[inline(always)]
+unsafe fn write_f32_bits(base: *mut u8, addr: u32, v: f32) {
+    write_u32_le(base, addr, v.to_bits());
+}
+
+/// Pure helper mirroring `0x434ffd` (rotate `(x, y)` tile coordinate via `0x6de81c` LUT).
+#[inline(always)]
+unsafe fn rot_tile_xy_inner(
+    base: *const u8,
+    mem_len: usize,
+    x: u8,
+    y: u8,
+    rot: u32,
+) -> Option<(u8, u8)> {
+    if rot == 0 {
+        return Some((x, y));
+    }
+    let sx = (x as i8) as i32 as u32;
+    let sy = (y as i8) as i32 as u32;
+    let row = (rot.wrapping_shl(6))
+        .wrapping_add(sx)
+        .wrapping_sub(0x40);
+    let idx = (row.wrapping_shl(6).wrapping_add(sy)).wrapping_shl(1);
+    let addr = 0x6de81cu32.wrapping_add(idx);
+    if !within(addr, 2, mem_len) {
+        return None;
+    }
+    Some((*base.add(addr as usize), *base.add(addr as usize + 1)))
+}
+
+/// Pure helper mirroring `0x4796d9` (`RotTileQuad`: rotate coords and permute 4 altitude bytes).
+#[inline]
+unsafe fn rot_tile_quad_inner(
+    base: *const u8,
+    mem_len: usize,
+    world: u32,
+    x: u8,
+    y: u8,
+) -> Option<u32> {
+    if world == 0 || !within(world, 0x88, mem_len) {
+        return None;
+    }
+    let rot = read_u32_le(base, world + 0x84);
+    if rot >= 4 {
+        return None;
+    }
+    let neg_rot = 0u32.wrapping_sub(rot) & 3;
+    let (rx, ry) = rot_tile_xy_inner(base, mem_len, x, y, neg_rot)?;
+    let grid = read_u32_le(base, world + 0x14);
+    if grid == 0 || !within(grid, 0x10, mem_len) {
+        return None;
+    }
+    let rows = read_u32_le(base, grid + 0x0c);
+    let rxi = (rx as i8) as i32;
+    let ryi = (ry as i8) as i32;
+    if rows == 0 || rxi < 0 || ryi < 0 {
+        return None;
+    }
+    let row_slot = rows.wrapping_add((rxi as u32).wrapping_mul(4));
+    if !within(row_slot, 4, mem_len) {
+        return None;
+    }
+    let row_ptr = read_u32_le(base, row_slot);
+    if row_ptr == 0 {
+        return None;
+    }
+    let quad_addr = row_ptr.wrapping_add((ryi as u32).wrapping_mul(4));
+    let perm_addr = 0x6c4eacu32 + rot * 4;
+    if !within(quad_addr, 4, mem_len) || !within(perm_addr, 4, mem_len) {
+        return None;
+    }
+    let mut out = [0u8; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let idx = *base.add(perm_addr as usize + i);
+        if idx >= 4 {
+            return None;
+        }
+        *slot = *base.add(quad_addr as usize + idx as usize);
+    }
+    Some(u32::from_le_bytes(out))
+}
+
+/// Core atomic implementation for `op = 32` (`0x4ba5c5`: `SPR2 RLEDecompressor::DecodeRow`).
+/// Runs a zero-mutation dry-scan first to verify every read/write is in-bounds and non-aliasing,
+/// then executes the exact RLE command loop in native Rust.
+unsafe fn spr2_decode_row_inner(
+    base: *mut u8,
+    mem_len: usize,
+    this: u32,
+    dst_init: u32,
+    out_start_ptr: u32,
+) -> Option<u8> {
+    if this == 0
+        || out_start_ptr == 0
+        || !within(this, 0x18, mem_len)
+        || !within(out_start_ptr, 4, mem_len)
+        || !disjoint(out_start_ptr, 4, this, 0x18)
+    {
+        return None;
+    }
+    if *base.add((this + 0x14) as usize) != 0 {
+        write_u32_le(base, out_start_ptr, dst_init);
+        return Some(0);
+    }
+
+    let src_start = read_u32_le(base, this + 0x08);
+    let rem_init = read_u32_le(base, this + 0x0c) as i32;
+
+    // Pass 1: dry-scan to validate bounds, termination, and non-aliasing before any mutation.
+    const MAX_CMDS: usize = 4096;
+    let mut src = src_start;
+    let mut dst = dst_init;
+    let mut seen_row = false;
+    let mut src_min = src_start;
+    let mut src_max = src_start;
+    let mut write_min = u32::MAX;
+    let mut write_max = 0u32;
+    let mut any_write = false;
+    let mut cmds = 0usize;
+
+    loop {
+        if cmds >= MAX_CMDS || !within(src, 2, mem_len) {
+            return None;
+        }
+        cmds += 1;
+        let cmd = *base.add(src as usize);
+        let count = u32::from(*base.add(src as usize + 1));
+        src = src.checked_add(2)?;
+        src_max = src_max.max(src);
+        match cmd {
+            1 => {
+                dst = dst.wrapping_add(count);
+            }
+            2 => {
+                if !within(src, 2, mem_len) {
+                    return None;
+                }
+                src = src.checked_add(2)?;
+                src_max = src_max.max(src);
+                if count > 0 {
+                    if !within(dst, count, mem_len) {
+                        return None;
+                    }
+                    let w_end = dst.checked_add(count)?;
+                    write_min = write_min.min(dst);
+                    write_max = write_max.max(w_end);
+                    any_write = true;
+                    dst = w_end;
+                }
+            }
+            3 => {
+                if count > 0 {
+                    if !within(src, count, mem_len) || !within(dst, count, mem_len) {
+                        return None;
+                    }
+                    let w_end = dst.checked_add(count)?;
+                    write_min = write_min.min(dst);
+                    write_max = write_max.max(w_end);
+                    any_write = true;
+                    dst = w_end;
+                }
+                src = src.checked_add(count)?;
+                src_max = src_max.max(src);
+                src = src.checked_add(1)? & !1u32;
+                src_max = src_max.max(src);
+            }
+            4 => {
+                if seen_row {
+                    src_min = src_min.min(src.wrapping_sub(2));
+                    break;
+                }
+                if count == 2 {
+                    if !within(src, 2, mem_len) {
+                        return None;
+                    }
+                    if *base.add(src as usize) == 5 && *base.add(src as usize + 1) == 0xff {
+                        src = src.checked_add(4)?;
+                        src_max = src_max.max(src);
+                    }
+                }
+                seen_row = true;
+            }
+            5 => break,
+            9 => {
+                let mut rem = rem_init;
+                if rem == 0 {
+                    if seen_row {
+                        src_min = src_min.min(src.wrapping_sub(2));
+                        break;
+                    }
+                    rem = count as i32;
+                }
+                rem = rem.wrapping_sub(1);
+                if rem < 0 {
+                    rem = 0;
+                }
+                if rem != 0 {
+                    src_min = src_min.min(src.wrapping_sub(2));
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    if any_write {
+        let w_len = write_max - write_min;
+        let s_len = src_max.saturating_sub(src_min);
+        if !disjoint(write_min, w_len, this, 0x18)
+            || !disjoint(write_min, w_len, out_start_ptr, 4)
+            || (s_len > 0 && !disjoint(write_min, w_len, src_min, s_len))
+        {
+            return None;
+        }
+    }
+    if !disjoint(out_start_ptr, 4, this, 0x18) {
+        return None;
+    }
+
+    // Pass 2: execute validated command stream atomically.
+    write_u32_le(base, out_start_ptr, dst_init);
+    let mut src = src_start;
+    let mut dst = dst_init;
+    let mut seen_row = false;
+    let mut has_pixels = 0u8;
+
+    loop {
+        let cmd = *base.add(src as usize);
+        let count = u32::from(*base.add(src as usize + 1));
+        src = src.wrapping_add(2);
+        match cmd {
+            1 => {
+                dst = dst.wrapping_add(count);
+            }
+            2 => {
+                let fill = *base.add(src as usize);
+                src = src.wrapping_add(2);
+                if count > 0 {
+                    std::ptr::write_bytes(base.add(dst as usize), fill, count as usize);
+                    dst = dst.wrapping_add(count);
+                }
+                has_pixels = 1;
+            }
+            3 => {
+                if count > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        base.add(src as usize),
+                        base.add(dst as usize),
+                        count as usize,
+                    );
+                    dst = dst.wrapping_add(count);
+                }
+                src = (src.wrapping_add(count).wrapping_add(1)) & !1u32;
+                has_pixels = 1;
+            }
+            4 => {
+                if seen_row {
+                    src = src.wrapping_sub(2);
+                    break;
+                }
+                if count == 2
+                    && *base.add(src as usize) == 5
+                    && *base.add(src as usize + 1) == 0xff
+                {
+                    src = src.wrapping_add(4);
+                }
+                seen_row = true;
+            }
+            5 => {
+                *base.add((this + 0x14) as usize) = 1;
+                break;
+            }
+            9 => {
+                let mut rem = rem_init;
+                if rem == 0 {
+                    if seen_row {
+                        src = src.wrapping_sub(2);
+                        write_u32_le(base, this + 0x0c, count);
+                        break;
+                    }
+                    rem = count as i32;
+                }
+                rem = rem.wrapping_sub(1);
+                if rem < 0 {
+                    rem = 0;
+                }
+                write_u32_le(base, this + 0x0c, rem as u32);
+                if rem != 0 {
+                    src = src.wrapping_sub(2);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    write_u32_le(base, this + 0x08, src);
+    Some(has_pixels)
+}
+
+#[cfg(test)]
+pub(crate) fn dispatch_phase_d_kernel_for_test<T: KernelStore>(
+    caller: &mut Caller<'_, T>,
+    op: i32,
+) -> i32 {
+    match op {
+        32 => spr2_decode_row(caller),
+        33 => iso_wall_flags_rot(caller),
+        34 => iso_project_screen_yz(caller),
+        35 => iso_tile_to_screen(caller),
+        36 => iso_subtile_to_screen(caller),
+        37 => aabb_8corner_project(caller),
+        38 => iso_project_to_draw_ctx(caller),
+        39 => iso_pos_setup_and_project(caller),
+        40 => iso_floor_light_lookup(caller),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn d1_ok_count(op: i32) -> u64 {
+    match op {
+        32 => SPR2_DECODE_OK.load(Ordering::Relaxed),
+        33 => WALL_FLAGS_OK.load(Ordering::Relaxed),
+        34 => PROJ_SYZ_OK.load(Ordering::Relaxed),
+        35 => TILE_SCR_OK.load(Ordering::Relaxed),
+        36 => SUBTILE_SCR_OK.load(Ordering::Relaxed),
+        37 => AABB8_OK.load(Ordering::Relaxed),
+        38 => PROJ_CTX_OK.load(Ordering::Relaxed),
+        39 => POS_PROJ_OK.load(Ordering::Relaxed),
+        40 => FLOOR_LIGHT_OK.load(Ordering::Relaxed),
+        _ => 0,
+    }
+}
+
+/// `op = 32`: Whole-function kernel for `0x4ba5c5` (`SPR2 RLEDecompressor::DecodeRow`).
+fn spr2_decode_row<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    let regs = caller.data().k_regs();
+    let this = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if !within(esp, 12, mem_len) {
+        SPR2_DECODE_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, dst_init, out_start_ptr) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp + 4),
+            read_u32_le(base, esp + 8),
+        )
+    };
+    if let Some(al) = unsafe { spr2_decode_row_inner(base, mem_len, this, dst_init, out_start_ptr) }
+    {
+        SPR2_DECODE_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, EAX, u32::from(al));
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+        1
+    } else {
+        SPR2_DECODE_FB.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
+/// Core implementation for `op = 33` (`0x4aef32`: tile wall-flags lookup + rotation).
+unsafe fn iso_wall_flags_rot_inner(
+    base: *mut u8,
+    mem_len: usize,
+    this: u32,
+    out_ptr: u32,
+    packed_xyz: u32,
+) -> bool {
+    if this == 0
+        || out_ptr == 0
+        || !within(this, 0x88, mem_len)
+        || !within(out_ptr, 4, mem_len)
+    {
+        return false;
+    }
+    let rot = read_u32_le(base, this + 0x84);
+    let neg_rot = 0u32.wrapping_sub(rot) & 3;
+    let z = ((packed_xyz >> 16) as u8 as i8) as i32;
+    let floor_idx = z - 1;
+    let slot_off = 0x68i32.wrapping_add(floor_idx.wrapping_mul(4));
+    if slot_off < 0 {
+        return false;
+    }
+    let slot_addr = this.wrapping_add(slot_off as u32);
+    if !within(slot_addr, 4, mem_len) {
+        return false;
+    }
+    let Some((rx, ry)) = rot_tile_xy_inner(
+        base,
+        mem_len,
+        packed_xyz as u8,
+        (packed_xyz >> 8) as u8,
+        neg_rot,
+    ) else {
+        return false;
+    };
+    let slot_ptr = read_u32_le(base, slot_addr);
+    if slot_ptr == 0 || !within(slot_ptr, 4, mem_len) {
+        return false;
+    }
+    let arr = read_u32_le(base, slot_ptr);
+    let flat_idx = (((ry as i8) as i32) << 6) + ((rx as i8) as i32);
+    if arr == 0 || flat_idx < 0 {
+        return false;
+    }
+    let elem_addr = arr.wrapping_add((flat_idx as u32).wrapping_mul(4));
+    if !within(elem_addr, 4, mem_len) {
+        return false;
+    }
+    let mut b0 = *base.add(elem_addr as usize);
+    let mut b1 = *base.add(elem_addr as usize + 1);
+    let mut b2 = *base.add(elem_addr as usize + 2);
+    let mut b3 = *base.add(elem_addr as usize + 3);
+
+    // Exact match of `0x4aeea6` + `0x4aefd1`.
+    let count = i32::from(b0 != 0x7f) + i32::from(b2 != 0x7f);
+    if rot != 0 && count != 0 {
+        match rot {
+            1 => {
+                let (nb0, nb1) = (b1.wrapping_neg(), b0);
+                b0 = nb0;
+                b1 = nb1;
+                if count > 1 {
+                    let (nb2, nb3) = (b3.wrapping_neg(), b2);
+                    b2 = nb2;
+                    b3 = nb3;
+                }
+            }
+            2 => {
+                b0 = b0.wrapping_neg();
+                b1 = b1.wrapping_neg();
+                if count > 1 {
+                    b2 = b2.wrapping_neg();
+                    b3 = b3.wrapping_neg();
+                }
+            }
+            3 => {
+                let (nb0, nb1) = (b1, b0.wrapping_neg());
+                b0 = nb0;
+                b1 = nb1;
+                if count > 1 {
+                    let (nb2, nb3) = (b3, b2.wrapping_neg());
+                    b2 = nb2;
+                    b3 = nb3;
+                }
+            }
+            _ => {}
+        }
+    }
+    *base.add(out_ptr as usize) = b0;
+    *base.add(out_ptr as usize + 1) = b1;
+    *base.add(out_ptr as usize + 2) = b2;
+    *base.add(out_ptr as usize + 3) = b3;
+    true
+}
+
+/// `op = 33`: Whole-function kernel for `0x4aef32` (`IsoWallFlagsRot`).
+fn iso_wall_flags_rot<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    let regs = caller.data().k_regs();
+    let this = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if !within(esp, 12, mem_len) {
+        WALL_FLAGS_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, out_ptr, packed_xyz) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp + 4),
+            read_u32_le(base, esp + 8),
+        )
+    };
+    if unsafe { iso_wall_flags_rot_inner(base, mem_len, this, out_ptr, packed_xyz) } {
+        WALL_FLAGS_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, EAX, out_ptr);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+        1
+    } else {
+        WALL_FLAGS_FB.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
+/// Core implementation for `op = 34` (`0x4c9e4d`: isometric screen-Y + Z-table lookup).
+/// Returns `Some((screen_y, z_depth))` without mutating guest RAM until validated.
+unsafe fn iso_project_screen_yz_compute(
+    base: *const u8,
+    mem_len: usize,
+    z_obj: u32,
+    draw_ctx: u32,
+    base_y: i32,
+    alt_raw: f32,
+    floor_level: i32,
+) -> Option<(i32, i32)> {
+    if z_obj == 0
+        || draw_ctx == 0
+        || !within(z_obj, 0x94, mem_len)
+        || !within(draw_ctx, 0x30, mem_len)
+        || !within(0x668984, 4, mem_len)
+        || !within(0x67343c, 4, mem_len)
+        || !within(0x666578, 4, mem_len)
+        || !within(0x6f0084, 4, mem_len)
+        || !within(0x703e98, 8, mem_len)
+    {
+        return None;
+    }
+    // Require `0x434e9b` lazy-init constant (`0x703e9c`) to be initialized already.
+    if (*base.add(0x703e98) & 1) == 0 {
+        return None;
+    }
+    let rect_owner = read_u32_le(base, draw_ctx + 0x2c);
+    if rect_owner == 0 || !within(rect_owner.wrapping_add(0x68), 16, mem_len) {
+        return None;
+    }
+    let zoom = read_u32_le(base, draw_ctx + 0x20);
+    if zoom > 3 {
+        return None;
+    }
+    let edi = 3 - zoom;
+    let floor_minus_1 = floor_level.wrapping_sub(1);
+    let floor_y_off = (read_u32_le(base, z_obj + edi * 4 + 0x6c) as i32).wrapping_mul(floor_minus_1);
+    let esi = (4i32.wrapping_shl(zoom & 31))
+        .wrapping_add(floor_y_off)
+        .wrapping_add(base_y);
+
+    if !alt_raw.is_finite() {
+        return None;
+    }
+    let c_third = read_f32_bits(base, 0x668984);
+    let c_scale = read_f32_bits(base, 0x703e9c);
+    let h_step1 = (f64::from(c_third) * f64::from(alt_raw)) as f32;
+    let h = (f64::from(c_scale) * f64::from(h_step1)) as f32;
+    if !h.is_finite() {
+        return None;
+    }
+
+    // After `OffsetRect(&rect, -rect.left, -rect.top)`, `rect.top ([ebp-0x14]) == 0`.
+    let min_y = 0i32.wrapping_sub(read_u32_le(base, z_obj + edi * 4 + 0x1c) as i32);
+    let max_y = read_u32_le(base, z_obj + 0x28) as i32;
+    if esi < min_y || esi >= max_y {
+        return Some((min_y, 0));
+    }
+
+    let mut screen_y = esi.wrapping_sub(floor_y_off);
+    let cam_y = read_u32_le(base, 0x6f0084) as i32;
+    let z_row = esi.wrapping_sub(cam_y);
+    let z_tbl = read_u32_le(base, z_obj + (7 - zoom) * 4);
+    let z_addr = z_tbl.wrapping_add((z_row as u32).wrapping_mul(4));
+    if z_tbl == 0 || !within(z_addr, 4, mem_len) {
+        return None;
+    }
+    let mut z_val = (read_u32_le(base, z_addr) as i32)
+        .wrapping_add((read_u32_le(base, z_obj + edi * 4 + 0x84) as i32).wrapping_mul(floor_minus_1));
+
+    let c_eps = read_f32_bits(base, 0x67343c);
+    if f64::from(alt_raw.abs()) > f64::from(c_eps) {
+        let h_floor = f64::from(h).floor();
+        if !h_floor.is_finite() || !(-1e7..=1e7).contains(&h_floor) {
+            return None;
+        }
+        let idx = h_floor as i32;
+        let alt_tbl = read_u32_le(base, z_obj + edi * 4 + 0x48);
+        let alt_addr = alt_tbl.wrapping_add((idx as u32).wrapping_mul(2));
+        if alt_tbl == 0 || !within(alt_addr, 4, mem_len) {
+            return None;
+        }
+        let v0 = read_u16_le(base, alt_addr) as i16 as i32;
+        let v1 = read_u16_le(base, alt_addr + 2) as i16 as i32;
+        let c_half = f64::from(read_f32_bits(base, 0x666578));
+        let dz_f = f64::from(v1.wrapping_sub(v0)) * (f64::from(h) - f64::from(idx)) + c_half;
+        if !dz_f.is_finite() || !(-2.0e9..=2.0e9).contains(&dz_f) {
+            return None;
+        }
+        z_val = z_val.wrapping_add(v0.wrapping_add(dz_f as i32));
+        let scale = 1i32.wrapping_shl((zoom + 1) & 31);
+        let dy_f = f64::from(scale) * f64::from(h) + c_half;
+        if !dy_f.is_finite() || !(-2.0e9..=2.0e9).contains(&dy_f) {
+            return None;
+        }
+        screen_y = screen_y.wrapping_sub(dy_f as i32);
+    }
+    Some((screen_y, z_val))
+}
+
+/// `op = 34`: Whole-function kernel for `0x4c9e4d` (`IsoProjectScreenYZ`).
+fn iso_project_screen_yz<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    let regs = caller.data().k_regs();
+    let z_obj = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if !within(esp, 20, mem_len) {
+        PROJ_SYZ_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, draw_ctx, base_y, alt_ptr, floor_level) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp + 4),
+            read_u32_le(base, esp + 8) as i32,
+            read_u32_le(base, esp + 12),
+            read_u32_le(base, esp + 16) as i32,
+        )
+    };
+    if alt_ptr == 0 || !within(alt_ptr, 4, mem_len) {
+        PROJ_SYZ_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    let alt_raw = unsafe { read_f32_bits(base, alt_ptr) };
+    if let Some((screen_y, z_val)) = unsafe {
+        iso_project_screen_yz_compute(base, mem_len, z_obj, draw_ctx, base_y, alt_raw, floor_level)
+    } {
+        unsafe {
+            write_u32_le(base, draw_ctx + 0x24, screen_y as u32);
+            write_u32_le(base, draw_ctx + 0x28, z_val as u32);
+        }
+        PROJ_SYZ_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(20));
+        1
+    } else {
+        PROJ_SYZ_FB.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
+/// Core implementation for `op = 35` (`0x4a9e60`: isometric tile-to-screen projection).
+/// Returns packed `(sy as i16 as u16) | ((sx as i16 as u16) << 16)`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn iso_tile_to_screen_compute(
+    base: *const u8,
+    mem_len: usize,
+    this: u32,
+    x_u8: u8,
+    y_u8: u8,
+    z_u8: u8,
+    zoom_arg: i32,
+    opt_alt_override: Option<u8>,
+    opt_alt_ptr: u32,
+) -> Option<u32> {
+    if this == 0
+        || !within(GLOBAL_CAM_X, 12, mem_len)
+        || !within(GLOBAL_LOT_ROT_ROOT, 4, mem_len)
+    {
+        return None;
+    }
+    let x = (x_u8 as i8) as i32;
+    let y = (y_u8 as i8) as i32;
+    let z = (z_u8 as i8) as i32;
+
+    let alt_u8 = if let Some(v) = opt_alt_override {
+        v
+    } else if opt_alt_ptr != 0 {
+        if !within(opt_alt_ptr, 1, mem_len) {
+            return None;
+        }
+        *base.add(opt_alt_ptr as usize)
+    } else {
+        let world = read_u32_le(base, GLOBAL_LOT_ROT_ROOT);
+        if world == 0 || !within(world, 0x88, mem_len) {
+            return None;
+        }
+        let min_x = (read_u32_le(base, world + 0x70) as i32).wrapping_add(1);
+        let max_x = (read_u32_le(base, world + 0x74) as i32).wrapping_sub(1);
+        let min_y = (read_u32_le(base, world + 0x78) as i32).wrapping_add(1);
+        let max_y = (read_u32_le(base, world + 0x7c) as i32).wrapping_sub(1);
+        if x < min_x || x > max_x || y < min_y || y > max_y {
+            0
+        } else {
+            let quad = rot_tile_quad_inner(base, mem_len, world, x_u8, y_u8)?;
+            (quad >> 8) as u8
+        }
+    };
+
+    let cur_cam_x = read_u32_le(base, GLOBAL_CAM_X) as i32;
+    let cur_cam_y = read_u32_le(base, GLOBAL_CAM_Y) as i32;
+    let cur_zoom = read_u32_le(base, GLOBAL_ZOOM) as i32;
+    let (cam_x, cam_y, zoom) = if zoom_arg == cur_zoom {
+        (cur_cam_x, cur_cam_y, cur_zoom)
+    } else {
+        let diff = cur_zoom.wrapping_sub(zoom_arg);
+        if diff > 0 {
+            if diff >= 31 {
+                return None;
+            }
+            let div = 1i32 << (diff as u32);
+            (cur_cam_x / div, cur_cam_y / div, zoom_arg)
+        } else {
+            let shift = (0i32.wrapping_sub(diff)) as u32 & 31;
+            let mul = 1i32.wrapping_shl(shift);
+            (cur_cam_x.wrapping_mul(mul), cur_cam_y.wrapping_mul(mul), zoom_arg)
+        }
+    };
+
+    // Exact match of `0x4b3e97` + altitude shift at `0x4a9f73..0x4a9fab`.
+    let floor_idx = 0x4cu32.wrapping_sub(zoom as u32);
+    let floor_addr = this.wrapping_add(floor_idx.wrapping_mul(4));
+    if !within(floor_addr, 4, mem_len) {
+        return None;
+    }
+    let floor_h = read_u32_le(base, floor_addr) as i32;
+    let z_shift = (zoom as u32) & 31;
+    let sx = x
+        .wrapping_sub(y)
+        .wrapping_mul(8i32.wrapping_shl(z_shift))
+        .wrapping_add(cam_x);
+    let mut sy = x
+        .wrapping_add(y)
+        .wrapping_mul(4i32.wrapping_shl(z_shift))
+        .wrapping_add(cam_y)
+        .wrapping_sub(floor_h.wrapping_mul(z - 1));
+    sy = sy.wrapping_sub((u32::from(alt_u8).wrapping_shl((zoom.wrapping_add(1)) as u32 & 31)) as i32);
+
+    let lo = (sy as i16) as u16 as u32;
+    let hi = (sx as i16) as u16 as u32;
+    Some(lo | (hi << 16))
+}
+
+/// `op = 35`: Whole-function kernel for `0x4a9e60` (`IsoTileToScreen`).
+fn iso_tile_to_screen<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    let regs = caller.data().k_regs();
+    let this = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if !within(esp, 28, mem_len) {
+        TILE_SCR_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, out_ptr, x_arg, y_arg, z_arg, zoom_arg, opt_alt_ptr) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp + 4),
+            read_u32_le(base, esp + 8) as u8,
+            read_u32_le(base, esp + 12) as u8,
+            read_u32_le(base, esp + 16) as u8,
+            read_u32_le(base, esp + 20) as i32,
+            read_u32_le(base, esp + 24),
+        )
+    };
+    if out_ptr == 0 || !within(out_ptr, 4, mem_len) {
+        TILE_SCR_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    if let Some(packed) = unsafe {
+        iso_tile_to_screen_compute(
+            base,
+            mem_len,
+            this,
+            x_arg,
+            y_arg,
+            z_arg,
+            zoom_arg,
+            None,
+            opt_alt_ptr,
+        )
+    } {
+        unsafe { write_u32_le(base, out_ptr, packed) };
+        TILE_SCR_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, EAX, out_ptr);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(28));
+        1
+    } else {
+        TILE_SCR_FB.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
+/// Core implementation for `op = 36` (`0x4a9fd7`: isometric subtile-to-screen projection).
+#[allow(clippy::too_many_arguments)]
+unsafe fn iso_subtile_to_screen_compute(
+    base: *const u8,
+    mem_len: usize,
+    this: u32,
+    sub_y: i32,
+    sub_x: i32,
+    z_u8: u8,
+    zoom_arg: i32,
+    opt_alt_override: Option<u8>,
+    opt_alt_ptr: u32,
+) -> Option<u32> {
+    if this == 0 || !within(this, 0x60, mem_len) {
+        return None;
+    }
+    let tx = ((sub_x >> 4) as i16) as i32;
+    let fx = sub_x & 0x0f;
+    let ty = ((sub_y >> 4) as i16) as i32;
+    let fy = sub_y & 0x0f;
+
+    let pt = iso_tile_to_screen_compute(
+        base,
+        mem_len,
+        this,
+        tx as u8,
+        ty as u8,
+        z_u8,
+        zoom_arg,
+        opt_alt_override,
+        opt_alt_ptr,
+    )?;
+
+    let (h0, h1, h2, h3) = if let Some(a) = opt_alt_override {
+        (a, a, a, a)
+    } else if opt_alt_ptr != 0 {
+        if !within(opt_alt_ptr, 1, mem_len) {
+            return None;
+        }
+        let a = *base.add(opt_alt_ptr as usize);
+        (a, a, a, a)
+    } else {
+        let world = read_u32_le(base, GLOBAL_LOT_ROT_ROOT);
+        if world == 0 || !within(world, 0x88, mem_len) {
+            return None;
+        }
+        let tx_s = (tx as u8 as i8) as i32;
+        let ty_s = (ty as u8 as i8) as i32;
+        let min_x = (read_u32_le(base, world + 0x70) as i32).wrapping_add(1);
+        let max_x = (read_u32_le(base, world + 0x74) as i32).wrapping_sub(1);
+        let min_y = (read_u32_le(base, world + 0x78) as i32).wrapping_add(1);
+        let max_y = (read_u32_le(base, world + 0x7c) as i32).wrapping_sub(1);
+        if tx_s < min_x || tx_s > max_x || ty_s < min_y || ty_s > max_y {
+            (0, 0, 0, 0)
+        } else {
+            let quad = rot_tile_quad_inner(base, mem_len, world, tx as u8, ty as u8)?;
+            (
+                quad as u8,
+                (quad >> 8) as u8,
+                (quad >> 16) as u8,
+                (quad >> 24) as u8,
+            )
+        }
+    };
+
+    let mut pt_y = pt as i16;
+    let mut pt_x = (pt >> 16) as i16;
+    let shift = (zoom_arg.wrapping_add(1)) as u32 & 31;
+    let half_w = read_u32_le(base, this + 0x5c) as i32;
+
+    if fx == fy {
+        let dy = ((i32::from(h1) - i32::from(h3) + 4).wrapping_shl(shift)).wrapping_mul(fx) / 16;
+        pt_y = pt_y.wrapping_add(dy as i16);
+    } else if fx > fy {
+        let v1 = ((i32::from(h1) - i32::from(h2) + 2).wrapping_shl(shift)).wrapping_mul(fx) / 16;
+        let sx_part = half_w.wrapping_mul(fx) / 16;
+        let v2 = ((i32::from(h1) - i32::from(h3) + 4).wrapping_shl(shift)).wrapping_mul(fx) / 16;
+        let dy = v1.wrapping_add(v2.wrapping_sub(v1).wrapping_mul(fy) / fx);
+        let dx = sx_part.wrapping_sub(sx_part.wrapping_mul(fy) / fx);
+        pt_y = pt_y.wrapping_add(dy as i16);
+        pt_x = pt_x.wrapping_add(dx as i16);
+    } else {
+        let v1 = ((i32::from(h1) - i32::from(h0) + 2).wrapping_shl(shift)).wrapping_mul(fy) / 16;
+        let sx_part = half_w.wrapping_mul(fy) / (-16);
+        let v2 = ((i32::from(h1) - i32::from(h3) + 4).wrapping_shl(shift)).wrapping_mul(fy) / 16;
+        let dy = v1.wrapping_add(v2.wrapping_sub(v1).wrapping_mul(fx) / fy);
+        let dx = sx_part.wrapping_sub(sx_part.wrapping_mul(fx) / fy);
+        pt_y = pt_y.wrapping_add(dy as i16);
+        pt_x = pt_x.wrapping_add(dx as i16);
+    }
+
+    Some((pt_y as u16 as u32) | ((pt_x as u16 as u32) << 16))
+}
+
+/// `op = 36`: Whole-function kernel for `0x4a9fd7` (`IsoSubtileToScreen`).
+fn iso_subtile_to_screen<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    let regs = caller.data().k_regs();
+    let this = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if !within(esp, 28, mem_len) {
+        SUBTILE_SCR_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, out_ptr, sub_y, sub_x, z_arg, zoom_arg, opt_alt_ptr) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp + 4),
+            read_u32_le(base, esp + 8) as i32,
+            read_u32_le(base, esp + 12) as i32,
+            read_u32_le(base, esp + 16) as u8,
+            read_u32_le(base, esp + 20) as i32,
+            read_u32_le(base, esp + 24),
+        )
+    };
+    if out_ptr == 0 || !within(out_ptr, 4, mem_len) {
+        SUBTILE_SCR_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    if let Some(packed) = unsafe {
+        iso_subtile_to_screen_compute(
+            base,
+            mem_len,
+            this,
+            sub_y,
+            sub_x,
+            z_arg,
+            zoom_arg,
+            None,
+            opt_alt_ptr,
+        )
+    } {
+        unsafe { write_u32_le(base, out_ptr, packed) };
+        SUBTILE_SCR_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, EAX, out_ptr);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(28));
+        1
+    } else {
+        SUBTILE_SCR_FB.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
+/// `op = 37`: Mid-function block-jump kernel `0x59a2f5 -> 0x59a3a4` inside `0x59a1ce`.
+/// Fuses 8-corner AABB expansion + PACODE setters + `0x5a8130(6, 8, ...)` (`0x665290` 3x3 transform)
+/// + `0x5c74c0` (`VertexAabb`) into a single native call with exact PACODE global updates.
+fn aabb_8corner_project<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    let regs = caller.data().k_regs();
+    let ebp = get_reg(&regs, caller, EBP);
+
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if ebp < 0x150
+        || !within(ebp - 0x14c, 0x14c, mem_len)
+        || !within(0x6d2008, 0x30, mem_len)
+        || !within(0x6d21bc, 0x1c, mem_len)
+        || !within(0x6f76bc, 0x58, mem_len)
+    {
+        AABB8_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let ok = unsafe {
+        // Only accelerate the standard PACODE path (`0x665290 -> 0x665540`).
+        // If `0x6d2008` is already cached at mode `6`, also verify cached dispatch state matches.
+        let cur_mode = read_u32_le(base, 0x6d2008);
+        if *base.add(0x6d21d4) != 0
+            || *base.add(0x6d21bc) != 0
+            || read_u32_le(base, 0x6d2030) != 0x665290
+            || (cur_mode == 6
+                && (read_u32_le(base, 0x6f76cc) != 0x665290
+                    || read_u32_le(base, 0x6f76bc) != 0
+                    || read_u32_le(base, 0x6f76f0) != 0))
+        {
+            false
+        } else {
+            let box_ptr = read_u32_le(base, ebp - 0x24);
+            let mat_ptr = read_u32_le(base, ebp - 0x28);
+            let trans_ptr = read_u32_le(base, ebp - 0x30);
+            let start_idx = read_u32_le(base, ebp - 0x20);
+            let aabb_ptr = ebp - 0x68;
+            let src_buf = ebp - 0xec;
+            let dst_buf = ebp - 0x14c;
+
+            if box_ptr == 0
+                || mat_ptr == 0
+                || trans_ptr == 0
+                || !within(box_ptr, 24, mem_len)
+                || !within(mat_ptr, 36, mem_len)
+                || !within(trans_ptr, 12, mem_len)
+                || !disjoint(box_ptr, 24, dst_buf, 0x14c)
+                || !disjoint(mat_ptr, 36, dst_buf, 0x14c)
+                || !disjoint(trans_ptr, 12, dst_buf, 0x14c)
+            {
+                false
+            } else {
+                let b = [
+                    read_f32_bits(base, box_ptr),
+                    read_f32_bits(base, box_ptr + 4),
+                    read_f32_bits(base, box_ptr + 8),
+                    read_f32_bits(base, box_ptr + 12),
+                    read_f32_bits(base, box_ptr + 16),
+                    read_f32_bits(base, box_ptr + 20),
+                ];
+                let m = [
+                    f64::from(read_f32_bits(base, mat_ptr)),
+                    f64::from(read_f32_bits(base, mat_ptr + 4)),
+                    f64::from(read_f32_bits(base, mat_ptr + 8)),
+                    f64::from(read_f32_bits(base, mat_ptr + 12)),
+                    f64::from(read_f32_bits(base, mat_ptr + 16)),
+                    f64::from(read_f32_bits(base, mat_ptr + 20)),
+                    f64::from(read_f32_bits(base, mat_ptr + 24)),
+                    f64::from(read_f32_bits(base, mat_ptr + 28)),
+                    f64::from(read_f32_bits(base, mat_ptr + 32)),
+                ];
+                let t = [
+                    f64::from(read_f32_bits(base, trans_ptr)),
+                    f64::from(read_f32_bits(base, trans_ptr + 4)),
+                    f64::from(read_f32_bits(base, trans_ptr + 8)),
+                ];
+                let mut cur_min_x = read_f32_bits(base, aabb_ptr);
+                let mut cur_min_y = read_f32_bits(base, aabb_ptr + 4);
+                let mut cur_min_z = read_f32_bits(base, aabb_ptr + 8);
+                let mut cur_max_x = read_f32_bits(base, aabb_ptr + 12);
+                let mut cur_max_y = read_f32_bits(base, aabb_ptr + 16);
+                let mut cur_max_z = read_f32_bits(base, aabb_ptr + 20);
+
+                let all_valid = b.iter().all(|v| v.is_finite())
+                    && m.iter().all(|v| v.is_finite())
+                    && t.iter().all(|v| v.is_finite())
+                    && cur_min_x.is_finite()
+                    && cur_min_y.is_finite()
+                    && cur_min_z.is_finite()
+                    && cur_max_x.is_finite()
+                    && cur_max_y.is_finite()
+                    && cur_max_z.is_finite();
+                if !all_valid {
+                    false
+                } else {
+                    let mut out_pts = [[0.0f32; 3]; 8];
+                    let mut in_pts = [[0.0f32; 3]; 8];
+                    let mut nan_out = false;
+                    for i in 0..8u32 {
+                        let k = start_idx.wrapping_add(i);
+                        let cx = b[((k & 1) * 3) as usize];
+                        let cy = b[(((k >> 1) & 1) * 3 + 1) as usize];
+                        let cz = b[(((k >> 2) & 1) * 3 + 2) as usize];
+                        in_pts[i as usize] = [cx, cy, cz];
+
+                        let x = f64::from(cx);
+                        let y = f64::from(cy);
+                        let z = f64::from(cz);
+                        let ox = (x * m[0] + y * m[3] + z * m[6] + t[0]) as f32;
+                        let oy = (x * m[1] + y * m[4] + z * m[7] + t[1]) as f32;
+                        let oz = (x * m[2] + y * m[5] + z * m[8] + t[2]) as f32;
+                        if ox.is_nan() || oy.is_nan() || oz.is_nan() {
+                            nan_out = true;
+                            break;
+                        }
+                        out_pts[i as usize] = [ox, oy, oz];
+                        if ox < cur_min_x {
+                            cur_min_x = ox;
+                        }
+                        if oy < cur_min_y {
+                            cur_min_y = oy;
+                        }
+                        if oz < cur_min_z {
+                            cur_min_z = oz;
+                        }
+                        if ox > cur_max_x {
+                            cur_max_x = ox;
+                        }
+                        if oy > cur_max_y {
+                            cur_max_y = oy;
+                        }
+                        if oz > cur_max_z {
+                            cur_max_z = oz;
+                        }
+                    }
+
+                    if nan_out {
+                        false
+                    } else {
+                        // Commit stack temporaries, AABB, and exact PACODE global state.
+                        *base.add((ebp - 0x04) as usize) = 1;
+                        write_u32_le(base, ebp - 0x20, start_idx.wrapping_add(8));
+                        write_u32_le(base, ebp - 0x10, 0);
+                        for (i, p) in in_pts.iter().enumerate() {
+                            let off = src_buf + (i as u32) * 12;
+                            write_f32_bits(base, off, p[0]);
+                            write_f32_bits(base, off + 4, p[1]);
+                            write_f32_bits(base, off + 8, p[2]);
+                        }
+                        for (i, p) in out_pts.iter().enumerate() {
+                            let off = dst_buf + (i as u32) * 12;
+                            write_f32_bits(base, off, p[0]);
+                            write_f32_bits(base, off + 4, p[1]);
+                            write_f32_bits(base, off + 8, p[2]);
+                        }
+                        write_f32_bits(base, aabb_ptr, cur_min_x);
+                        write_f32_bits(base, aabb_ptr + 4, cur_min_y);
+                        write_f32_bits(base, aabb_ptr + 8, cur_min_z);
+                        write_f32_bits(base, aabb_ptr + 12, cur_max_x);
+                        write_f32_bits(base, aabb_ptr + 16, cur_max_y);
+                        write_f32_bits(base, aabb_ptr + 20, cur_max_z);
+
+                        // Mirror PACODE globals updated by `0x5a6f40/60/ef0/ec0` + `0x5a8130(6, ...)`.
+                        write_u32_le(base, 0x6d200c, 12);
+                        write_u32_le(base, 0x6d2010, 12);
+                        write_u32_le(base, 0x6f76e8, mat_ptr);
+                        write_u32_le(base, 0x6f770c, 1);
+                        write_u32_le(base, 0x6f76e4, trans_ptr);
+                        write_u32_le(base, 0x6f7708, 1);
+                        write_u32_le(base, 0x6f76f0, 0);
+                        write_u32_le(base, 0x6d2008, 6);
+                        write_u32_le(base, 0x6f76cc, 0x665290);
+                        write_u32_le(base, 0x6f76bc, 0);
+                        let p0 = read_u32_le(base, 0x6f7700);
+                        let p4 = read_u32_le(base, 0x6f7704);
+                        write_u32_le(base, 0x6f76d0, p0);
+                        write_u32_le(base, 0x6f76d4, p4);
+                        write_u32_le(base, 0x6f76d8, src_buf);
+                        write_u32_le(base, 0x6f76c8, dst_buf);
+                        true
+                    }
+                }
+            }
+        }
+    };
+
+    if ok {
+        AABB8_OK.fetch_add(1, Ordering::Relaxed);
+        1
+    } else {
+        AABB8_FB.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
+/// Core atomic implementation for `op = 38` (`0x4b99c2`: project isometric position into DrawContext).
+/// Validates everything (including vtable target `0x4a9fd7` and `0x4c9e4d`) before mutating guest RAM.
+unsafe fn iso_project_to_draw_ctx_inner(
+    base: *mut u8,
+    mem_len: usize,
+    pos_obj: u32,
+    draw_ctx: u32,
+) -> bool {
+    if pos_obj == 0
+        || draw_ctx == 0
+        || !within(pos_obj, 0x18, mem_len)
+        || !within(draw_ctx, 0x68, mem_len)
+        || !within(0x666578, 4, mem_len)
+        || !within(0x66881c, 4, mem_len)
+        || !within(0x703e88, 8, mem_len)
+    {
+        return false;
+    }
+    // Require `0x454f69` lazy constant (`0x703e8c`) to be initialized already.
+    if (*base.add(0x703e88) & 1) == 0 {
+        return false;
+    }
+
+    let c_half = f64::from(read_f32_bits(base, 0x666578));
+    let px_f = f64::from(read_f32_bits(base, pos_obj)) + c_half;
+    let py_f = f64::from(read_f32_bits(base, pos_obj + 4)) + c_half;
+    let pz_raw = read_f32_bits(base, pos_obj + 8);
+    if !px_f.is_finite()
+        || !py_f.is_finite()
+        || !pz_raw.is_finite()
+        || !(-2.0e9..=2.0e9).contains(&px_f)
+        || !(-2.0e9..=2.0e9).contains(&py_f)
+    {
+        return false;
+    }
+    let mut sub_x = px_f as i32;
+    let mut sub_y = py_f as i32;
+
+    let mut floor_val = read_u32_le(base, pos_obj + 0x0c) as i32;
+    // `0x4b462b(draw_ctx, 3, 1)` computes `neg; sbb; inc`, returning 1 iff bit 0 of `[draw_ctx+0x64]` is CLEAR!
+    let flag_3_1_clear = (read_u32_le(base, draw_ctx + 0x64) & 1) == 0;
+    let zoom = read_u32_le(base, draw_ctx + 0x20) as i32;
+
+    let (new_sx, new_sy) = if flag_3_1_clear {
+        if !within(GLOBAL_LOT_ROT_ROOT, 4, mem_len) {
+            return false;
+        }
+        let world = read_u32_le(base, GLOBAL_LOT_ROT_ROOT);
+        if world == 0 || !within(world, 0x88, mem_len) {
+            return false;
+        }
+        let rot = read_u32_le(base, world + 0x84);
+        // Exact `0x47bd91(&sub_x, &sub_y, rot, 0x401)` (limit = 0x400).
+        match rot {
+            1 => {
+                let old_x = sub_x;
+                sub_x = 0x400i32.wrapping_sub(sub_y);
+                sub_y = old_x;
+            }
+            2 => {
+                sub_x = 0x400i32.wrapping_sub(sub_x);
+                sub_y = 0x400i32.wrapping_sub(sub_y);
+            }
+            3 => {
+                let old_y = sub_y;
+                sub_y = 0x400i32.wrapping_sub(sub_x);
+                sub_x = old_y;
+            }
+            _ => {}
+        }
+        let pz_round = f64::from(pz_raw) + c_half;
+        if !pz_round.is_finite() || !(-2.0e9..=2.0e9).contains(&pz_round) {
+            return false;
+        }
+        let alt_u8 = (pz_round as i32) as u8;
+        let viewer = read_u32_le(base, draw_ctx + 0x18);
+        if viewer == 0 || !within(viewer, 4, mem_len) {
+            return false;
+        }
+        let vtbl = read_u32_le(base, viewer);
+        if vtbl == 0 || !within(vtbl, 4, mem_len) || read_u32_le(base, vtbl) != 0x4a9fd7 {
+            // Unknown virtual override: fall back safely to guest Wasm.
+            return false;
+        }
+        let Some(packed) = iso_subtile_to_screen_compute(
+            base,
+            mem_len,
+            viewer,
+            sub_y,
+            sub_x,
+            floor_val as u8,
+            zoom,
+            Some(alt_u8),
+            0,
+        ) else {
+            return false;
+        };
+        (((packed >> 16) as i16) as i32, (packed as i16) as i32)
+    } else {
+        let a_x = ((read_u32_le(base, draw_ctx + 0x54) as i32 >> 4) as i8) as i32;
+        let a_y = ((read_u32_le(base, draw_ctx + 0x50) as i32 >> 4) as i8) as i32;
+        let b_x = ((sub_x >> 4) as i8) as i32;
+        let b_y = ((sub_y >> 4) as i8) as i32;
+        let z_shift = (zoom as u32) & 31;
+        let dx = (b_x - a_x - b_y + a_y).wrapping_mul(8i32.wrapping_shl(z_shift));
+        let dy = (b_x - a_x - a_y + b_y).wrapping_mul(4i32.wrapping_shl(z_shift));
+        let old_sx = read_u32_le(base, pos_obj + 0x10) as i32;
+        let old_sy = read_u32_le(base, pos_obj + 0x14) as i32;
+        (old_sx.wrapping_add(dx), old_sy.wrapping_add(dy))
+    };
+
+    if floor_val == 0 {
+        floor_val = 1;
+    }
+    let c_454 = f64::from(read_f32_bits(base, 0x703e8c));
+    let c_three = f64::from(read_f32_bits(base, 0x66881c));
+    let scaled_z = (c_454 * f64::from(pz_raw) * c_three) as f32;
+    if !scaled_z.is_finite() {
+        return false;
+    }
+
+    let z_shift = (zoom as u32) & 31;
+    let alt_scale = 1i32.wrapping_shl((zoom.wrapping_add(1)) as u32 & 31);
+    let alt_px_f = f64::from(alt_scale) * f64::from(pz_raw) + c_half;
+    if !alt_px_f.is_finite() || !(-2.0e9..=2.0e9).contains(&alt_px_f) {
+        return false;
+    }
+    let base_y = (alt_px_f as i32)
+        .wrapping_sub(4i32.wrapping_shl(z_shift))
+        .wrapping_add(new_sy);
+
+    let z_obj = read_u32_le(base, draw_ctx + 0x44);
+    let Some((screen_y, z_depth)) =
+        iso_project_screen_yz_compute(base, mem_len, z_obj, draw_ctx, base_y, scaled_z, floor_val)
+    else {
+        return false;
+    };
+
+    // Commit atomically after all guards have succeeded.
+    write_u32_le(base, pos_obj + 0x0c, floor_val as u32);
+    write_u32_le(base, pos_obj + 0x10, new_sx as u32);
+    write_u32_le(base, pos_obj + 0x14, new_sy as u32);
+    write_u32_le(base, draw_ctx + 0x24, screen_y as u32);
+    write_u32_le(base, draw_ctx + 0x28, z_depth as u32);
+    true
+}
+
+/// `op = 38`: Whole-function kernel for `0x4b99c2` (`IsoProjectToDrawCtx`).
+fn iso_project_to_draw_ctx<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    let regs = caller.data().k_regs();
+    let pos_obj = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if !within(esp, 8, mem_len) {
+        PROJ_CTX_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, draw_ctx) = unsafe { (read_u32_le(base, esp), read_u32_le(base, esp + 4)) };
+    if unsafe { iso_project_to_draw_ctx_inner(base, mem_len, pos_obj, draw_ctx) } {
+        PROJ_CTX_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(8));
+        1
+    } else {
+        PROJ_CTX_FB.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
+/// Pure helper mirroring `0x478f70` (bilinear terrain altitude lookup at subtile coord).
+unsafe fn terrain_altitude_at_coord(
+    base: *const u8,
+    mem_len: usize,
+    lot_root: u32,
+    coord_ptr: u32,
+) -> Option<f32> {
+    if lot_root == 0
+        || coord_ptr == 0
+        || !within(lot_root, 0x18, mem_len)
+        || !within(coord_ptr, 8, mem_len)
+        || !within(0x667278, 4, mem_len)
+    {
+        return None;
+    }
+    let cy = read_u32_le(base, coord_ptr) as i32;
+    let cx = read_u32_le(base, coord_ptr + 4) as i32;
+    let tx = ((cx >> 4) as i16 as i8) as i32;
+    let ty = ((cy >> 4) as i16 as i8) as i32;
+    if tx < 0 || ty < 0 {
+        return None;
+    }
+    let grid = read_u32_le(base, lot_root + 0x14);
+    if grid == 0 || !within(grid, 0x10, mem_len) {
+        return None;
+    }
+    let rows = read_u32_le(base, grid + 0x0c);
+    let row_slot = rows.wrapping_add((tx as u32).wrapping_mul(4));
+    if rows == 0 || !within(row_slot, 4, mem_len) {
+        return None;
+    }
+    let row_ptr = read_u32_le(base, row_slot);
+    let quad_addr = row_ptr.wrapping_add((ty as u32).wrapping_mul(4));
+    if row_ptr == 0 || !within(quad_addr, 4, mem_len) {
+        return None;
+    }
+    let b0 = i32::from(*base.add(quad_addr as usize));
+    let b1 = i32::from(*base.add(quad_addr as usize + 1));
+    let b2 = i32::from(*base.add(quad_addr as usize + 2));
+    let b3 = i32::from(*base.add(quad_addr as usize + 3));
+
+    let fx = (cx & 0x0f) as f32;
+    let fy = (cy & 0x0f) as f32;
+    let c_16th = f64::from(read_f32_bits(base, 0x667278));
+    let h_base = f64::from(b1);
+    let res = if fx == fy {
+        h_base + f64::from(b3 - b1) * f64::from(fx) * c_16th
+    } else if fx > fy {
+        let t1 = f64::from(b2 - b1) * f64::from(fx) * c_16th;
+        let t2 = f64::from(b3 - b1) * f64::from(fx) * c_16th;
+        ((t2 - t1) * f64::from(fy) / f64::from(fx)) + t1 + h_base
+    } else {
+        let t1 = f64::from(b0 - b1) * f64::from(fy) * c_16th;
+        let t2 = f64::from(b3 - b1) * f64::from(fy) * c_16th;
+        ((t2 - t1) * f64::from(fx) / f64::from(fy)) + t1 + h_base
+    };
+    Some(res as f32)
+}
+
+/// `op = 39`: Whole-function kernel for `0x4b97eb` (`IsoPosSetupAndProject`).
+fn iso_pos_setup_and_project<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    let regs = caller.data().k_regs();
+    let pos_obj = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if pos_obj == 0
+        || !within(esp, 20, mem_len)
+        || !within(pos_obj, 0x18, mem_len)
+        || !within(0x6e54dc, 4, mem_len)
+    {
+        POS_PROJ_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, coord_ptr, floor_arg, draw_ctx, opt_alt) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp + 4),
+            read_u32_le(base, esp + 8),
+            read_u32_le(base, esp + 12),
+            read_u32_le(base, esp + 16) as i32,
+        )
+    };
+    if coord_ptr == 0
+        || draw_ctx == 0
+        || !within(coord_ptr, 8, mem_len)
+        || !within(draw_ctx, 0x68, mem_len)
+        || !disjoint(coord_ptr, 8, pos_obj, 0x18)
+    {
+        POS_PROJ_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let ok = unsafe {
+        let fx = (read_u32_le(base, coord_ptr + 4) as i32) as f32;
+        let fy = (read_u32_le(base, coord_ptr) as i32) as f32;
+        // `0x4b462b(draw_ctx, 3, 1)` returns 1 iff bit 0 of `[draw_ctx+0x64]` is CLEAR.
+        let flag_3_1_clear = (read_u32_le(base, draw_ctx + 0x64) & 1) == 0;
+        let fz = if !flag_3_1_clear {
+            0.0f32
+        } else if opt_alt != -1 {
+            opt_alt as f32
+        } else {
+            let lot_root = read_u32_le(base, 0x6e54dc);
+            let Some(alt) = terrain_altitude_at_coord(base, mem_len, lot_root, coord_ptr) else {
+                POS_PROJ_FB.fetch_add(1, Ordering::Relaxed);
+                return 0;
+            };
+            alt
+        };
+
+        // Save `pos_obj[0..16]` so any failure in `0x4b99c2` restores guest RAM untouched.
+        let saved = [
+            read_u32_le(base, pos_obj),
+            read_u32_le(base, pos_obj + 4),
+            read_u32_le(base, pos_obj + 8),
+            read_u32_le(base, pos_obj + 12),
+        ];
+        write_f32_bits(base, pos_obj, fx);
+        write_f32_bits(base, pos_obj + 4, fy);
+        write_f32_bits(base, pos_obj + 8, fz);
+        write_u32_le(base, pos_obj + 12, floor_arg);
+
+        if iso_project_to_draw_ctx_inner(base, mem_len, pos_obj, draw_ctx) {
+            true
+        } else {
+            write_u32_le(base, pos_obj, saved[0]);
+            write_u32_le(base, pos_obj + 4, saved[1]);
+            write_u32_le(base, pos_obj + 8, saved[2]);
+            write_u32_le(base, pos_obj + 12, saved[3]);
+            false
+        }
+    };
+
+    if ok {
+        POS_PROJ_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(20));
+        1
+    } else {
+        POS_PROJ_FB.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
+/// `op = 40`: Whole-function fast-path kernel for `0x46755a` (`IsoFloorLightLookup`).
+/// Handles the common non-`0xfffb` tile path directly, pushing `u8_light * f32[0x667664]` onto
+/// x87 `st(0)` (`teb_base + 0x400 + ((fp_top - 1) & 7) * 8`) and falling back to guest Wasm
+/// for rare `0xfffb` special/stair/sloped tiles.
+fn iso_floor_light_lookup<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    let regs = caller.data().k_regs();
+    let this = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+    let fp_top = get_reg(&regs, caller, FP_TOP);
+    let teb_base = get_reg(&regs, caller, TEB_BASE);
+
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    if this == 0
+        || !within(esp, 12, mem_len)
+        || !within(GLOBAL_LOT_ROT_ROOT, 4, mem_len)
+        || !within(0x6e54dc, 4, mem_len)
+        || !within(0x667664, 4, mem_len)
+    {
+        FLOOR_LIGHT_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, coord_ptr, floor_arg) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp + 4),
+            read_u32_le(base, esp + 8) as i32,
+        )
+    };
+    let new_top = fp_top.wrapping_add(7) & 7;
+    let st0_addr = teb_base.wrapping_add(0x400).wrapping_add(new_top * 8);
+    if coord_ptr == 0 || !within(coord_ptr, 8, mem_len) || !within(st0_addr, 8, mem_len) {
+        FLOOR_LIGHT_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+
+    let val_opt: Option<f64> = unsafe {
+        let world = read_u32_le(base, GLOBAL_LOT_ROT_ROOT);
+        let lot_root = read_u32_le(base, 0x6e54dc);
+        if world == 0
+            || lot_root == 0
+            || !within(world, 0x88, mem_len)
+            || !(0..=16).contains(&floor_arg)
+        {
+            None
+        } else {
+            let rot = read_u32_le(base, world + 0x84);
+            let neg_rot = 0u32.wrapping_sub(rot) & 3;
+            let raw_x = ((read_u32_le(base, coord_ptr + 4) as i32) >> 4) as u8;
+            let raw_y = ((read_u32_le(base, coord_ptr) as i32) >> 4) as u8;
+            let (rx, ry) = match rot_tile_xy_inner(base, mem_len, raw_x, raw_y, neg_rot) {
+                Some(p) => p,
+                None => return {
+                    FLOOR_LIGHT_FB.fetch_add(1, Ordering::Relaxed);
+                    0
+                },
+            };
+            let rxi = (rx as i8) as i32;
+            let ryi = (ry as i8) as i32;
+            let z_i8 = (floor_arg as u8 as i8) as i32;
+            if rxi < 0 || ryi < 0 || z_i8 < 0 {
+                None
+            } else {
+                let t_grid_slot = lot_root.wrapping_add(0x28 + (z_i8 as u32) * 4);
+                let l_grid_slot = this.wrapping_add(0x40 + (floor_arg as u32) * 4);
+                if !within(t_grid_slot, 4, mem_len) || !within(l_grid_slot, 4, mem_len) {
+                    None
+                } else {
+                    let t_grid = read_u32_le(base, t_grid_slot);
+                    let l_grid = read_u32_le(base, l_grid_slot);
+                    if t_grid == 0
+                        || l_grid == 0
+                        || !within(t_grid, 0x10, mem_len)
+                        || !within(l_grid, 0x10, mem_len)
+                    {
+                        None
+                    } else {
+                        let t_rows = read_u32_le(base, t_grid + 0x0c);
+                        let l_rows = read_u32_le(base, l_grid + 0x0c);
+                        let t_row_slot = t_rows.wrapping_add((rxi as u32) * 4);
+                        let l_row_slot = l_rows.wrapping_add((rxi as u32) * 4);
+                        if t_rows == 0
+                            || l_rows == 0
+                            || !within(t_row_slot, 4, mem_len)
+                            || !within(l_row_slot, 4, mem_len)
+                        {
+                            None
+                        } else {
+                            let t_row = read_u32_le(base, t_row_slot);
+                            let l_row = read_u32_le(base, l_row_slot);
+                            let t_addr = t_row.wrapping_add((ryi as u32) * 2);
+                            let l_addr = l_row.wrapping_add(ryi as u32);
+                            if t_row == 0
+                                || l_row == 0
+                                || !within(t_addr, 2, mem_len)
+                                || !within(l_addr, 1, mem_len)
+                            {
+                                None
+                            } else if read_u16_le(base, t_addr) == 0xfffb {
+                                // Rare sloped/stair/special tile: fall back to full guest Wasm path.
+                                None
+                            } else {
+                                let raw_light = u32::from(*base.add(l_addr as usize));
+                                let scale = f64::from(read_f32_bits(base, 0x667664));
+                                Some(f64::from(raw_light) * scale)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some(val) = val_opt {
+        let bytes = val.to_le_bytes();
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(st0_addr as usize), 8);
+        }
+        FLOOR_LIGHT_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, FP_TOP, new_top);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+        1
+    } else {
+        FLOOR_LIGHT_FB.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5209,5 +7200,49 @@ mod tests {
         assert!(ok3, "tight bottom-right edge clip must not falsely fallback");
         assert_eq!(get_u16(&mem, tight_c_row2 as usize), 0x001f);
         assert_eq!(get_u16(&mem, tight_c_row2 as usize + 2), 0x001f);
+    }
+
+    #[test]
+    fn pass0_draw_skip_guards_all_conditions() {
+        let mut mem = vec![0u8; 0x700000];
+        let ebp = 0x1000u32;
+        let draw_ctx = 0x2000u32;
+        put_u32(&mut mem, (ebp - 0x1c) as usize, 0x0000_0001); // saved esi (!g_scrolling)
+        put_u32(&mut mem, (ebp + 0x08) as usize, draw_ctx);
+        put_u32(&mut mem, (ebp + 0x0c) as usize, 0); // opt_rect == NULL
+        put_u32(&mut mem, (draw_ctx + 0x58) as usize, 0x8); // Pass 0 bitmask (bit 3 only)
+        put_u32(&mut mem, (draw_ctx + 0x64) as usize, 0); // flags[3] == 0
+        put_u32(&mut mem, GLOBAL_COLOR_PTR as usize, 0);
+        put_u32(&mut mem, GLOBAL_Z_PTR as usize, 0);
+
+        // Happy path: Pass 0 skips and returns saved esi.
+        assert_eq!(pass0_draw_skip_check(&mem, ebp), Some(1));
+
+        // Pass 1 (flags = 0x7) must NOT skip.
+        put_u32(&mut mem, (draw_ctx + 0x58) as usize, 0x7);
+        assert_eq!(pass0_draw_skip_check(&mem, ebp), None);
+        // Any of bit 0, 1, or 2 set must NOT skip.
+        for bit in [0x1, 0x2, 0x4] {
+            put_u32(&mut mem, (draw_ctx + 0x58) as usize, 0x8 | bit);
+            assert_eq!(pass0_draw_skip_check(&mem, ebp), None);
+        }
+        put_u32(&mut mem, (draw_ctx + 0x58) as usize, 0x8);
+
+        // Non-null opt_rect (thumbnail/pick) must NOT skip.
+        put_u32(&mut mem, (ebp + 0x0c) as usize, 0x6f0bc0);
+        assert_eq!(pass0_draw_skip_check(&mem, ebp), None);
+        put_u32(&mut mem, (ebp + 0x0c) as usize, 0);
+
+        // Non-zero flags[3] (custom origin) must NOT skip.
+        put_u32(&mut mem, (draw_ctx + 0x64) as usize, 1);
+        assert_eq!(pass0_draw_skip_check(&mem, ebp), None);
+        put_u32(&mut mem, (draw_ctx + 0x64) as usize, 0);
+
+        // Non-null locked color or Z surface pointer must NOT skip.
+        put_u32(&mut mem, GLOBAL_COLOR_PTR as usize, 0x300000);
+        assert_eq!(pass0_draw_skip_check(&mem, ebp), None);
+        put_u32(&mut mem, GLOBAL_COLOR_PTR as usize, 0);
+        put_u32(&mut mem, GLOBAL_Z_PTR as usize, 0x400000);
+        assert_eq!(pass0_draw_skip_check(&mem, ebp), None);
     }
 }

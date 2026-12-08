@@ -8,6 +8,7 @@
 use crate::audio::{AudioRingBuffer, AUDIO_BLOCK_FRAMES};
 use crate::display::{HostFrame, SdlGlesDisplay};
 use crate::input::{InputQueue, SdlInputState};
+use crate::smooth_pan::{FrameCameraMeta, GpuPanParams};
 use crate::thai_font::ThaiTextRenderer;
 use sims_runtime::audio::StereoBlock;
 use sims_runtime::{DrawTextRequest, TextRenderer};
@@ -536,6 +537,7 @@ pub fn run_nostalgic_splash(
         format: 16,
         pixels: base_pixels.clone(),
         seq: 1,
+        cam: FrameCameraMeta::default(),
     };
 
     // Clear any stale Start press from playfe launcher button release.
@@ -621,7 +623,7 @@ pub fn run_nostalgic_splash(
         );
 
         frame.seq += 1;
-        disp.present(&frame, [0.0, 0.0, 1.0, 1.0], None);
+        disp.present(&frame, [0.0, 0.0, 1.0, 1.0], GpuPanParams::default(), None);
         thread::sleep(Duration::from_millis(25));
     }
 

@@ -5,6 +5,7 @@
 
 use crate::cursor::CursorSprite;
 use crate::sdl2_ffi::*;
+use crate::smooth_pan::{FrameCameraMeta, GpuPanParams};
 use anyhow::{Context, Result};
 use sims_runtime::PackedFrame;
 use std::ffi::{c_void, CString};
@@ -22,6 +23,7 @@ pub struct HostFrame {
     pub format: u32,
     pub pixels: Vec<u8>,
     pub seq: u64,
+    pub cam: FrameCameraMeta,
 }
 
 impl HostFrame {
@@ -123,7 +125,7 @@ impl FrameMailbox {
         }
     }
 
-    pub fn publish(&self, packed: PackedFrame) -> u64 {
+    pub fn publish(&self, packed: PackedFrame, cam: FrameCameraMeta) -> u64 {
         let mut buf = {
             let mut guard = self.state.lock().unwrap();
             guard
@@ -144,6 +146,7 @@ impl FrameMailbox {
             format: packed.format,
             pixels: buf,
             seq,
+            cam,
         });
         if let Some(prev) = prev {
             if guard.recycled.is_none() {
@@ -309,13 +312,78 @@ void main() {\n\
 const FRAGMENT_SHADER_SRC: &str = "\
 precision mediump float;\n\
 uniform sampler2D u_tex;\n\
+uniform vec4 u_world_bounds;\n\
+uniform vec4 u_edge_params;\n\
 varying vec2 v_uv;\n\
 void main() {\n\
-    gl_FragColor = texture2D(u_tex, v_uv);\n\
+    if (u_edge_params.x > 0.5) {\n\
+        vec2 clamped = clamp(v_uv, u_world_bounds.xy, u_world_bounds.zw);\n\
+        vec4 col = texture2D(u_tex, clamped);\n\
+        vec2 oob_lo = max(u_world_bounds.xy - v_uv, vec2(0.0));\n\
+        vec2 oob_hi = max(v_uv - u_world_bounds.zw, vec2(0.0));\n\
+        float oob = max(max(oob_lo.x, oob_hi.x), max(oob_lo.y, oob_hi.y));\n\
+        float fade = clamp(oob / max(u_edge_params.y, 0.001), 0.0, 1.0);\n\
+        gl_FragColor = vec4(mix(col.rgb, vec3(0.05, 0.07, 0.10), fade * 0.85), col.a);\n\
+    } else {\n\
+        gl_FragColor = texture2D(u_tex, v_uv);\n\
+    }\n\
 }\n";
 
+/// Computed Dual-Layer GLES2 quad geometry for 60 FPS GPU Smooth Pan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DualLayerQuad {
+    ndc_bottom: f32,
+    ndc_top: f32,
+    uv_rect: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DualLayerLayout {
+    world: Option<DualLayerQuad>,
+    world_bounds: [f32; 4],
+    hud: Option<DualLayerQuad>,
+}
+
+fn compute_dual_layer_layout(
+    uv_rect: [f32; 4],
+    pan: GpuPanParams,
+    game_w: u32,
+    game_h: u32,
+) -> DualLayerLayout {
+    let gw = game_w.max(1) as f32;
+    let gh = game_h.max(1) as f32;
+    let [u0, v0, u1, v1] = uv_rect;
+    let v_span = (v1 - v0).max(0.0001);
+    let v_split = (pan.hud_top_y as f32 / gh).clamp(0.25, 1.0);
+    let s_split = ((v_split - v0) / v_span).clamp(0.0, 1.0);
+    let ndc_split = 1.0 - 2.0 * s_split;
+    let v_mid = v0 + s_split * v_span;
+
+    let du = pan.shift_x / gw;
+    let dv = pan.shift_y / gh;
+    // Half-texel inset above HUD top row prevents GL_LINEAR bleeding HUD pixels into World.
+    let world_max_v = (v_split - 0.5 / gh).clamp(0.0, 1.0);
+    let world_bounds = [0.0, 0.0, 1.0, world_max_v];
+
+    let world = (s_split > 0.001).then_some(DualLayerQuad {
+        ndc_bottom: ndc_split,
+        ndc_top: 1.0,
+        uv_rect: [u0 + du, v0 + dv, u1 + du, v_mid + dv],
+    });
+    let hud = (s_split < 0.999).then_some(DualLayerQuad {
+        ndc_bottom: -1.0,
+        ndc_top: ndc_split,
+        uv_rect: [u0, v_mid, u1, v1],
+    });
+    DualLayerLayout {
+        world,
+        world_bounds,
+        hud,
+    }
+}
+
 /// SDL2 + OpenGL ES 2.0 fullscreen/windowed display presenter (`800x600` -> `640x480`)
-/// with hardware-composited 60 FPS `.cur` mouse cursor overlay.
+/// with hardware-composited 60 FPS `.cur` mouse cursor overlay and Dual-Layer GPU Smooth Pan.
 pub struct SdlGlesDisplay {
     sdl: Arc<SdlLib>,
     window: *mut SDL_Window,
@@ -334,6 +402,8 @@ pub struct SdlGlesDisplay {
     fps_tex_h: u32,
     fps_text: String,
     u_uv_rect: i32,
+    u_world_bounds: i32,
+    u_edge_params: i32,
     tex_w: u32,
     tex_h: u32,
     tex_fmt: u32,
@@ -417,27 +487,28 @@ impl SdlGlesDisplay {
             gl.string(GL_VERSION)
         );
 
-        let (program, a_pos, a_uv, vbo, cursor_vbo, texture, cursor_tex, fps_tex, u_uv_rect) =
-            init_gles_pipeline(&gl, linear_filter)?;
+        let p = init_gles_pipeline(&gl, linear_filter)?;
 
         Ok(Self {
             sdl,
             window,
             gl_ctx,
             gl,
-            program,
-            a_pos,
-            a_uv,
-            vbo,
-            cursor_vbo,
-            texture,
-            cursor_tex,
+            program: p.program,
+            a_pos: p.a_pos,
+            a_uv: p.a_uv,
+            vbo: p.vbo,
+            cursor_vbo: p.cursor_vbo,
+            texture: p.texture,
+            cursor_tex: p.cursor_tex,
             cursor_tex_version: 0,
-            fps_tex,
+            fps_tex: p.fps_tex,
             fps_tex_w: 0,
             fps_tex_h: 0,
             fps_text: String::new(),
-            u_uv_rect,
+            u_uv_rect: p.u_uv_rect,
+            u_world_bounds: p.u_world_bounds,
+            u_edge_params: p.u_edge_params,
             tex_w: 0,
             tex_h: 0,
             tex_fmt: 0,
@@ -468,12 +539,17 @@ impl SdlGlesDisplay {
         }
     }
 
-    /// Upload `frame` to GLES 2.0 texture (only when `frame.seq` advances) and draw the
-    /// fullscreen game quad + optional 60 FPS hardware-composited `.cur` cursor overlay.
+    /// Upload `frame` to GLES 2.0 texture (only when `frame.seq` advances) and draw either:
+    /// - Fast single fullscreen quad when idle / non-Lot / Classic mode (`!pan.active`), or
+    /// - Dual-Layer GPU Smooth Pan (Layer 1: shifted World viewport with edge-reveal matte fade;
+    ///   Layer 2: motionless locked bottom HUD).
+    ///
+    /// Draws the 60 FPS hardware-composited `.cur` cursor and optional FPS badge on top.
     pub fn present(
         &mut self,
         frame: &HostFrame,
         uv_rect: [f32; 4],
+        pan: GpuPanParams,
         cursor: Option<CursorOverlay<'_>>,
     ) {
         let mut draw_w = 0;
@@ -552,21 +628,100 @@ impl SdlGlesDisplay {
         unsafe {
             (self.gl.disable)(GL_BLEND);
             (self.gl.use_program)(self.program);
-            (self.gl.uniform_4f)(
-                self.u_uv_rect,
-                uv_rect[0],
-                uv_rect[1],
-                uv_rect[2],
-                uv_rect[3],
-            );
-            (self.gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
-            if self.a_pos >= 0 {
-                (self.gl.vertex_attrib_pointer)(self.a_pos as u32, 2, GL_FLOAT, 0, stride, std::ptr::null());
+            if !pan.active {
+                if self.u_edge_params >= 0 {
+                    (self.gl.uniform_4f)(self.u_edge_params, 0.0, 0.025, 0.0, 0.0);
+                }
+                (self.gl.uniform_4f)(
+                    self.u_uv_rect,
+                    uv_rect[0],
+                    uv_rect[1],
+                    uv_rect[2],
+                    uv_rect[3],
+                );
+                (self.gl.bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+                if self.a_pos >= 0 {
+                    (self.gl.vertex_attrib_pointer)(self.a_pos as u32, 2, GL_FLOAT, 0, stride, std::ptr::null());
+                }
+                if self.a_uv >= 0 {
+                    (self.gl.vertex_attrib_pointer)(self.a_uv as u32, 2, GL_FLOAT, 0, stride, uv_offset);
+                }
+                (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+            } else {
+                let layout = compute_dual_layer_layout(uv_rect, pan, frame.width, frame.height);
+                (self.gl.bind_buffer)(GL_ARRAY_BUFFER, self.cursor_vbo);
+                if self.a_pos >= 0 {
+                    (self.gl.vertex_attrib_pointer)(self.a_pos as u32, 2, GL_FLOAT, 0, stride, std::ptr::null());
+                }
+                if self.a_uv >= 0 {
+                    (self.gl.vertex_attrib_pointer)(self.a_uv as u32, 2, GL_FLOAT, 0, stride, uv_offset);
+                }
+
+                // Layer 1: Isometric World Viewport (shifted at 60 FPS with subtle edge-reveal fade).
+                if let Some(world) = layout.world {
+                    #[rustfmt::skip]
+                    let w_verts: [f32; 16] = [
+                        -1.0, world.ndc_bottom, 0.0, 1.0,
+                         1.0, world.ndc_bottom, 1.0, 1.0,
+                        -1.0, world.ndc_top,    0.0, 0.0,
+                         1.0, world.ndc_top,    1.0, 0.0,
+                    ];
+                    if self.u_world_bounds >= 0 {
+                        (self.gl.uniform_4f)(
+                            self.u_world_bounds,
+                            layout.world_bounds[0],
+                            layout.world_bounds[1],
+                            layout.world_bounds[2],
+                            layout.world_bounds[3],
+                        );
+                    }
+                    if self.u_edge_params >= 0 {
+                        (self.gl.uniform_4f)(self.u_edge_params, 1.0, 0.025, 0.0, 0.0);
+                    }
+                    (self.gl.uniform_4f)(
+                        self.u_uv_rect,
+                        world.uv_rect[0],
+                        world.uv_rect[1],
+                        world.uv_rect[2],
+                        world.uv_rect[3],
+                    );
+                    (self.gl.buffer_sub_data)(
+                        GL_ARRAY_BUFFER,
+                        0,
+                        std::mem::size_of_val(&w_verts) as isize,
+                        w_verts.as_ptr() as *const c_void,
+                    );
+                    (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                }
+
+                // Layer 2: Locked Bottom HUD (zero shift, pass-through sampling).
+                if self.u_edge_params >= 0 {
+                    (self.gl.uniform_4f)(self.u_edge_params, 0.0, 0.025, 0.0, 0.0);
+                }
+                if let Some(hud) = layout.hud {
+                    #[rustfmt::skip]
+                    let h_verts: [f32; 16] = [
+                        -1.0, hud.ndc_bottom, 0.0, 1.0,
+                         1.0, hud.ndc_bottom, 1.0, 1.0,
+                        -1.0, hud.ndc_top,    0.0, 0.0,
+                         1.0, hud.ndc_top,    1.0, 0.0,
+                    ];
+                    (self.gl.uniform_4f)(
+                        self.u_uv_rect,
+                        hud.uv_rect[0],
+                        hud.uv_rect[1],
+                        hud.uv_rect[2],
+                        hud.uv_rect[3],
+                    );
+                    (self.gl.buffer_sub_data)(
+                        GL_ARRAY_BUFFER,
+                        0,
+                        std::mem::size_of_val(&h_verts) as isize,
+                        h_verts.as_ptr() as *const c_void,
+                    );
+                    (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                }
             }
-            if self.a_uv >= 0 {
-                (self.gl.vertex_attrib_pointer)(self.a_uv as u32, 2, GL_FLOAT, 0, stride, uv_offset);
-            }
-            (self.gl.draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
         }
 
         if let Some(cur) = cursor {
@@ -785,10 +940,21 @@ fn compile_shader(gl: &Gles2, kind: u32, src: &str) -> Result<u32> {
     }
 }
 
-fn init_gles_pipeline(
-    gl: &Gles2,
-    linear_filter: bool,
-) -> Result<(u32, i32, i32, u32, u32, u32, u32, u32, i32)> {
+struct GlesPipeline {
+    program: u32,
+    a_pos: i32,
+    a_uv: i32,
+    vbo: u32,
+    cursor_vbo: u32,
+    texture: u32,
+    cursor_tex: u32,
+    fps_tex: u32,
+    u_uv_rect: i32,
+    u_world_bounds: i32,
+    u_edge_params: i32,
+}
+
+fn init_gles_pipeline(gl: &Gles2, linear_filter: bool) -> Result<GlesPipeline> {
     let vs = compile_shader(gl, GL_VERTEX_SHADER, VERTEX_SHADER_SRC)?;
     let fs = compile_shader(gl, GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC)?;
     unsafe {
@@ -811,11 +977,19 @@ fn init_gles_pipeline(
         }
 
         (gl.use_program)(prog);
-        let a_pos = (gl.get_attrib_location)(prog, b"a_pos\0".as_ptr() as *const _);
-        let a_uv = (gl.get_attrib_location)(prog, b"a_uv\0".as_ptr() as *const _);
-        let u_tex = (gl.get_uniform_location)(prog, b"u_tex\0".as_ptr() as *const _);
-        let u_uv_rect = (gl.get_uniform_location)(prog, b"u_uv_rect\0".as_ptr() as *const _);
+        let a_pos = (gl.get_attrib_location)(prog, c"a_pos".as_ptr());
+        let a_uv = (gl.get_attrib_location)(prog, c"a_uv".as_ptr());
+        let u_tex = (gl.get_uniform_location)(prog, c"u_tex".as_ptr());
+        let u_uv_rect = (gl.get_uniform_location)(prog, c"u_uv_rect".as_ptr());
+        let u_world_bounds = (gl.get_uniform_location)(prog, c"u_world_bounds".as_ptr());
+        let u_edge_params = (gl.get_uniform_location)(prog, c"u_edge_params".as_ptr());
         (gl.uniform_1i)(u_tex, 0);
+        if u_world_bounds >= 0 {
+            (gl.uniform_4f)(u_world_bounds, 0.0, 0.0, 1.0, 1.0);
+        }
+        if u_edge_params >= 0 {
+            (gl.uniform_4f)(u_edge_params, 0.0, 0.025, 0.0, 0.0);
+        }
 
         // Fullscreen quad with DirectDraw top-to-bottom UV orientation:
         // top-left (-1, 1) -> (0, 0), bottom-right (1, -1) -> (1, 1).
@@ -892,7 +1066,19 @@ fn init_gles_pipeline(
         (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
         (gl.clear)(GL_COLOR_BUFFER_BIT);
 
-        Ok((prog, a_pos, a_uv, vbo, cursor_vbo, tex, cursor_tex, fps_tex, u_uv_rect))
+        Ok(GlesPipeline {
+            program: prog,
+            a_pos,
+            a_uv,
+            vbo,
+            cursor_vbo,
+            texture: tex,
+            cursor_tex,
+            fps_tex,
+            u_uv_rect,
+            u_world_bounds,
+            u_edge_params,
+        })
     }
 }
 
@@ -974,19 +1160,28 @@ mod tests {
     #[test]
     fn frame_mailbox_recycles_buffers_without_reallocation() {
         let mb = FrameMailbox::new();
-        mb.publish(make_packed(0x11, 16));
+        let meta = FrameCameraMeta {
+            in_lot: true,
+            cam_x: 120,
+            cam_y: 80,
+            zoom: 2,
+            rotation: 1,
+            hud_top_y: 500,
+        };
+        mb.publish(make_packed(0x11, 16), meta);
         let (f1, _) = mb.try_take_frame();
         let f1 = f1.expect("frame 1");
         let ptr1 = f1.pixels.as_ptr();
+        assert_eq!(f1.cam, meta);
 
-        mb.publish(make_packed(0x22, 16));
+        mb.publish(make_packed(0x22, 16), FrameCameraMeta::default());
         let (f2, _) = mb.try_take_frame();
         let f2 = f2.expect("frame 2");
         let ptr2 = f2.pixels.as_ptr();
 
         // Recycle f1, then publish f3 -> must reuse f1's Vec allocation.
         mb.recycle(f1);
-        mb.publish(make_packed(0x33, 16));
+        mb.publish(make_packed(0x33, 16), meta);
         let (f3, _) = mb.try_take_frame();
         let f3 = f3.expect("frame 3");
         assert_eq!(f3.pixels.as_ptr(), ptr1);
@@ -994,11 +1189,59 @@ mod tests {
 
         // Overwriting an unconsumed pending frame reuses its buffer without reallocating.
         mb.recycle(f2);
-        mb.publish(make_packed(0x44, 16));
-        mb.publish(make_packed(0x55, 16));
+        mb.publish(make_packed(0x44, 16), meta);
+        mb.publish(make_packed(0x55, 16), meta);
         let (f5, _) = mb.try_take_frame();
         let f5 = f5.expect("frame 5");
         assert_eq!(f5.pixels.as_ptr(), ptr2);
         assert_eq!(f5.pixels, vec![0x55; 16]);
+    }
+
+    #[test]
+    fn dual_layer_layout_splits_world_and_hud_with_half_texel_guard() {
+        // 1) Normal 800x600 fit in Live Mode (hud_top=500 -> bottom 100px locked).
+        let pan = GpuPanParams {
+            active: true,
+            shift_x: 16.0,
+            shift_y: -12.0,
+            hud_top_y: 500,
+        };
+        let layout = compute_dual_layer_layout([0.0, 0.0, 1.0, 1.0], pan, 800, 600);
+        let w = layout.world.expect("world quad");
+        let h = layout.hud.expect("hud quad");
+        // Exact seam with zero gap or overlap.
+        assert!((w.ndc_bottom - h.ndc_top).abs() < 1e-6);
+        assert_eq!(w.ndc_top, 1.0);
+        assert_eq!(h.ndc_bottom, -1.0);
+        // World quad UV is shifted (+16/800 = +0.02, -12/600 = -0.02).
+        assert!((w.uv_rect[0] - 0.02).abs() < 1e-6);
+        assert!((w.uv_rect[1] - (-0.02)).abs() < 1e-6);
+        // HUD quad UV is 100% unshifted and covers [500/600 .. 1.0].
+        assert_eq!(h.uv_rect[0], 0.0);
+        assert_eq!(h.uv_rect[2], 1.0);
+        assert!((h.uv_rect[1] - (500.0 / 600.0)).abs() < 1e-6);
+        assert_eq!(h.uv_rect[3], 1.0);
+        // Half-texel clamp stays strictly above HUD row 500.
+        assert!(layout.world_bounds[3] < 500.0 / 600.0);
+        assert!((layout.world_bounds[3] - (499.5 / 600.0)).abs() < 1e-6);
+
+        // 2) 1:1 Zoom entirely above HUD ([0.1, 0.0, 0.9, 0.8]) -> full-screen World, no HUD quad.
+        let zoom_top = compute_dual_layer_layout([0.1, 0.0, 0.9, 0.8], pan, 800, 600);
+        assert!(zoom_top.world.is_some());
+        assert!(zoom_top.hud.is_none());
+
+        // 3) 1:1 Zoom overlapping HUD in Buy/Build Mode (hud_top=450, v=[0.2..1.0]).
+        let pan_tall = GpuPanParams {
+            active: true,
+            shift_x: -24.0,
+            shift_y: 18.0,
+            hud_top_y: 450,
+        };
+        let zoom_hud = compute_dual_layer_layout([0.1, 0.2, 0.9, 1.0], pan_tall, 800, 600);
+        let zw = zoom_hud.world.expect("zoom world");
+        let zh = zoom_hud.hud.expect("zoom hud");
+        assert!((zw.ndc_bottom - zh.ndc_top).abs() < 1e-6);
+        assert!((zh.uv_rect[1] - 0.75).abs() < 1e-6);
+        assert_eq!(zh.uv_rect[3], 1.0);
     }
 }

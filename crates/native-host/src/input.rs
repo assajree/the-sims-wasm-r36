@@ -17,6 +17,7 @@
 //! - `b15` = R3               -> Toggle 1:1 Pixel Zoom centered on cursor
 
 use crate::sdl2_ffi::*;
+use crate::smooth_pan::SmoothPanState;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -256,6 +257,9 @@ pub struct SdlInputState {
     cursor_speed: f32,
     stick_lx: f32,
     stick_ly: f32,
+    stick_rx: f32,
+    stick_ry: f32,
+    smooth_pan: Arc<SmoothPanState>,
     pan_left: bool,
     pan_right: bool,
     pan_up: bool,
@@ -366,6 +370,7 @@ impl SdlInputState {
         cursor_speed: f32,
         swap_ab_mode: &str,
         controls_cfg: Option<&std::path::Path>,
+        smooth_pan: Arc<SmoothPanState>,
     ) -> Self {
         let bindings = PadBindings::load(controls_cfg);
         let (ok_is_b, ab_src) = resolve_ok_is_b(swap_ab_mode);
@@ -405,6 +410,9 @@ impl SdlInputState {
             cursor_speed: cursor_speed.clamp(120.0, 1200.0),
             stick_lx: 0.0,
             stick_ly: 0.0,
+            stick_rx: 0.0,
+            stick_ry: 0.0,
+            smooth_pan,
             pan_left: false,
             pan_right: false,
             pan_up: false,
@@ -703,19 +711,8 @@ impl SdlInputState {
                         match axis {
                             0 => self.stick_lx = norm,
                             1 => self.stick_ly = norm,
-                            2 => {
-                                Self::set_pan_key(queue, &mut self.pan_left, norm < -0.30, VK_LEFT);
-                                Self::set_pan_key(
-                                    queue,
-                                    &mut self.pan_right,
-                                    norm > 0.30,
-                                    VK_RIGHT,
-                                );
-                            }
-                            3 => {
-                                Self::set_pan_key(queue, &mut self.pan_up, norm < -0.30, VK_UP);
-                                Self::set_pan_key(queue, &mut self.pan_down, norm > 0.30, VK_DOWN);
-                            }
+                            2 => self.stick_rx = norm,
+                            3 => self.stick_ry = norm,
                             _ => {}
                         }
                     }
@@ -862,28 +859,43 @@ impl SdlInputState {
             }
         }
 
-        // Continuous keyboard auto-repeat while Right Stick camera pan is held:
-        // The Sims 1 steps the camera on WM_KEYDOWN (including repeats) for arrow keys.
-        if self.pan_left || self.pan_right || self.pan_up || self.pan_down {
-            self.pan_repeat_accum += dt_secs;
-            if self.pan_repeat_accum >= 0.05 {
-                self.pan_repeat_accum %= 0.05;
-                for (active, vk) in [
-                    (self.pan_left, VK_LEFT),
-                    (self.pan_right, VK_RIGHT),
-                    (self.pan_up, VK_UP),
-                    (self.pan_down, VK_DOWN),
-                ] {
-                    if active {
-                        queue.push(InputEvent::Key {
-                            vk,
-                            down: true,
-                            repeat: true,
-                        });
+        // Right Stick Camera Pan:
+        // - In `smooth` mode inside a Lot: advance continuous 60 Hz target_cam in `SmoothPanState`
+        //   and release any held classic arrow keys.
+        // - In `classic` mode OR outside a Lot (automatic fallback): emit 20 Hz arrow-key repeats.
+        let use_classic_pan = self.smooth_pan.update_stick(self.stick_rx, self.stick_ry, dt_secs);
+        if use_classic_pan {
+            Self::set_pan_key(queue, &mut self.pan_left, self.stick_rx < -0.30, VK_LEFT);
+            Self::set_pan_key(queue, &mut self.pan_right, self.stick_rx > 0.30, VK_RIGHT);
+            Self::set_pan_key(queue, &mut self.pan_up, self.stick_ry < -0.30, VK_UP);
+            Self::set_pan_key(queue, &mut self.pan_down, self.stick_ry > 0.30, VK_DOWN);
+            if self.pan_left || self.pan_right || self.pan_up || self.pan_down {
+                self.pan_repeat_accum += dt_secs;
+                if self.pan_repeat_accum >= 0.05 {
+                    self.pan_repeat_accum %= 0.05;
+                    for (active, vk) in [
+                        (self.pan_left, VK_LEFT),
+                        (self.pan_right, VK_RIGHT),
+                        (self.pan_up, VK_UP),
+                        (self.pan_down, VK_DOWN),
+                    ] {
+                        if active {
+                            queue.push(InputEvent::Key {
+                                vk,
+                                down: true,
+                                repeat: true,
+                            });
+                        }
                     }
                 }
+            } else {
+                self.pan_repeat_accum = 0.0;
             }
         } else {
+            Self::set_pan_key(queue, &mut self.pan_left, false, VK_LEFT);
+            Self::set_pan_key(queue, &mut self.pan_right, false, VK_RIGHT);
+            Self::set_pan_key(queue, &mut self.pan_up, false, VK_UP);
+            Self::set_pan_key(queue, &mut self.pan_down, false, VK_DOWN);
             self.pan_repeat_accum = 0.0;
         }
 

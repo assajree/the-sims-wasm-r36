@@ -1,9 +1,9 @@
 //! Integer arithmetic, multiplication, division and shifts.
 
 use super::{
-    abi, flag_mul, flag_narrow_alu, flag_narrow_shift, flag_shift, i32c, i64c, local_get,
-    local_set, pick, read_op, reg, set_reg, stash, write_op, Insn, Op, Operand, Seq, A, B, FULL,
-    RES, T1, T3,
+    abi, flag_mul_opt, flag_narrow_alu_opt, flag_narrow_shift_opt, flag_shift_opt, i32c, i64c,
+    local_get, local_set, pick, read_op, reg, set_reg, stash, write_op, Insn, Op, Operand, Seq, A,
+    B, FULL, RES, T1, T3,
 };
 
 pub(super) fn carry_in() -> Seq {
@@ -20,6 +20,7 @@ pub(super) fn binop(
     flags: Seq,
     writeback: bool,
     custom: Option<fn(Seq, Seq) -> Seq>,
+    emit_pf: bool,
 ) -> Seq {
     let a = insn.ops.first().unwrap();
     let b = insn.ops.get(1).unwrap();
@@ -57,7 +58,7 @@ pub(super) fn binop(
                 | crate::x86::types::Mnem::Sbb
         );
     if narrow {
-        out.extend(flag_narrow_alu(insn.mnem, size));
+        out.extend(flag_narrow_alu_opt(insn.mnem, size, emit_pf));
     }
     if writeback {
         out.extend(write_op(a, local_get(RES)));
@@ -69,7 +70,7 @@ pub(super) fn binop(
 }
 
 /// Unary ALU (inc/dec).
-pub(super) fn unop(insn: &Insn, is_add: bool, flags: Seq) -> Seq {
+pub(super) fn unop(insn: &Insn, is_add: bool, flags: Seq, emit_pf: bool) -> Seq {
     let a = insn.ops.first().unwrap();
     let op = if is_add { Op::I32_ADD } else { Op::I32_SUB };
     let size = match a {
@@ -85,7 +86,7 @@ pub(super) fn unop(insn: &Insn, is_add: bool, flags: Seq) -> Seq {
     out.push(op);
     out.extend(local_set(RES));
     if size == 1 || size == 2 {
-        out.extend(flag_narrow_alu(insn.mnem, size as u8));
+        out.extend(flag_narrow_alu_opt(insn.mnem, size as u8, emit_pf));
     }
     out.extend(write_op(a, local_get(RES)));
     if size != 1 && size != 2 {
@@ -105,7 +106,7 @@ pub(super) fn sign_extend(value: Seq, size: u8) -> Seq {
 }
 
 /// imul by operand count: 1-op edx:eax form; 2/3-op normal form.
-pub(super) fn emit_imul(insn: &Insn) -> Seq {
+pub(super) fn emit_imul(insn: &Insn, emit_pf: bool) -> Seq {
     if insn.ops.len() == 1 {
         return emit_mul_long(true, &insn.ops[0]);
     }
@@ -143,10 +144,10 @@ pub(super) fn emit_imul(insn: &Insn) -> Seq {
             out.push(Op::I32_MUL);
             out.extend(local_set(RES));
             out.extend(write_op(dest, local_get(RES)));
-            out.extend(flag_mul());
+            out.extend(flag_mul_opt(emit_pf));
             out
         }
-        None => binop(insn, Some(Op::I32_MUL), flag_mul(), true, None),
+        None => binop(insn, Some(Op::I32_MUL), flag_mul_opt(emit_pf), true, None, emit_pf),
     }
 }
 
@@ -302,7 +303,7 @@ pub(super) fn emit_div(signed: bool, rm: &Operand) -> Seq {
     out
 }
 
-pub(super) fn emit_shift(insn: &Insn) -> Seq {
+pub(super) fn emit_shift(insn: &Insn, emit_pf: bool) -> Seq {
     let a = insn.ops.first().unwrap();
     let b = insn.ops.get(1).unwrap();
     let count = match b {
@@ -318,9 +319,9 @@ pub(super) fn emit_shift(insn: &Insn) -> Seq {
         _ => 4,
     };
     out.extend(if size < 4 {
-        flag_narrow_shift(shift_kind(insn), size as u32 * 8)
+        flag_narrow_shift_opt(shift_kind(insn), size as u32 * 8, emit_pf)
     } else {
-        flag_shift(shift_kind(insn))
+        flag_shift_opt(shift_kind(insn), emit_pf)
     });
     let cond = {
         let mut v = local_get(B);

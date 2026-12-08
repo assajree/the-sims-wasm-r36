@@ -1,11 +1,11 @@
 //! Register and memory exchanges.
 
 use super::{
-    abi, flag_add, i32c, local_get, local_set, pick, reg, set_reg, stash, write_op, Op, Operand,
-    Seq, A, B, RES,
+    abi, flag_add_opt, i32c, local_get, local_set, pick, reg, set_reg, stash, write_op, Op,
+    Operand, Seq, A, B, RES,
 };
 
-pub(super) fn emit_xadd(dest: &Operand, src: &Operand) -> Seq {
+pub(super) fn emit_xadd(dest: &Operand, src: &Operand, emit_pf: bool) -> Seq {
     let mut out = stash(dest, A);
     out.extend(stash(src, B));
     out.extend(local_get(A));
@@ -14,7 +14,7 @@ pub(super) fn emit_xadd(dest: &Operand, src: &Operand) -> Seq {
     out.extend(local_set(RES));
     out.extend(write_op(src, local_get(A)));
     out.extend(write_op(dest, local_get(RES)));
-    out.extend(flag_add());
+    out.extend(flag_add_opt(emit_pf));
     out
 }
 

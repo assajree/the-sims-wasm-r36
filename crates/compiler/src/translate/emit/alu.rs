@@ -2,45 +2,47 @@
 
 use super::{
     abi, binop, carry_in, emit_bs, emit_bswap, emit_bt, emit_cmpxchg, emit_div, emit_imul,
-    emit_mul_long, emit_shift, emit_string, emit_xadd, emit_xchg, flag_add, flag_add_carry,
-    flag_inc_dec, flag_logic, flag_narrow_alu, flag_neg, flag_sh_double, flag_sub, flag_sub_borrow,
-    helper_call, i32c, local_get, local_set, read_op, reg, set_reg, sign_extend, stash, unop,
-    write_op, EmitCtx, Insn, Op, Operand, Seq, A, B, RES, T1,
+    emit_mul_long, emit_shift, emit_string, emit_xadd, emit_xchg, flag_add_carry_opt,
+    flag_add_opt, flag_inc_dec_opt, flag_logic_opt, flag_narrow_alu_opt, flag_neg_opt,
+    flag_sh_double_opt, flag_sub_borrow_opt, flag_sub_opt, helper_call, i32c, local_get,
+    local_set, read_op, reg, set_reg, sign_extend, stash, unop, write_op, EmitCtx, EmitOptions,
+    Insn, Op, Operand, Seq, A, B, RES, T1,
 };
 use crate::translate::error::EmitError;
 
 /// Everything with operands: ALU, shifts, bit ops, string ops, misc.
-pub(super) fn emit_alu(insn: &Insn, ctx: &EmitCtx) -> Result<Seq, EmitError> {
+pub(super) fn emit_alu(insn: &Insn, ctx: &EmitCtx, opts: EmitOptions) -> Result<Seq, EmitError> {
     let mut out: Seq = Vec::new();
     let a = insn.ops.first();
     let b = insn.ops.get(1);
+    let pf = opts.emit_pf;
 
     match insn.mnem {
         crate::x86::types::Mnem::Add => {
-            out.extend(binop(insn, Some(Op::I32_ADD), flag_add(), true, None))
+            out.extend(binop(insn, Some(Op::I32_ADD), flag_add_opt(pf), true, None, pf))
         }
         crate::x86::types::Mnem::Sub => {
-            out.extend(binop(insn, Some(Op::I32_SUB), flag_sub(), true, None))
+            out.extend(binop(insn, Some(Op::I32_SUB), flag_sub_opt(pf), true, None, pf))
         }
         crate::x86::types::Mnem::And => {
-            out.extend(binop(insn, Some(Op::I32_AND), flag_logic(), true, None))
+            out.extend(binop(insn, Some(Op::I32_AND), flag_logic_opt(pf), true, None, pf))
         }
         crate::x86::types::Mnem::Or => {
-            out.extend(binop(insn, Some(Op::I32_OR), flag_logic(), true, None))
+            out.extend(binop(insn, Some(Op::I32_OR), flag_logic_opt(pf), true, None, pf))
         }
         crate::x86::types::Mnem::Xor => {
-            out.extend(binop(insn, Some(Op::I32_XOR), flag_logic(), true, None))
+            out.extend(binop(insn, Some(Op::I32_XOR), flag_logic_opt(pf), true, None, pf))
         }
         crate::x86::types::Mnem::Cmp => {
-            out.extend(binop(insn, Some(Op::I32_SUB), flag_sub(), false, None))
+            out.extend(binop(insn, Some(Op::I32_SUB), flag_sub_opt(pf), false, None, pf))
         }
         crate::x86::types::Mnem::Test => {
-            out.extend(binop(insn, Some(Op::I32_AND), flag_logic(), false, None))
+            out.extend(binop(insn, Some(Op::I32_AND), flag_logic_opt(pf), false, None, pf))
         }
         crate::x86::types::Mnem::Adc => out.extend(binop(
             insn,
             None,
-            flag_add_carry(),
+            flag_add_carry_opt(pf),
             true,
             Some(|mut x, y| {
                 x.extend(y);
@@ -49,11 +51,12 @@ pub(super) fn emit_alu(insn: &Insn, ctx: &EmitCtx) -> Result<Seq, EmitError> {
                 x.push(Op::I32_ADD);
                 x
             }),
+            pf,
         )),
         crate::x86::types::Mnem::Sbb => out.extend(binop(
             insn,
             None,
-            flag_sub_borrow(),
+            flag_sub_borrow_opt(pf),
             true,
             Some(|mut x, y| {
                 x.extend(y);
@@ -62,9 +65,10 @@ pub(super) fn emit_alu(insn: &Insn, ctx: &EmitCtx) -> Result<Seq, EmitError> {
                 x.push(Op::I32_SUB);
                 x
             }),
+            pf,
         )),
-        crate::x86::types::Mnem::Inc => out.extend(unop(insn, true, flag_inc_dec(true))),
-        crate::x86::types::Mnem::Dec => out.extend(unop(insn, false, flag_inc_dec(false))),
+        crate::x86::types::Mnem::Inc => out.extend(unop(insn, true, flag_inc_dec_opt(true, pf), pf)),
+        crate::x86::types::Mnem::Dec => out.extend(unop(insn, false, flag_inc_dec_opt(false, pf), pf)),
         crate::x86::types::Mnem::Neg => {
             out.extend(stash(a.unwrap(), A));
             let size = match a.unwrap() {
@@ -81,9 +85,9 @@ pub(super) fn emit_alu(insn: &Insn, ctx: &EmitCtx) -> Result<Seq, EmitError> {
                 out.extend(local_get(B));
                 out.push(Op::I32_SUB);
                 out.extend(local_set(RES));
-                out.extend(flag_narrow_alu(insn.mnem, size));
+                out.extend(flag_narrow_alu_opt(insn.mnem, size, pf));
             } else {
-                out.extend(flag_neg());
+                out.extend(flag_neg_opt(pf));
             }
             out.extend(write_op(a.unwrap(), local_get(RES)));
         }
@@ -94,7 +98,7 @@ pub(super) fn emit_alu(insn: &Insn, ctx: &EmitCtx) -> Result<Seq, EmitError> {
             out.extend(write_op(a.unwrap(), v));
         }
         crate::x86::types::Mnem::Mul => out.extend(emit_mul_long(false, a.unwrap())),
-        crate::x86::types::Mnem::Imul => out.extend(emit_imul(insn)),
+        crate::x86::types::Mnem::Imul => out.extend(emit_imul(insn, pf)),
         crate::x86::types::Mnem::Div => out.extend(emit_div(false, a.unwrap())),
         crate::x86::types::Mnem::Idiv => out.extend(emit_div(true, a.unwrap())),
         crate::x86::types::Mnem::Shl
@@ -103,7 +107,7 @@ pub(super) fn emit_alu(insn: &Insn, ctx: &EmitCtx) -> Result<Seq, EmitError> {
         | crate::x86::types::Mnem::Rol
         | crate::x86::types::Mnem::Ror
         | crate::x86::types::Mnem::Rcl
-        | crate::x86::types::Mnem::Rcr => out.extend(emit_shift(insn)),
+        | crate::x86::types::Mnem::Rcr => out.extend(emit_shift(insn, pf)),
         crate::x86::types::Mnem::Shld | crate::x86::types::Mnem::Shrd => {
             let left = insn.mnem == crate::x86::types::Mnem::Shld;
             out.extend(stash(a.unwrap(), A));
@@ -145,7 +149,7 @@ pub(super) fn emit_alu(insn: &Insn, ctx: &EmitCtx) -> Result<Seq, EmitError> {
             }
             out.extend(local_set(RES));
             out.extend(write_op(a.unwrap(), local_get(RES)));
-            out.extend(flag_sh_double(left));
+            out.extend(flag_sh_double_opt(left, pf));
             out.push(Op::END);
         }
         crate::x86::types::Mnem::Bt => {
@@ -163,7 +167,7 @@ pub(super) fn emit_alu(insn: &Insn, ctx: &EmitCtx) -> Result<Seq, EmitError> {
         crate::x86::types::Mnem::Bsf => out.extend(emit_bs(true, a.unwrap(), b.unwrap())),
         crate::x86::types::Mnem::Bsr => out.extend(emit_bs(false, a.unwrap(), b.unwrap())),
         crate::x86::types::Mnem::Bswap => out.extend(emit_bswap(a.unwrap())),
-        crate::x86::types::Mnem::Xadd => out.extend(emit_xadd(a.unwrap(), b.unwrap())),
+        crate::x86::types::Mnem::Xadd => out.extend(emit_xadd(a.unwrap(), b.unwrap(), pf)),
         crate::x86::types::Mnem::Cmpxchg => out.extend(emit_cmpxchg(a.unwrap(), b.unwrap())),
         crate::x86::types::Mnem::Movsx => {
             let size = match b.unwrap() {
@@ -179,7 +183,7 @@ pub(super) fn emit_alu(insn: &Insn, ctx: &EmitCtx) -> Result<Seq, EmitError> {
         | crate::x86::types::Mnem::Stos
         | crate::x86::types::Mnem::Lods
         | crate::x86::types::Mnem::Scas
-        | crate::x86::types::Mnem::Cmps => out.extend(emit_string(insn, ctx.block_trace)),
+        | crate::x86::types::Mnem::Cmps => out.extend(emit_string(insn, ctx.block_trace, pf)),
         crate::x86::types::Mnem::Xlat => {
             let mut address = reg(abi::EBX);
             address.extend(reg(abi::EAX));

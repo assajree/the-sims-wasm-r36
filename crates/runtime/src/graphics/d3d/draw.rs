@@ -8,6 +8,7 @@ pub(super) struct DrawScratch {
     indices: Vec<usize>,
     lights: Vec<math::Light>,
     points: Vec<[f64; 10]>,
+    tris: Vec<raster::PreparedTri>,
 }
 
 struct TexSnap {
@@ -218,7 +219,14 @@ impl Graphics {
         let mut triangles = 0u32;
         let points = &scratch.points;
         let indices = &scratch.indices;
+        let tris = &mut scratch.tris;
+        tris.clear();
         self.with_d3d_target(p, id, tex_surf_id, |target| {
+            let t_w = target.width;
+            let t_h = target.height;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            let mut total_area = 0u64;
             let mut update_bounds = |pts: &[[f64; 7]]| {
                 if update {
                     if let Some(bounds) = extents.as_mut() {
@@ -233,6 +241,14 @@ impl Graphics {
                     }
                 }
             };
+            let mut push_tri = |tri: [[f64; 7]; 3]| {
+                if let Some(prepared) = raster::PreparedTri::prepare(t_w, t_h, &options, tri) {
+                    min_y = min_y.min(prepared.top);
+                    max_y = max_y.max(prepared.bottom);
+                    total_area = total_area.saturating_add(prepared.bbox_area());
+                    tris.push(prepared);
+                }
+            };
             let mut emit = |i: usize, j: usize, k: usize| {
                 let t0 = points[indices[i]];
                 let t1 = points[indices[j]];
@@ -244,7 +260,7 @@ impl Graphics {
                         [t2[0], t2[1], t2[2], t2[3], t2[4], t2[5], t2[6]],
                     ];
                     update_bounds(&tri);
-                    raster::triangle(target, &options, tri);
+                    push_tri(tri);
                 } else {
                     let inside = |v: &[f64; 10]| {
                         let w = v[3];
@@ -263,7 +279,7 @@ impl Graphics {
                             math::project(t2, &proj),
                         ];
                         update_bounds(&tri);
-                        raster::triangle(target, &options, tri);
+                        push_tri(tri);
                     } else {
                         let polygon: Vec<[f64; 7]> = math::clip(&[t0, t1, t2])
                             .iter()
@@ -271,11 +287,7 @@ impl Graphics {
                             .collect();
                         update_bounds(&polygon);
                         for n in 1..polygon.len().saturating_sub(1) {
-                            raster::triangle(
-                                target,
-                                &options,
-                                [polygon[0], polygon[n], polygon[n + 1]],
-                            );
+                            push_tri([polygon[0], polygon[n], polygon[n + 1]]);
                         }
                     }
                 }
@@ -298,6 +310,9 @@ impl Graphics {
                     }
                 }
                 _ => {}
+            }
+            if !tris.is_empty() {
+                parallel::rasterize_triangles(target, &options, tris, min_y, max_y, total_area);
             }
         })?;
         let device = self.d3d.devices.get_mut(&id).unwrap();

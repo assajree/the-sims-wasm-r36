@@ -51,7 +51,7 @@ trap restore_clocks EXIT
 sync
 echo 3 | $SUDO tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
 
-# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE, SIMS_CURSOR_SCALE, SIMS_CURSOR_SPEED, SIMS_SWAP_AB, SIMS_SHOW_FPS, SIMS_SPLASH_SECONDS, SIMS_FONT_BOOST)
+# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE, SIMS_CURSOR_SCALE, SIMS_CURSOR_SPEED, SIMS_SWAP_AB, SIMS_SHOW_FPS, SIMS_SPLASH_SECONDS, SIMS_FONT_BOOST, SIMS_PAN_MODE, SIMS_PAN_SPEED, SIMS_GPU_SMOOTH_PAN, SIMS_PAN_LOD)
 SIMS_LANG="USEnglish"
 SIMS_FILTER="linear"
 SIMS_AUDIO_RATE="44100"
@@ -62,6 +62,10 @@ SIMS_SHOW_FPS="0"
 SIMS_PROFILE="0"
 SIMS_SPLASH_SECONDS="30"
 SIMS_FONT_BOOST="0"
+SIMS_PAN_MODE="smooth"
+SIMS_PAN_SPEED="320"
+SIMS_GPU_SMOOTH_PAN="0"
+SIMS_PAN_LOD="auto"
 if [ -f "$GAMEDIR/sims.cfg" ]; then
     # shellcheck disable=SC1091
     source "$GAMEDIR/sims.cfg"
@@ -73,6 +77,9 @@ if [ "$SIMS_SHOW_FPS" = "1" ] || [ "$SIMS_SHOW_FPS" = "true" ]; then
 fi
 if [ "$SIMS_PROFILE" = "1" ] || [ "$SIMS_PROFILE" = "true" ]; then
     EXTRA_ARGS+=(--profile-boot)
+fi
+if [ "$SIMS_GPU_SMOOTH_PAN" = "0" ] || [ "$SIMS_GPU_SMOOTH_PAN" = "false" ]; then
+    EXTRA_ARGS+=(--no-gpu-smooth-pan)
 fi
 
 echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"
@@ -91,6 +98,9 @@ echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"
     --cursor-scale "$SIMS_CURSOR_SCALE" \
     --cursor-speed "$SIMS_CURSOR_SPEED" \
     --swap-ab "$SIMS_SWAP_AB" \
+    --pan-mode "$SIMS_PAN_MODE" \
+    --pan-speed "$SIMS_PAN_SPEED" \
+    --pan-lod "$SIMS_PAN_LOD" \
     --controls-cfg "$GAMEDIR/controls.cfg" \
     "${EXTRA_ARGS[@]}" \
     >> "$LOG_FILE" 2>&1

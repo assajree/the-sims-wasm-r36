@@ -15,10 +15,11 @@ use crate::files::SaveStorage;
 use crate::host_memory::{HostMemory, SharedGuestMemory, INITIAL_PAGES, MAX_PAGES};
 use crate::input::{InputEvent, InputQueue};
 use crate::linker::{
-    attach_imports, initialization_order, Binding, PreparedImports, RuntimeMetadata,
-    MAIN_STACK_BASE, MAIN_TEB, REGISTER_NAMES, TRAMPOLINE_CAPACITY,
+    attach_imports, initialization_order, resolve_register_globals, Binding, PreparedImports,
+    RuntimeMetadata, MAIN_STACK_BASE, MAIN_TEB, REGISTER_NAMES, TRAMPOLINE_CAPACITY,
 };
 use crate::profiler::BootProfiler;
+use crate::smooth_pan::SmoothPanState;
 use crate::snapshot::{
     journal_is_compatible, save_journal_stamp, save_warm_snapshot, PendingWaitSnapshot, ResumeMap,
     ThreadSnapshot,
@@ -84,6 +85,7 @@ pub struct SnapshotConfig {
     pub path: PathBuf,
     pub save_dir: PathBuf,
     pub lang: String,
+    pub blocks_crc32: u32,
 }
 
 struct TurnState {
@@ -105,6 +107,7 @@ pub struct SharedHost {
     pub mailbox: Arc<FrameMailbox>,
     pub input: Arc<InputQueue>,
     pub cursor: Arc<CursorState>,
+    pub smooth_pan: Arc<SmoothPanState>,
     pub audio_ring: Option<Arc<AudioRingBuffer>>,
     pub profiler: Arc<BootProfiler>,
     pub snapshot_cfg: Option<SnapshotConfig>,
@@ -141,6 +144,7 @@ impl SharedHost {
         mailbox: Arc<FrameMailbox>,
         input: Arc<InputQueue>,
         cursor: Arc<CursorState>,
+        smooth_pan: Arc<SmoothPanState>,
         audio_ring: Option<Arc<AudioRingBuffer>>,
         profiler: Arc<BootProfiler>,
         snapshot_cfg: Option<SnapshotConfig>,
@@ -160,6 +164,7 @@ impl SharedHost {
             mailbox,
             input,
             cursor,
+            smooth_pan,
             audio_ring,
             profiler,
             snapshot_cfg,
@@ -469,6 +474,11 @@ impl ThreadStoreData {
     pub(crate) fn regs(&self) -> [Global; 16] {
         self.regs.expect("thread registers initialized")
     }
+
+    #[inline]
+    pub(crate) fn smooth_pan(&self) -> Arc<SmoothPanState> {
+        Arc::clone(&self.host.smooth_pan)
+    }
 }
 
 fn get_reg(regs: &[Global; 16], ctx: &mut StoreContextMut<'_, ThreadStoreData>, idx: usize) -> i32 {
@@ -541,14 +551,16 @@ fn create_thread_execution(
     let table = Table::new(&mut store, table_ty, Ref::Func(None))
         .map_err(|e| anyhow::anyhow!("Table::new({table_len}): {e:?}"))?;
 
+    let mut init_values = [0i32; 16];
     let mut regs_vec = Vec::with_capacity(16);
-    for &name in &REGISTER_NAMES {
+    for (i, &name) in REGISTER_NAMES.iter().enumerate() {
         let init = match name {
             "esp" => stack_base.wrapping_sub(16) as i32,
             "fp_top" => 7,
             "teb_base" => teb as i32,
             _ => 0,
         };
+        init_values[i] = init;
         let g = Global::new(
             &mut store,
             GlobalType::new(ValType::I32, Mutability::Var),
@@ -611,6 +623,11 @@ fn create_thread_execution(
         .instantiate(&mut store, &host.module)
         .map_err(|e| anyhow::anyhow!("instantiate guest module: {e:?}"))?;
 
+    // Phase C2.1: prefer module-defined exported register globals (1-load inline VMContext),
+    // falling back seamlessly to imported `env.*` globals for legacy/upstream `.cwasm`.
+    let resolved_regs =
+        resolve_register_globals(store.as_context_mut(), &instance, regs, init_values)?;
+
     attach_imports(store.as_context_mut(), &table, &host.imports)?;
 
     let run = instance
@@ -623,6 +640,7 @@ fn create_thread_execution(
 
     {
         let data = store.data_mut();
+        data.regs = Some(resolved_regs);
         data.fpu_control = fpu_control;
         data.run_at = Some(run_at.clone());
     }
@@ -1135,17 +1153,17 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
             }
             "EnterCriticalSection" => {
                 let acquired = unsafe {
-                    host.core_mut()
-                        .kernel
-                        .try_enter_critical_section_fast(tid, args[0])
+                    let core = host.core_mut();
+                    core.kernel
+                        .try_enter_critical_section_fast(&mut core.process, tid, args[0])
                 };
-                if acquired { Some(1) } else { None }
+                if acquired { Some(0) } else { None }
             }
             "LeaveCriticalSection" => {
                 let released = unsafe {
-                    host.core_mut()
-                        .kernel
-                        .try_leave_critical_section_fast(tid, args[0])
+                    let core = host.core_mut();
+                    core.kernel
+                        .try_leave_critical_section_fast(&mut core.process, tid, args[0])
                 };
                 if released { Some(0) } else { None }
             }
@@ -1497,7 +1515,15 @@ fn finish_call(
         if api.dll == "ddraw.dll" && host.mailbox.should_accept_frame() {
             let dd_t0 = host.profiler.is_enabled().then(Instant::now);
             if let Some(frame) = core.kernel.take_packed_frame() {
-                host.mailbox.publish(frame);
+                let live_cam = (|| -> Option<(i32, i32)> {
+                    let mut buf = [0u8; 8];
+                    core.process.read(crate::kernels::GLOBAL_CAM_X, &mut buf).ok()?;
+                    let cx = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let cy = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    Some((cx, cy))
+                })();
+                let cam_meta = host.smooth_pan.on_guest_frame_published(live_cam);
+                host.mailbox.publish(frame, cam_meta);
                 if host.loader_finished.load(Ordering::Acquire) {
                     host.post_loader_frames.fetch_add(1, Ordering::Release);
                 }
@@ -1626,6 +1652,7 @@ fn finish_call(
                     let _ = core.storage.flush_files(&mut core.kernel);
                     let _ = core.storage.flush_registry(&mut core.kernel);
                     let _ = core.kernel.sync_graphics_surfaces(&core.process);
+                    core.kernel.sync_cs_from_guest(&core.process);
                     let mono_ms = host.monotonic_ms_locked();
                     match save_warm_snapshot(
                         &cfg.path,
@@ -1633,6 +1660,7 @@ fn finish_call(
                         &cfg.lang,
                         host.metadata.entry,
                         host.metadata.func_count,
+                        cfg.blocks_crc32,
                         mono_ms,
                         threads,
                         host.cursor.export_snapshot(),

@@ -54,6 +54,17 @@ pub(super) enum Kernel {
     PtrArrayFind18,
     VecContainsU32,
     IsoSpriteZBlitWhole,
+    Pass0DrawSkip,
+    HouseViewerSmoothPan,
+    Spr2DecodeRow,
+    IsoWallFlagsRot,
+    IsoProjectScreenYZ,
+    IsoTileToScreen,
+    IsoSubtileToScreen,
+    Aabb8CornerProject,
+    IsoProjectToDrawCtx,
+    IsoPosSetupAndProject,
+    IsoFloorLightLookup,
 }
 
 mod compositor;
@@ -139,7 +150,18 @@ impl Kernel {
             | Self::HashFind32
             | Self::PtrArrayFind18
             | Self::VecContainsU32
-            | Self::IsoSpriteZBlitWhole => None,
+            | Self::IsoSpriteZBlitWhole
+            | Self::Pass0DrawSkip
+            | Self::HouseViewerSmoothPan
+            | Self::Spr2DecodeRow
+            | Self::IsoWallFlagsRot
+            | Self::IsoProjectScreenYZ
+            | Self::IsoTileToScreen
+            | Self::IsoSubtileToScreen
+            | Self::Aabb8CornerProject
+            | Self::IsoProjectToDrawCtx
+            | Self::IsoPosSetupAndProject
+            | Self::IsoFloorLightLookup => None,
         }
     }
 
@@ -429,6 +451,59 @@ impl Kernel {
                 0x4bc7f7 => Some(emit_whole_func_call(29)),
                 _ => None,
             },
+            Self::Pass0DrawSkip => match address {
+                // Skip the redundant Pass 0 tile/roof traversal (`0x4ad3ba..0x4ad595`)
+                // when `DrawContext.flags[0]` has neither color nor Z enabled (`(flags & 7) == 0`),
+                // jumping straight to post-loop unlock `0x4ad59c`.
+                0x4ad3ba => Some(emit_block_jump_call(30, *context.id.get(&0x4ad59c)?)),
+                _ => None,
+            },
+            Self::HouseViewerSmoothPan => match address {
+                // Hook `HouseViewer::Draw` right at `0x4a8d7c` (when arrow-key smooth scroll
+                // is idle) to track live Lot camera telemetry and feed clamped 4-px-aligned
+                // direct-deltas directly into `0x4a8d72` (`push eax; mov ecx, esi; call 0x4a83dc`).
+                0x4a8d7c => Some(emit_block_jump_call(31, *context.id.get(&0x4a8d72)?)),
+                _ => None,
+            },
+            Self::Spr2DecodeRow => match address {
+                0x4ba5c5 => Some(emit_whole_func_call(32)),
+                _ => None,
+            },
+            Self::IsoWallFlagsRot => match address {
+                0x4aef32 => Some(emit_whole_func_call(33)),
+                _ => None,
+            },
+            Self::IsoProjectScreenYZ => match address {
+                0x4c9e4d => Some(emit_whole_func_call(34)),
+                _ => None,
+            },
+            Self::IsoTileToScreen => match address {
+                0x4a9e60 => Some(emit_whole_func_call(35)),
+                _ => None,
+            },
+            Self::IsoSubtileToScreen => match address {
+                0x4a9fd7 => Some(emit_whole_func_call(36)),
+                _ => None,
+            },
+            Self::Aabb8CornerProject => match address {
+                // Segment starts right after `call 0x59a42e` (`0x59a2f5`) and jumps to
+                // `0x59a3a4` (right after `call 0x5c74c0`), fusing 8-corner expansion +
+                // PACODE 3x3 matrix/translation transform + AABB reduction into 1 native call.
+                0x59a2f5 => Some(emit_block_jump_call(37, *context.id.get(&0x59a3a4)?)),
+                _ => None,
+            },
+            Self::IsoProjectToDrawCtx => match address {
+                0x4b99c2 => Some(emit_whole_func_call(38)),
+                _ => None,
+            },
+            Self::IsoPosSetupAndProject => match address {
+                0x4b97eb => Some(emit_whole_func_call(39)),
+                _ => None,
+            },
+            Self::IsoFloorLightLookup => match address {
+                0x46755a => Some(emit_whole_func_call(40)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -485,6 +560,17 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x410285 => (38, 0xa2ee7b8966e3c176u64, Kernel::VecContainsU32),
         0x4bbca9 => (719, 0x686c0c243a24ede8u64, Kernel::IsoSpriteZBlitWhole),
         0x4bc7f7 => (1056, 0x629cd60d6a98d774u64, Kernel::IsoSpriteZBlitWhole),
+        0x4ad0c7 => (1492, 0x68c3f5e8eddad9aeu64, Kernel::Pass0DrawSkip),
+        0x4a8b45 => (2336, 0x326022d29d03d24du64, Kernel::HouseViewerSmoothPan),
+        0x4ba5c5 => (342, 0x767bc13b1378d87fu64, Kernel::Spr2DecodeRow),
+        0x4aef32 => (159, 0x862f34e041847eb5u64, Kernel::IsoWallFlagsRot),
+        0x4c9e4d => (333, 0xcac81e1682bc5b42u64, Kernel::IsoProjectScreenYZ),
+        0x4a9e60 => (375, 0x02149804731240cau64, Kernel::IsoTileToScreen),
+        0x4a9fd7 => (482, 0xce0cb91c785694afu64, Kernel::IsoSubtileToScreen),
+        0x59a1ce => (608, 0xb81ea063f8bd511au64, Kernel::Aabb8CornerProject),
+        0x4b99c2 => (423, 0x28e814bd858bab7fu64, Kernel::IsoProjectToDrawCtx),
+        0x4b97eb => (88, 0x85433a65eb47df71u64, Kernel::IsoPosSetupAndProject),
+        0x46755a => (526, 0xdf9626d6e74c200au64, Kernel::IsoFloorLightLookup),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;

@@ -20,6 +20,7 @@ mod linker;
 mod profiler;
 mod scheduler;
 mod sdl2_ffi;
+mod smooth_pan;
 mod snapshot;
 mod splash;
 mod thai_font;
@@ -37,7 +38,8 @@ use crate::linker::{
 use crate::profiler::BootProfiler;
 use crate::scheduler::{run_main_thread, run_resumed_main_thread, SharedHost, SnapshotConfig};
 use crate::sdl2_ffi::{SdlLib, SDL_INIT_AUDIO, SDL_INIT_EVENTS, SDL_INIT_JOYSTICK, SDL_INIT_VIDEO};
-use crate::snapshot::{try_load_warm_snapshot, ResumeMap};
+use crate::smooth_pan::{PanLodMode, PanMode, SmoothPanState};
+use crate::snapshot::{file_crc32, try_load_warm_snapshot, ResumeMap};
 use anyhow::{Context, Result};
 use clap::Parser;
 use sims_runtime::kernel::Kernel;
@@ -158,6 +160,26 @@ struct Args {
     /// Show a lightweight GPU-composited Guest FPS counter badge in the top-right corner.
     #[arg(long, default_value_t = false)]
     show_fps: bool,
+
+    /// Right Stick camera pan mode: `smooth` (Analog Direct-Delta + 60 FPS GPU Smooth Pan) or `classic` (arrow keys).
+    #[arg(long, default_value = "smooth")]
+    pan_mode: String,
+
+    /// Max Analog Smooth Pan speed in guest pixels/sec (`120..800`, default `320`).
+    #[arg(long, default_value_t = 320.0)]
+    pan_speed: f32,
+
+    /// Disable 60 FPS Dual-Layer GPU Smooth Pan (keeps Direct-Delta CPU panning in `smooth` mode).
+    #[arg(long, default_value_t = false)]
+    no_gpu_smooth_pan: bool,
+
+    /// Disable redundant Pass 0 draw-loop skip (`op = 30`, for A/B diagnostics).
+    #[arg(long, default_value_t = false)]
+    no_pass0_skip: bool,
+
+    /// Dynamic Pan LOD mode: `auto` (defer GC / skip transient ground shadows only during >50 ms Lot pan spikes) or `off`.
+    #[arg(long, default_value = "auto")]
+    pan_lod: String,
 }
 
 fn load_guest_module(engine: &Engine, path: &Path) -> Result<Module> {
@@ -300,6 +322,27 @@ fn main() -> Result<()> {
 
     let profiler = BootProfiler::new(args.profile_boot);
     kernels::set_kernel_profiling(args.profile_boot);
+    kernels::set_pass0_skip_enabled(!args.no_pass0_skip);
+    let pan_mode = PanMode::parse(&args.pan_mode);
+    let pan_lod_mode = PanLodMode::parse(&args.pan_lod);
+    let smooth_pan = SmoothPanState::new_with_lod(
+        pan_mode,
+        args.pan_speed,
+        !args.no_gpu_smooth_pan,
+        pan_lod_mode,
+    );
+    println!(
+        "[pan] mode={} speed={:.0} px/s gpu_smooth_pan={} pass0_skip={} pan_lod={}",
+        pan_mode.as_str(),
+        args.pan_speed.clamp(120.0, 800.0),
+        if !args.no_gpu_smooth_pan && pan_mode == PanMode::Smooth {
+            "on"
+        } else {
+            "off"
+        },
+        if !args.no_pass0_skip { "on" } else { "off" },
+        pan_lod_mode.as_str()
+    );
     let t_fs = Instant::now();
     let idx_stats = mount_game_dir(&mut kernel, &args.game_dir, &args.save_dir, Arc::clone(&profiler))?;
     println!(
@@ -352,20 +395,26 @@ fn main() -> Result<()> {
     let cursor_state = CursorState::load_from_game_dir(&args.game_dir);
 
     // 5b. Attempt warm-start snapshot restore if `--snapshot` is enabled and valid.
+    let blocks_path = args.blocks.clone().unwrap_or_else(|| {
+        args.metadata
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("sims_guest.blocks.bin")
+    });
+    let blocks_crc32 = if blocks_path.is_file() {
+        file_crc32(&blocks_path)
+    } else {
+        0
+    };
     let snapshot_cfg = args.snapshot.as_ref().map(|p| SnapshotConfig {
         path: p.clone(),
         save_dir: args.save_dir.clone(),
         lang: args.lang.clone(),
+        blocks_crc32,
     });
     let mut restored_run: Option<(Arc<ResumeMap>, Vec<crate::snapshot::ThreadSnapshot>)> = None;
     let mut mono_offset_ms = 0.0f64;
     if let Some(snap_path) = &args.snapshot {
-        let blocks_path = args.blocks.clone().unwrap_or_else(|| {
-            args.metadata
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("sims_guest.blocks.bin")
-        });
         if blocks_path.is_file() {
             match try_load_warm_snapshot(
                 snap_path,
@@ -373,6 +422,7 @@ fn main() -> Result<()> {
                 &args.lang,
                 metadata.entry,
                 metadata.func_count,
+                blocks_crc32,
                 &shared_mem,
                 &mut process,
                 &mut kernel,
@@ -397,6 +447,10 @@ fn main() -> Result<()> {
     }
     let already_restored = restored_run.is_some();
     kernel.set_lazy_unlock(true);
+    kernel.set_cs_mirror(true);
+    if already_restored {
+        kernel.sync_cs_to_guest(&mut process);
+    }
 
     // 6. Initialize display/audio mode (headless vs SDL2 KMSDRM/GLES2 + Audio).
     let headless_mode = args.headless_out.is_some();
@@ -439,6 +493,7 @@ fn main() -> Result<()> {
             args.cursor_speed,
             &args.swap_ab,
             args.controls_cfg.as_deref(),
+            Arc::clone(&smooth_pan),
         )
     });
 
@@ -482,6 +537,7 @@ fn main() -> Result<()> {
         Arc::clone(&mailbox),
         Arc::clone(&input_queue),
         Arc::clone(&cursor_state),
+        Arc::clone(&smooth_pan),
         audio_ring_opt,
         Arc::clone(&profiler),
         snapshot_cfg,
@@ -561,6 +617,7 @@ fn main() -> Result<()> {
             };
             if let Some(frame) = frame_opt {
                 input_state.set_guest_size(frame.width, frame.height);
+                smooth_pan.on_display_frame_received(frame.cam);
                 if let Some(old) = last_frame.replace(frame) {
                     mailbox.recycle(old);
                 }
@@ -585,7 +642,8 @@ fn main() -> Result<()> {
                     game_y: cy,
                     scale: args.cursor_scale,
                 });
-                disp.present(frame, input_state.uv_rect(), cursor_overlay);
+                let gpu_pan = smooth_pan.gpu_pan_params(frame.cam);
+                disp.present(frame, input_state.uv_rect(), gpu_pan, cursor_overlay);
                 // Guard against non-vsync drivers spinning above 60 Hz.
                 let elapsed = present_t0.elapsed();
                 if elapsed < Duration::from_millis(4) {
@@ -612,6 +670,18 @@ fn main() -> Result<()> {
 
     host.shutdown_and_flush();
     profiler.print_report();
+    if args.profile_boot {
+        let lod = smooth_pan.lod_stats();
+        println!(
+            "  DynamicPanLOD (mode={}): activations={}, deactivations={}, shadow_skips={}, gc_defers={}, invalidates={}",
+            pan_lod_mode.as_str(),
+            lod.activations,
+            lod.deactivations,
+            lod.shadow_skips,
+            lod.gc_defers,
+            lod.invalidates
+        );
+    }
     let guest_res = guest_thread
         .join()
         .map_err(|_| anyhow::anyhow!("guest main thread panicked"))?;
@@ -933,5 +1003,2460 @@ mod promote_native_exec_tests {
         let out3 = run_both_and_assert_equal(&c3, Some(0), true, true, regs3, &init_mem);
         assert!(!out3.trapped);
         assert_eq!(out3.regs[0], 22);
+    }
+
+    #[test]
+    fn idx_of_cached_wasmtime_exact_and_collision_safe() {
+        use crate::linker::{API_BASE, IDX_CACHE_ADDR, REGISTER_NAMES, TRAMPOLINE_CAPACITY};
+        use wasmtime::{
+            Engine, Func, Global, GlobalType, Linker, Memory, MemoryType, Module, Mutability, Ref,
+            RefType, Store, Table, TableType, Val, ValType,
+        };
+
+        // Choose addresses spanning Sims.exe (including 1-byte-aligned entries and two
+        // deliberate hash collisions under `(va ^ (va >> 11)) & 2047`) plus a DLL @ 0x10000000.
+        // Note: `0x401000` and `0x401801` both hash to `(0x401000 ^ 0x802) & 2047 = 2`
+        //       and `(0x401801 ^ 0x803) & 2047 = 2`!
+        let f_entry = 0x0040_1000u32;
+        let f_unaligned = 0x0040_1003u32;
+        let f_collide = 0x0040_1801u32;
+        let f_dll = 0x1000_1005u32;
+        let ret_insn: &[u8] = &[0xc3];
+
+        let (wasm, func_addrs, table_addr, tramp_base) = sims_compiler::compile_native_test_module(
+            &[
+                (f_entry, ret_insn),
+                (f_unaligned, ret_insn),
+                (f_collide, ret_insn),
+            ],
+            f_entry,
+            &[f_unaligned, f_collide, f_dll],
+            &[],
+            Some((0x1000_0000, &[], &[(f_dll, ret_insn)])),
+        )
+        .expect("compile_native_test_module");
+
+        assert_eq!(func_addrs, vec![f_entry, f_unaligned, f_collide, f_dll]);
+
+        let engine = Engine::default();
+        let module = Module::new(&engine, &wasm).expect("Module::new");
+        let mut store = Store::new(&engine, ());
+        let memory = Memory::new(&mut store, MemoryType::new(256, Some(65536)).unwrap()).unwrap();
+        let table = Table::new(
+            &mut store,
+            TableType::new(RefType::FUNCREF, tramp_base + TRAMPOLINE_CAPACITY, None).unwrap(),
+            Ref::Func(None),
+        )
+        .unwrap();
+
+        // Populate guest function table at `table_addr` (`0xa00000`).
+        for (i, &va) in func_addrs.iter().enumerate() {
+            memory
+                .write(&mut store, (table_addr + (i as u32) * 4) as usize, &va.to_le_bytes())
+                .unwrap();
+        }
+
+        let mut linker = Linker::new(&engine);
+        linker.define(&store, "env", "memory", memory).unwrap();
+        linker.define(&store, "env", "table", table).unwrap();
+        for name in REGISTER_NAMES {
+            let g = Global::new(
+                &mut store,
+                GlobalType::new(ValType::I32, Mutability::Var),
+                Val::I32(0),
+            )
+            .unwrap();
+            linker.define(&store, "env", name, g).unwrap();
+        }
+        let dispatch_fn = Func::wrap(&mut store, |_slot: i32| {});
+        let trace_fn = Func::wrap(&mut store, |_va: i32| {});
+        let nk_fn = Func::wrap(&mut store, |_op: i32, _a0: i32, _a1: i32, _a2: i32| -> i32 { 0 });
+        linker.define(&store, "env", "dispatch", dispatch_fn).unwrap();
+        linker.define(&store, "env", "blockTrace", trace_fn).unwrap();
+        linker.define(&store, "env", "nativeKernel", nk_fn).unwrap();
+
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        let idx_of = inst.get_typed_func::<i32, i32>(&mut store, "idxOf").unwrap();
+
+        // 1. Address 0 returns trap slot 0 before any population.
+        assert_eq!(idx_of.call(&mut store, 0).unwrap(), 0);
+        // 2. Unknown addresses below, between, and above functions return 0 without polluting cache.
+        assert_eq!(idx_of.call(&mut store, 0x1000).unwrap(), 0);
+        assert_eq!(idx_of.call(&mut store, 0x0040_1001).unwrap(), 0);
+        assert_eq!(idx_of.call(&mut store, 0x7fff_0000).unwrap(), 0);
+
+        // 3. API identity range bypasses cache and computes exact slot.
+        let api_slot = idx_of.call(&mut store, (API_BASE + 12) as i32).unwrap();
+        assert_eq!(api_slot, func_addrs.len() as i32 + 1 + 3);
+
+        // 4. First lookup misses binary search and populates L1D cache; second lookup hits cache.
+        for (i, &va) in func_addrs.iter().enumerate() {
+            let expected = i as i32 + 1;
+            assert_eq!(idx_of.call(&mut store, va as i32).unwrap(), expected);
+            let slot = ((va ^ (va >> 11)) & 2047) * 8;
+            let mut raw = [0u8; 8];
+            memory.read(&store, (IDX_CACHE_ADDR + slot) as usize, &mut raw).unwrap();
+            let tag = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let cached_idx = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+            assert_eq!(tag, va);
+            assert_eq!(cached_idx, expected as u32);
+            // Second call hits cache directly.
+            assert_eq!(idx_of.call(&mut store, va as i32).unwrap(), expected);
+        }
+
+        // 5. Deliberate hash collision alternates cleanly between `f_entry` (1) and `f_collide` (3).
+        assert_eq!(
+            ((f_entry ^ (f_entry >> 11)) & 2047),
+            ((f_collide ^ (f_collide >> 11)) & 2047)
+        );
+        for _ in 0..4 {
+            assert_eq!(idx_of.call(&mut store, f_entry as i32).unwrap(), 1);
+            assert_eq!(idx_of.call(&mut store, f_collide as i32).unwrap(), 3);
+        }
+        // 6. `0` still returns 0 even after cache slots are populated.
+        assert_eq!(idx_of.call(&mut store, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn inline_wasm_iat_shims_wasmtime_exact_semantics() {
+        use crate::linker::{REGISTER_NAMES, TRAMPOLINE_CAPACITY};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+        use wasmtime::{
+            Caller, Engine, Func, Global, GlobalType, Linker, Memory, MemoryType, Module,
+            Mutability, Ref, RefType, Store, Table, TableType, Val, ValType,
+        };
+
+        const CS_MAGIC: u32 = 0x4353_4d31;
+        const TEB_ADDR: u32 = 0x0002_0000;
+        const STACK_INIT: u32 = 0x0003_0000;
+
+        let apis: &[(&str, &str)] = &[
+            ("user32.dll", "OffsetRect"),
+            ("user32.dll", "InflateRect"),
+            ("user32.dll", "SetRect"),
+            ("user32.dll", "SetRectEmpty"),
+            ("user32.dll", "CopyRect"),
+            ("user32.dll", "IntersectRect"),
+            ("user32.dll", "UnionRect"),
+            ("user32.dll", "IsRectEmpty"),
+            ("user32.dll", "PtInRect"),
+            ("kernel32.dll", "InterlockedIncrement"),
+            ("kernel32.dll", "InterlockedDecrement"),
+            ("kernel32.dll", "InterlockedExchange"),
+            ("kernel32.dll", "InterlockedExchangeAdd"),
+            ("kernel32.dll", "InterlockedCompareExchange"),
+            ("kernel32.dll", "EnterCriticalSection"),
+            ("kernel32.dll", "LeaveCriticalSection"),
+        ];
+
+        // Build `PUSH EAX; CALL [iat_va]; RET` (`50 FF 15 <iat_va> C3`) for 1-arg CALL testing
+        // AND tail-jump `JMP [iat_va]` (`FF 25 <iat_va>`) for every API.
+        let iat_base = 0x0040_2000u32;
+        let imports: Vec<(&str, &str, u32)> = apis
+            .iter()
+            .enumerate()
+            .map(|(i, &(dll, name))| (dll, name, iat_base + (i as u32) * 4))
+            .collect();
+
+        let mut code_storage: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut roots: Vec<u32> = Vec::new();
+        for (i, &(_, _, iat_va)) in imports.iter().enumerate() {
+            let call_fn = 0x0040_1000 + (i as u32) * 16;
+            let mut bytes = vec![0x50, 0xff, 0x15];
+            bytes.extend(iat_va.to_le_bytes());
+            bytes.push(0xc3);
+            code_storage.push((call_fn, bytes));
+            roots.push(call_fn);
+
+            let jmp_fn = 0x0040_1200 + (i as u32) * 16;
+            let mut jbytes = vec![0xff, 0x25];
+            jbytes.extend(iat_va.to_le_bytes());
+            code_storage.push((jmp_fn, jbytes));
+            roots.push(jmp_fn);
+        }
+        let code_writes: Vec<(u32, &[u8])> =
+            code_storage.iter().map(|(va, b)| (*va, b.as_slice())).collect();
+
+        // Also include a relocated DLL @ 0x1000_0000 importing `EnterCriticalSection` to prove
+        // DLL inline shims AND their fallback table slots (`global_import_idx + func_count + 1`) work.
+        let dll_base = 0x1000_0000u32;
+        let dll_iat = dll_base + 0x2000;
+        let dll_fn = dll_base + 0x1000;
+        let mut dll_jbytes = vec![0xff, 0x25];
+        dll_jbytes.extend(dll_iat.to_le_bytes());
+        roots.push(dll_fn);
+        let dll_imports: &[(&str, &str, u32)] = &[("kernel32.dll", "EnterCriticalSection", dll_iat)];
+        let dll_writes: &[(u32, &[u8])] = &[(dll_fn, dll_jbytes.as_slice())];
+
+        let (wasm, func_addrs, table_addr, tramp_base) = sims_compiler::compile_native_test_module(
+            &code_writes,
+            roots[0],
+            &roots[1..],
+            &imports,
+            Some((dll_base, dll_imports, dll_writes)),
+        )
+        .expect("compile inline shim module");
+
+        struct SpyState {
+            fallback_hits: Arc<AtomicU32>,
+            last_fallback_slot: Arc<AtomicU32>,
+            regs: Option<[Global; 16]>,
+            memory: Option<Memory>,
+        }
+
+        let fb_hits = Arc::new(AtomicU32::new(0));
+        let fb_slot = Arc::new(AtomicU32::new(u32::MAX));
+        let engine = Engine::default();
+        let module = Module::new(&engine, &wasm).unwrap();
+        let mut store = Store::new(
+            &engine,
+            SpyState {
+                fallback_hits: Arc::clone(&fb_hits),
+                last_fallback_slot: Arc::clone(&fb_slot),
+                regs: None,
+                memory: None,
+            },
+        );
+        let memory = Memory::new(&mut store, MemoryType::new(256, Some(65536)).unwrap()).unwrap();
+        let table = Table::new(
+            &mut store,
+            TableType::new(RefType::FUNCREF, tramp_base + TRAMPOLINE_CAPACITY, None).unwrap(),
+            Ref::Func(None),
+        )
+        .unwrap();
+
+        for (i, &va) in func_addrs.iter().enumerate() {
+            memory
+                .write(&mut store, (table_addr + (i as u32) * 4) as usize, &va.to_le_bytes())
+                .unwrap();
+        }
+        // Write TEB tid = 1 at [TEB_ADDR + 0x24].
+        memory
+            .write(&mut store, (TEB_ADDR + 0x24) as usize, &1u32.to_le_bytes())
+            .unwrap();
+
+        let mut regs_vec = Vec::new();
+        for name in REGISTER_NAMES {
+            let init = if name == "teb_base" { TEB_ADDR as i32 } else { 0 };
+            regs_vec.push(
+                Global::new(
+                    &mut store,
+                    GlobalType::new(ValType::I32, Mutability::Var),
+                    Val::I32(init),
+                )
+                .unwrap(),
+            );
+        }
+        let regs: [Global; 16] = regs_vec.try_into().unwrap();
+        store.data_mut().regs = Some(regs);
+        store.data_mut().memory = Some(memory);
+
+        let mut linker = Linker::<SpyState>::new(&engine);
+        linker.define(&store, "env", "memory", memory).unwrap();
+        linker.define(&store, "env", "table", table).unwrap();
+        for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+            linker.define(&store, "env", name, regs[i]).unwrap();
+        }
+        // Fallback trampoline spy: records hit, simulates stdcall return (`EAX = 0x55AA`, pops 1 arg).
+        let dispatch_fn = Func::wrap(&mut store, |mut caller: Caller<'_, SpyState>, slot: i32| {
+            caller.data().fallback_hits.fetch_add(1, Ordering::Relaxed);
+            caller.data().last_fallback_slot.store(slot as u32, Ordering::Relaxed);
+            let regs = caller.data().regs.unwrap();
+            let mem = caller.data().memory.unwrap();
+            let esp = match regs[4].get(&mut caller) {
+                Val::I32(v) => v as u32,
+                _ => 0,
+            };
+            let mut rb = [0u8; 4];
+            mem.read(&caller, esp as usize, &mut rb).unwrap();
+            let ret_addr = u32::from_le_bytes(rb);
+            regs[0].set(&mut caller, Val::I32(0x55aa)).unwrap();
+            regs[14].set(&mut caller, Val::I32(ret_addr as i32)).unwrap();
+            regs[4].set(&mut caller, Val::I32((esp + 8) as i32)).unwrap();
+        });
+        let trace_fn = Func::wrap(&mut store, |_va: i32| {});
+        let nk_fn = Func::wrap(&mut store, |_op: i32, _a0: i32, _a1: i32, _a2: i32| -> i32 { 0 });
+        linker.define(&store, "env", "dispatch", dispatch_fn).unwrap();
+        linker.define(&store, "env", "blockTrace", trace_fn).unwrap();
+        linker.define(&store, "env", "nativeKernel", nk_fn).unwrap();
+
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        let mut init_vals = [0i32; 16];
+        init_vals[15] = TEB_ADDR as i32;
+        let regs = crate::linker::resolve_register_globals(
+            wasmtime::AsContextMut::as_context_mut(&mut store),
+            &inst,
+            regs,
+            init_vals,
+        )
+        .unwrap();
+        store.data_mut().regs = Some(regs);
+        // Wire static import table slots `func_count + 1 + i` -> `tramp_base + 16 + i`
+        // (covers both main EXE imports and the relocated DLL import).
+        let total_imports = apis.len() as u32 + dll_imports.len() as u32;
+        for i in 0..total_imports {
+            let f = table.get(&mut store, u64::from(tramp_base + 16 + i)).unwrap();
+            table
+                .set(&mut store, u64::from(func_addrs.len() as u32 + 1 + i), f)
+                .unwrap();
+        }
+        let run_at = inst.get_typed_func::<i32, ()>(&mut store, "runAt").unwrap();
+
+        // Helper: invoke either the `CALL [iat]; RET` wrapper or the tail-`JMP [iat]` thunk.
+        let invoke = |store: &mut Store<SpyState>, fn_va: u32, args: &[u32]| -> (u32, u32) {
+            let sp = STACK_INIT - ((args.len() as u32 + 1) * 4);
+            memory.write(&mut *store, sp as usize, &0x1234_5678u32.to_le_bytes()).unwrap();
+            for (i, &a) in args.iter().enumerate() {
+                memory
+                    .write(&mut *store, (sp + 4 + (i as u32) * 4) as usize, &a.to_le_bytes())
+                    .unwrap();
+            }
+            regs[0].set(&mut *store, Val::I32(-1)).unwrap();
+            regs[4].set(&mut *store, Val::I32(sp as i32)).unwrap();
+            regs[13].set(&mut *store, Val::I32(0)).unwrap();
+            regs[14].set(&mut *store, Val::I32(0)).unwrap();
+            run_at.call(&mut *store, fn_va as i32).unwrap();
+            let eax = match regs[0].get(&mut *store) {
+                Val::I32(v) => v as u32,
+                _ => 0,
+            };
+            let new_esp = match regs[4].get(&mut *store) {
+                Val::I32(v) => v as u32,
+                _ => 0,
+            };
+            let act_ret = match regs[14].get(&mut *store) {
+                Val::I32(v) => v as u32,
+                _ => 0,
+            };
+            assert_eq!(act_ret, 0x1234_5678, "ACTUAL_RETURN mismatch for {fn_va:#x}");
+            (eax, new_esp - sp)
+        };
+
+        let read_rect = |store: &Store<SpyState>, addr: u32| -> [i32; 4] {
+            let mut b = [0u8; 16];
+            memory.read(store, addr as usize, &mut b).unwrap();
+            [
+                i32::from_le_bytes(b[0..4].try_into().unwrap()),
+                i32::from_le_bytes(b[4..8].try_into().unwrap()),
+                i32::from_le_bytes(b[8..12].try_into().unwrap()),
+                i32::from_le_bytes(b[12..16].try_into().unwrap()),
+            ]
+        };
+
+        let r1 = 0x0004_0000u32;
+        let r2 = 0x0004_0020u32;
+        let r3 = 0x0004_0040u32;
+        // 0:OffsetRect, 1:InflateRect, 2:SetRect, 3:SetRectEmpty, 4:CopyRect,
+        // 5:IntersectRect, 6:UnionRect, 7:IsRectEmpty, 8:PtInRect,
+        // 9:Inc, 10:Dec, 11:Xchg, 12:Xadd, 13:CmpXchg, 14:EnterCS, 15:LeaveCS
+        let call_va = |i: u32| 0x0040_1000 + i * 16;
+        let jmp_va = |i: u32| 0x0040_1200 + i * 16;
+
+        // SetRect (tail-JMP and CALL both pop 24 bytes for CALL-wrapper: wrapper pops 4 extra via RET!)
+        // Note: `CALL [iat]; RET`: stdcall callee pops `4 + arity*4` (including its fake ret),
+        // then wrapper `RET` pops `4`, so total delta = `4 + arity*4` for JMP, `4 + arity*4`?
+        // Wait: in `CALL [iat]; RET`, wrapper doesn't clean caller args; stdcall `JMP [iat]` cleans
+        // caller return + args (`4 + arity*4`). Test `jmp_va` directly for exact stdcall stack pop!
+        assert_eq!(invoke(&mut store, jmp_va(2), &[r1, (-10i32) as u32, 20, 30, 50]), (1, 24));
+        assert_eq!(read_rect(&store, r1), [-10, 20, 30, 50]);
+        assert_eq!(invoke(&mut store, jmp_va(2), &[0, 1, 2, 3, 4]), (0, 24));
+
+        // OffsetRect
+        assert_eq!(invoke(&mut store, jmp_va(0), &[r1, 5, (-10i32) as u32]), (1, 16));
+        assert_eq!(read_rect(&store, r1), [-5, 10, 35, 40]);
+        assert_eq!(invoke(&mut store, jmp_va(0), &[0, 5, 5]), (0, 16));
+
+        // InflateRect
+        assert_eq!(invoke(&mut store, jmp_va(1), &[r1, 5, 10]), (1, 16));
+        assert_eq!(read_rect(&store, r1), [-10, 0, 40, 50]);
+
+        // CopyRect (including NULL)
+        assert_eq!(invoke(&mut store, jmp_va(4), &[r2, r1]), (1, 12));
+        assert_eq!(read_rect(&store, r2), [-10, 0, 40, 50]);
+        assert_eq!(invoke(&mut store, jmp_va(4), &[r2, 0]), (0, 12));
+
+        // PtInRect (boundary inclusive left/top, exclusive right/bottom)
+        assert_eq!(invoke(&mut store, jmp_va(8), &[r1, (-10i32) as u32, 0]), (1, 16));
+        assert_eq!(invoke(&mut store, jmp_va(8), &[r1, 40, 0]), (0, 16));
+        assert_eq!(invoke(&mut store, jmp_va(8), &[r1, 10, 50]), (0, 16));
+        assert_eq!(invoke(&mut store, jmp_va(8), &[0, 0, 0]), (0, 16));
+
+        // IsRectEmpty (NULL -> 1, non-empty -> 0, inverted -> 1)
+        assert_eq!(invoke(&mut store, jmp_va(7), &[0]), (1, 8));
+        assert_eq!(invoke(&mut store, jmp_va(7), &[r1]), (0, 8));
+
+        // IntersectRect (overlapping, aliasing dst == s1, and disjoint -> zeroes dst & returns 0)
+        assert_eq!(invoke(&mut store, jmp_va(2), &[r2, 0, 10, 60, 30]), (1, 24));
+        assert_eq!(invoke(&mut store, jmp_va(5), &[r3, r1, r2]), (1, 16));
+        assert_eq!(read_rect(&store, r3), [0, 10, 40, 30]);
+        assert_eq!(invoke(&mut store, jmp_va(5), &[r2, r1, r2]), (1, 16));
+        assert_eq!(read_rect(&store, r2), [0, 10, 40, 30]);
+        assert_eq!(invoke(&mut store, jmp_va(2), &[r2, 100, 100, 200, 200]), (1, 24));
+        assert_eq!(invoke(&mut store, jmp_va(5), &[r3, r1, r2]), (0, 16));
+        assert_eq!(read_rect(&store, r3), [0, 0, 0, 0]);
+        assert_eq!(invoke(&mut store, jmp_va(7), &[r3]), (1, 8));
+
+        // UnionRect (both non-empty, one empty, both empty)
+        assert_eq!(invoke(&mut store, jmp_va(6), &[r3, r1, r2]), (1, 16));
+        assert_eq!(read_rect(&store, r3), [-10, 0, 200, 200]);
+        assert_eq!(invoke(&mut store, jmp_va(3), &[r2]), (1, 8)); // SetRectEmpty(r2)
+        assert_eq!(read_rect(&store, r2), [0, 0, 0, 0]);
+        assert_eq!(invoke(&mut store, jmp_va(6), &[r3, r2, r1]), (1, 16));
+        assert_eq!(read_rect(&store, r3), [-10, 0, 40, 50]);
+        assert_eq!(invoke(&mut store, jmp_va(6), &[r3, r2, r2]), (0, 16));
+        assert_eq!(read_rect(&store, r3), [0, 0, 0, 0]);
+
+        // Interlocked* (0 FFI on aligned addresses)
+        let atom = 0x0004_0100u32;
+        memory.write(&mut store, atom as usize, &10u32.to_le_bytes()).unwrap();
+        assert_eq!(invoke(&mut store, jmp_va(9), &[atom]), (11, 8));
+        assert_eq!(invoke(&mut store, jmp_va(10), &[atom]), (10, 8));
+        assert_eq!(invoke(&mut store, jmp_va(11), &[atom, 42]), (10, 12));
+        assert_eq!(invoke(&mut store, jmp_va(12), &[atom, 8]), (42, 12));
+        // CmpXchg: mismatch leaves 50 unchanged; match replaces with 99.
+        assert_eq!(invoke(&mut store, jmp_va(13), &[atom, 99, 49]), (50, 16));
+        assert_eq!(invoke(&mut store, jmp_va(13), &[atom, 99, 50]), (50, 16));
+        let mut ab = [0u8; 4];
+        memory.read(&store, atom as usize, &mut ab).unwrap();
+        assert_eq!(u32::from_le_bytes(ab), 99);
+
+        // CriticalSection 0-FFI fast path (uncontended acquire, recursive enter/leave, final release).
+        let cs = 0x0004_0200u32;
+        memory.write(&mut store, cs as usize, &[0u8; 24]).unwrap();
+        memory.write(&mut store, (cs + 12) as usize, &CS_MAGIC.to_le_bytes()).unwrap();
+        assert_eq!(invoke(&mut store, jmp_va(14), &[cs]), (0, 8));
+        assert_eq!(read_rect(&store, cs), [1, 1, 0, CS_MAGIC as i32]);
+        assert_eq!(invoke(&mut store, jmp_va(14), &[cs]), (0, 8));
+        assert_eq!(read_rect(&store, cs), [1, 2, 0, CS_MAGIC as i32]);
+        assert_eq!(invoke(&mut store, jmp_va(15), &[cs]), (0, 8));
+        assert_eq!(read_rect(&store, cs), [1, 1, 0, CS_MAGIC as i32]);
+        assert_eq!(invoke(&mut store, jmp_va(15), &[cs]), (0, 8));
+        assert_eq!(read_rect(&store, cs), [0, 0, 0, CS_MAGIC as i32]);
+
+        // Also test `CALL [iat_va]` path (not just tail `JMP [iat_va]`) via `PUSH EAX; CALL [iat]; RET`:
+        // tests that `ACTUAL_RETURN == fake_ret` check and caller stack balance pass cleanly!
+        let invoke_call1 = |store: &mut Store<SpyState>, fn_va: u32, arg0: u32| -> (u32, u32) {
+            let sp = STACK_INIT - 4;
+            memory.write(&mut *store, sp as usize, &0x1234_5678u32.to_le_bytes()).unwrap();
+            regs[0].set(&mut *store, Val::I32(arg0 as i32)).unwrap(); // EAX = arg0 pushed by `PUSH EAX`
+            regs[4].set(&mut *store, Val::I32(sp as i32)).unwrap();
+            regs[13].set(&mut *store, Val::I32(0)).unwrap();
+            regs[14].set(&mut *store, Val::I32(0)).unwrap();
+            run_at.call(&mut *store, fn_va as i32).unwrap();
+            let eax = match regs[0].get(&mut *store) {
+                Val::I32(v) => v as u32,
+                _ => 0,
+            };
+            let new_esp = match regs[4].get(&mut *store) {
+                Val::I32(v) => v as u32,
+                _ => 0,
+            };
+            (eax, new_esp - sp)
+        };
+        assert_eq!(invoke_call1(&mut store, call_va(9), atom), (100, 4)); // InterlockedIncrement
+        assert_eq!(invoke_call1(&mut store, call_va(14), cs), (0, 4)); // EnterCriticalSection
+        assert_eq!(read_rect(&store, cs), [1, 1, 0, CS_MAGIC as i32]);
+        assert_eq!(invoke_call1(&mut store, call_va(15), cs), (0, 4)); // LeaveCriticalSection
+        assert_eq!(read_rect(&store, cs), [0, 0, 0, CS_MAGIC as i32]);
+
+        // Verify ZERO host FFI calls happened across ALL fast-path tests above!
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 0, "expected 0 FFI hits on fast paths!");
+
+        // Now verify ALL fallback paths hit host trampoline cleanly!
+        // 1. Unaligned InterlockedIncrement -> fallback
+        assert_eq!(invoke(&mut store, jmp_va(9), &[atom + 1]), (0x55aa, 8));
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 1);
+
+        // 2. Contended EnterCriticalSection (owned by tid=2 while current tid=1) -> fallback
+        memory.write(&mut store, cs as usize, &2u32.to_le_bytes()).unwrap();
+        memory.write(&mut store, (cs + 4) as usize, &1u32.to_le_bytes()).unwrap();
+        assert_eq!(invoke(&mut store, jmp_va(14), &[cs]), (0x55aa, 8));
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 2);
+
+        // 3. LeaveCriticalSection by non-owner (owner=2, tid=1) -> fallback
+        assert_eq!(invoke(&mut store, jmp_va(15), &[cs]), (0x55aa, 8));
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 3);
+
+        // 4. LeaveCriticalSection with waiters > 0 at depth == 1 -> fallback (recursive depth=2 stays 0-FFI!)
+        memory.write(&mut store, cs as usize, &1u32.to_le_bytes()).unwrap();
+        memory.write(&mut store, (cs + 4) as usize, &2u32.to_le_bytes()).unwrap();
+        memory.write(&mut store, (cs + 8) as usize, &1u32.to_le_bytes()).unwrap();
+        assert_eq!(invoke(&mut store, jmp_va(15), &[cs]), (0, 8)); // depth 2->1 stays 0-FFI!
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 3);
+        assert_eq!(read_rect(&store, cs), [1, 1, 1, CS_MAGIC as i32]);
+        assert_eq!(invoke(&mut store, jmp_va(15), &[cs]), (0x55aa, 8)); // depth 1 with waiters=1 -> fallback!
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 4);
+
+        // 5. Uninitialized / deleted CS (`magic == 0`) -> fallback
+        memory.write(&mut store, (cs + 12) as usize, &0u32.to_le_bytes()).unwrap();
+        assert_eq!(invoke(&mut store, jmp_va(14), &[cs]), (0x55aa, 8));
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 5);
+
+        // 6. Anomalous CS states (`owner==0 && depth!=0`, `owner==0 && waiters!=0`, `owner==tid && depth==0`)
+        //    must all reject the 0-FFI fast path and fall back to host!
+        memory.write(&mut store, (cs + 12) as usize, &CS_MAGIC.to_le_bytes()).unwrap();
+        memory.write(&mut store, cs as usize, &0u32.to_le_bytes()).unwrap();
+        memory.write(&mut store, (cs + 4) as usize, &1u32.to_le_bytes()).unwrap();
+        memory.write(&mut store, (cs + 8) as usize, &0u32.to_le_bytes()).unwrap();
+        assert_eq!(invoke(&mut store, jmp_va(14), &[cs]), (0x55aa, 8));
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 6);
+
+        memory.write(&mut store, (cs + 4) as usize, &0u32.to_le_bytes()).unwrap();
+        memory.write(&mut store, (cs + 8) as usize, &1u32.to_le_bytes()).unwrap();
+        assert_eq!(invoke(&mut store, jmp_va(14), &[cs]), (0x55aa, 8));
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 7);
+
+        memory.write(&mut store, cs as usize, &1u32.to_le_bytes()).unwrap();
+        memory.write(&mut store, (cs + 4) as usize, &0u32.to_le_bytes()).unwrap();
+        memory.write(&mut store, (cs + 8) as usize, &0u32.to_le_bytes()).unwrap();
+        assert_eq!(invoke(&mut store, jmp_va(14), &[cs]), (0x55aa, 8));
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 8);
+
+        // 7. Null-page low pointer (`0x10 < 0x10000`) must fall back instead of mutating page 0!
+        assert_eq!(invoke(&mut store, jmp_va(9), &[0x10]), (0x55aa, 8));
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 9);
+
+        // 8. Relocated DLL (`0x1000_0000`) EnterCriticalSection runs at 0-FFI when uncontended,
+        //    and routes to its exact host trampoline slot (`16 + apis.len()`) when contended!
+        memory.write(&mut store, cs as usize, &0u32.to_le_bytes()).unwrap();
+        memory.write(&mut store, (cs + 4) as usize, &0u32.to_le_bytes()).unwrap();
+        memory.write(&mut store, (cs + 8) as usize, &0u32.to_le_bytes()).unwrap();
+        assert_eq!(invoke(&mut store, dll_fn, &[cs]), (0, 8));
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 9);
+        assert_eq!(read_rect(&store, cs), [1, 1, 0, CS_MAGIC as i32]);
+
+        memory.write(&mut store, cs as usize, &2u32.to_le_bytes()).unwrap();
+        assert_eq!(invoke(&mut store, dll_fn, &[cs]), (0x55aa, 8));
+        assert_eq!(fb_hits.load(Ordering::Relaxed), 10);
+        assert_eq!(fb_slot.load(Ordering::Relaxed), 16 + apis.len() as u32);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DiffResult {
+        trapped: bool,
+        gprs: [u32; 8],
+        flags: u32,
+        trap_va: u32,
+        actual_return: u32,
+        scratch_mem: Vec<u8>,
+    }
+
+    struct DiffHarness {
+        engine: Engine,
+        plain_mod: Module,
+        opt_mod: Module,
+        plain_wasm: Vec<u8>,
+        opt_wasm: Vec<u8>,
+        plain_meta: (Vec<u32>, u32, u32, Vec<(u32, Vec<u32>)>),
+        opt_meta: (Vec<u32>, u32, u32, Vec<(u32, Vec<u32>)>),
+    }
+
+    impl DiffHarness {
+        fn new(
+            code_writes: &[(u32, &[u8])],
+            entry_va: u32,
+            extra_roots: &[u32],
+            imports: &[(&str, &str, u32)],
+        ) -> Self {
+            let (plain_wasm, pf, pt, ptr, pblks) = sims_compiler::compile_test_module_with_mode(
+                code_writes,
+                entry_va,
+                extra_roots,
+                imports,
+                None,
+                false,
+            )
+            .expect("compile plain module");
+            let (opt_wasm, of, ot, otr, oblks) = sims_compiler::compile_test_module_with_mode(
+                code_writes,
+                entry_va,
+                extra_roots,
+                imports,
+                None,
+                true,
+            )
+            .expect("compile native_mode module");
+            assert_eq!(pf, of, "func_addrs must match between plain and native_mode");
+            assert_eq!(pblks, oblks, "blocks_by_func must match for ResumeMap compatibility");
+            let engine = Engine::default();
+            let plain_mod = Module::new(&engine, &plain_wasm).expect("plain Module::new");
+            let opt_mod = Module::new(&engine, &opt_wasm).expect("opt Module::new");
+            Self {
+                engine,
+                plain_mod,
+                opt_mod,
+                plain_wasm,
+                opt_wasm,
+                plain_meta: (pf, pt, ptr, pblks),
+                opt_meta: (of, ot, otr, oblks),
+            }
+        }
+
+        fn run_one(
+            &self,
+            native: bool,
+            fn_va: u32,
+            resume_next: i32,
+            init_gprs: [u32; 8],
+            init_flags: u32,
+            init_scratch: &[u8],
+            extra_stack: &[u32],
+        ) -> DiffResult {
+            use crate::linker::{resolve_register_globals, REGISTER_NAMES, TRAMPOLINE_CAPACITY};
+            use wasmtime::{
+                AsContextMut, Func, Global, GlobalType, Linker, Memory, MemoryType, Mutability,
+                Ref, RefType, Store, Table, TableType, Val, ValType,
+            };
+
+            const STACK_INIT: u32 = 0x0003_0000;
+            const SCRATCH_ADDR: u32 = 0x0004_0000;
+            const FAKE_RET: u32 = 0x1122_3344;
+
+            let (module, (func_addrs, table_addr, tramp_base, _)) = if native {
+                (&self.opt_mod, &self.opt_meta)
+            } else {
+                (&self.plain_mod, &self.plain_meta)
+            };
+
+            let mut store = Store::new(&self.engine, ());
+            let memory =
+                Memory::new(&mut store, MemoryType::new(256, Some(65536)).unwrap()).unwrap();
+            let table = Table::new(
+                &mut store,
+                TableType::new(RefType::FUNCREF, tramp_base + TRAMPOLINE_CAPACITY, None).unwrap(),
+                Ref::Func(None),
+            )
+            .unwrap();
+            for (i, &va) in func_addrs.iter().enumerate() {
+                memory
+                    .write(&mut store, (table_addr + (i as u32) * 4) as usize, &va.to_le_bytes())
+                    .unwrap();
+            }
+            if !init_scratch.is_empty() {
+                memory
+                    .write(&mut store, SCRATCH_ADDR as usize, init_scratch)
+                    .unwrap();
+            }
+            let sp = STACK_INIT - ((extra_stack.len() as u32 + 1) * 4);
+            memory
+                .write(&mut store, sp as usize, &FAKE_RET.to_le_bytes())
+                .unwrap();
+            for (i, &w) in extra_stack.iter().enumerate() {
+                memory
+                    .write(
+                        &mut store,
+                        (sp + 4 + (i as u32) * 4) as usize,
+                        &w.to_le_bytes(),
+                    )
+                    .unwrap();
+            }
+
+            let mut init_vals = [0i32; 16];
+            for i in 0..8 {
+                init_vals[i] = init_gprs[i] as i32;
+            }
+            init_vals[4] = sp as i32; // ESP
+            init_vals[8] = init_flags as i32;
+            init_vals[9] = 7; // fp_top
+            init_vals[13] = resume_next;
+            init_vals[14] = -1; // ACTUAL_RETURN
+            init_vals[15] = 0x0002_0000; // TEB
+
+            let mut imported_vec = Vec::with_capacity(16);
+            for &v in &init_vals {
+                imported_vec.push(
+                    Global::new(
+                        &mut store,
+                        GlobalType::new(ValType::I32, Mutability::Var),
+                        Val::I32(v),
+                    )
+                    .unwrap(),
+                );
+            }
+            let imported_regs: [Global; 16] = imported_vec.try_into().unwrap();
+
+            let mut linker = Linker::new(&self.engine);
+            linker.define(&store, "env", "memory", memory).unwrap();
+            linker.define(&store, "env", "table", table).unwrap();
+            for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+                linker.define(&store, "env", name, imported_regs[i]).unwrap();
+            }
+            let dispatch_fn = Func::wrap(&mut store, |_slot: i32| {});
+            let trace_fn = Func::wrap(&mut store, |_va: i32| {});
+            let nk_fn =
+                Func::wrap(&mut store, |_op: i32, _a0: i32, _a1: i32, _a2: i32| -> i32 { 0 });
+            linker.define(&store, "env", "dispatch", dispatch_fn).unwrap();
+            linker.define(&store, "env", "blockTrace", trace_fn).unwrap();
+            linker.define(&store, "env", "nativeKernel", nk_fn).unwrap();
+
+            let inst = linker.instantiate(&mut store, module).unwrap();
+            if let Some(trap_fn) = table.get(&mut store, u64::from(*tramp_base)) {
+                table.set(&mut store, 0, trap_fn).unwrap();
+            }
+            let regs = resolve_register_globals(
+                store.as_context_mut(),
+                &inst,
+                imported_regs,
+                init_vals,
+            )
+            .unwrap();
+            let run_at = inst.get_typed_func::<i32, ()>(&mut store, "runAt").unwrap();
+            let trapped = run_at.call(&mut store, fn_va as i32).is_err();
+
+            let mut gprs = [0u32; 8];
+            for (i, slot) in gprs.iter_mut().enumerate() {
+                *slot = regs[i].get(&mut store).unwrap_i32() as u32;
+            }
+            let flags = regs[8].get(&mut store).unwrap_i32() as u32;
+            let trap_va = regs[11].get(&mut store).unwrap_i32() as u32;
+            let actual_return = regs[14].get(&mut store).unwrap_i32() as u32;
+            let mut scratch_mem = vec![0u8; 64];
+            memory
+                .read(&store, SCRATCH_ADDR as usize, &mut scratch_mem)
+                .unwrap();
+
+            DiffResult {
+                trapped,
+                gprs,
+                flags,
+                trap_va,
+                actual_return,
+                scratch_mem,
+            }
+        }
+
+        fn assert_equiv(
+            &self,
+            fn_va: u32,
+            resume_next: i32,
+            init_gprs: [u32; 8],
+            init_flags: u32,
+            init_scratch: &[u8],
+            extra_stack: &[u32],
+            check_pf: bool,
+            label: &str,
+        ) -> DiffResult {
+            let p = self.run_one(
+                false,
+                fn_va,
+                resume_next,
+                init_gprs,
+                init_flags,
+                init_scratch,
+                extra_stack,
+            );
+            let o = self.run_one(
+                true,
+                fn_va,
+                resume_next,
+                init_gprs,
+                init_flags,
+                init_scratch,
+                extra_stack,
+            );
+            assert_eq!(o.trapped, p.trapped, "{label}: trapped mismatch");
+            assert_eq!(o.gprs, p.gprs, "{label}: GPRs mismatch (plain={p:?}, opt={o:?})");
+            assert_eq!(o.scratch_mem, p.scratch_mem, "{label}: scratch memory mismatch");
+            if !p.trapped {
+                assert_eq!(o.actual_return, p.actual_return, "{label}: ACTUAL_RETURN mismatch");
+            }
+            if check_pf {
+                assert_eq!(o.flags, p.flags, "{label}: FLAGS (with PF) mismatch");
+            }
+            o
+        }
+    }
+
+    #[test]
+    fn phase_c1_flags_pf_elision_liveness_and_fusion_differential() {
+        // 0x401000: Entry + C1.1 PF elision + C1.2 shift dead-flag fix (imm & CL)
+        //   shl eax, 2          (C1 E0 02)
+        //   shr ebx, cl         (D3 EB)
+        //   sar edx, 1          (D1 FA)
+        //   add eax, ebx        (01 D8)
+        //   xor eax, edx        (31 D0)
+        //   ret                 (C3)
+        let f_no_pf = 0x0040_1000u32;
+        let code_no_pf: &[u8] = &[
+            0xc1, 0xe0, 0x02, 0xd3, 0xeb, 0xd1, 0xfa, 0x01, 0xd8, 0x31, 0xd0, 0xc3,
+        ];
+
+        // 0x401040: C1.1 PF fallback via JP/JNP
+        //   test eax, 0xff      (A9 FF 00 00 00)
+        //   jp +7               (7A 07)
+        //   mov edx, 1          (BA 01 00 00 00)
+        //   ret                 (C3)
+        //   nop                 (90) -> wait: BA 01 00 00 00 C3 is 6 bytes, so jp +6!
+        let f_jp = 0x0040_1040u32;
+        let code_jp: &[u8] = &[
+            0xa9, 0xff, 0x00, 0x00, 0x00, // test eax, 0xff
+            0x7a, 0x06, // jp +6 -> +13
+            0xba, 0x01, 0x00, 0x00, 0x00, // mov edx, 1
+            0xc3, // ret
+            0xba, 0x02, 0x00, 0x00, 0x00, // mov edx, 2
+            0xc3, // ret
+        ];
+
+        // 0x401080: C1.1 PF fallback via LAHF / PUSHF
+        //   add eax, ebx        (01 D8)
+        //   lahf                (9F)
+        //   pushfd              (9C)
+        //   pop edx             (5A)
+        //   ret                 (C3)
+        let f_lahf = 0x0040_1080u32;
+        let code_lahf: &[u8] = &[0x01, 0xd8, 0x9f, 0x9c, 0x5a, 0xc3];
+
+        // 0x401100: C1.2 Interprocedural liveness:
+        //   f_flag_reader (0x401120): jl +6; mov eax, 10; ret; mov eax, 20; ret
+        //   f_call_reader (0x401100): cmp eax, ebx; call f_flag_reader; ret
+        let f_call_reader = 0x0040_1100u32;
+        let f_flag_reader = 0x0040_1120u32;
+        // call rel32 from 0x401102 (next=0x401107) to 0x401120 => rel = 0x19
+        let code_call_reader: &[u8] = &[
+            0x39, 0xd8, // cmp eax, ebx
+            0xe8, 0x19, 0x00, 0x00, 0x00, // call 0x401120
+            0xc3, // ret
+        ];
+        let code_flag_reader: &[u8] = &[
+            0x7c, 0x06, // jl +6
+            0xb8, 0x0a, 0x00, 0x00, 0x00, // mov eax, 10
+            0xc3, // ret
+            0xb8, 0x14, 0x00, 0x00, 0x00, // mov eax, 20
+            0xc3, // ret
+        ];
+
+        // 0x401140: C1.2 Caller reads flags AFTER call!
+        //   f_flag_setter (0x401160): sub ecx, edx; ret
+        //   f_caller_reads (0x401140): call 0x401160; je +6; mov eax, 100; ret; mov eax, 200; ret
+        let f_caller_reads = 0x0040_1140u32;
+        let f_flag_setter = 0x0040_1160u32;
+        // call from 0x401140 (next=0x401145) to 0x401160 => rel = 0x1b
+        let code_caller_reads: &[u8] = &[
+            0xe8, 0x1b, 0x00, 0x00, 0x00, // call 0x401160
+            0x74, 0x06, // je +6
+            0xb8, 0x64, 0x00, 0x00, 0x00, // mov eax, 100
+            0xc3, // ret
+            0xb8, 0xc8, 0x00, 0x00, 0x00, // mov eax, 200
+            0xc3, // ret
+        ];
+        let code_flag_setter: &[u8] = &[0x29, 0xd1, 0xc3]; // sub ecx, edx; ret
+
+        // 0x401180: C1.2 Flags survive across flag-preserving callee!
+        //   f_nop_callee (0x4011a0): mov esi, 42; ret
+        //   f_preserve   (0x401180): cmp eax, ebx; call 0x4011a0; je +6; mov eax, 1; ret; mov eax, 2; ret
+        let f_preserve = 0x0040_1180u32;
+        let f_nop_callee = 0x0040_11a0u32;
+        // call from 0x401182 (next=0x401187) to 0x4011a0 => rel = 0x19
+        let code_preserve: &[u8] = &[
+            0x39, 0xd8, // cmp eax, ebx
+            0xe8, 0x19, 0x00, 0x00, 0x00, // call 0x4011a0
+            0x74, 0x06, // je +6
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0xc3, // ret
+            0xb8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2
+            0xc3, // ret
+        ];
+        let code_nop_callee: &[u8] = &[0xbe, 0x2a, 0x00, 0x00, 0x00, 0xc3];
+
+        // 0x401200: C1.3 Fusion (cmp32, cmp8 imm -1, test32, sub32+jl, dec+jnz, cmp+setl)
+        //   + multi-branch live-flags guard (`cmp eax, ebx; je; jl; ...`)
+        let f_multi_jcc = 0x0040_1200u32;
+        let code_multi_jcc: &[u8] = &[
+            0x39, 0xd8, // cmp eax, ebx
+            0x74, 0x08, // je equal (+8 -> off 12)
+            0x7c, 0x0c, // jl less (+12 -> off 18)
+            0xb8, 0x03, 0x00, 0x00, 0x00, // mov eax, 3
+            0xc3, // ret (off 11)
+            // equal (off 12):
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0xc3, // ret (off 17)
+            // less (off 18):
+            0xb8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2
+            0xc3, // ret
+        ];
+
+        // 0x401240: C1.3 Narrow cmp8 imm -1 (`3C FF`) + signed `jl` + `test al, 0x80; jns` + `sub eax, ebx; jl` + `cmp ecx, edx; setl al`
+        let f_fusion_mix = 0x0040_1240u32;
+        let code_fusion_mix: &[u8] = &[
+            0x3c, 0xff, // cmp al, -1 (0xff)
+            0x74, 0x05, // je +5 -> off 9
+            0x83, 0xc6, 0x01, // add esi, 1
+            0xeb, 0x03, // jmp +3 -> off 12
+            // off 9:
+            0x83, 0xc6, 0x10, // add esi, 16
+            // off 12: cmp al, -1 signed jl
+            0x3c, 0xff, // cmp al, -1
+            0x7c, 0x05, // jl +5 -> off 21
+            0x83, 0xc6, 0x02, // add esi, 2
+            0xeb, 0x03, // jmp +3 -> off 24
+            // off 21:
+            0x83, 0xc6, 0x20, // add esi, 32
+            // off 24: sub eax, ebx; jl +3; add esi, 4; (fallthrough)
+            0x29, 0xd8, // sub eax, ebx
+            0x7c, 0x03, // jl +3 -> off 31
+            0x83, 0xc6, 0x04, // add esi, 4
+            // off 31: cmp ecx, edx; setl bl; add eax, ebx
+            0x39, 0xd1, // cmp ecx, edx
+            0x0f, 0x9c, 0xc3, // setl bl
+            0x01, 0xde, // add esi, ebx
+            // test eax, eax; jle +3; add esi, 8
+            0x85, 0xc0, // test eax, eax
+            0x7e, 0x03, // jle +3
+            0x83, 0xc6, 0x08, // add esi, 8
+            0xc3, // ret
+        ];
+
+        let h = DiffHarness::new(
+            &[
+                (f_no_pf, code_no_pf),
+                (f_jp, code_jp),
+                (f_lahf, code_lahf),
+                (f_call_reader, code_call_reader),
+                (f_flag_reader, code_flag_reader),
+                (f_caller_reads, code_caller_reads),
+                (f_flag_setter, code_flag_setter),
+                (f_preserve, code_preserve),
+                (f_nop_callee, code_nop_callee),
+                (f_multi_jcc, code_multi_jcc),
+                (f_fusion_mix, code_fusion_mix),
+            ],
+            f_no_pf,
+            &[
+                f_jp,
+                f_lahf,
+                f_call_reader,
+                f_caller_reads,
+                f_preserve,
+                f_multi_jcc,
+                f_fusion_mix,
+            ],
+            &[],
+        );
+
+        // Structural check: `f_no_pf` must have 0 `i32.popcnt` in `native_mode`, while `f_jp` keeps it!
+        let (_, opt_stats) = sims_compiler::inspect_wasm_for_test(&h.opt_wasm);
+        let idx_no_pf = h.opt_meta.0.iter().position(|&va| va == f_no_pf).unwrap();
+        let idx_jp = h.opt_meta.0.iter().position(|&va| va == f_jp).unwrap();
+        let idx_lahf = h.opt_meta.0.iter().position(|&va| va == f_lahf).unwrap();
+        assert_eq!(opt_stats[idx_no_pf].0, 0, "PF must be elided in f_no_pf");
+        assert!(opt_stats[idx_jp].0 > 0, "PF must be kept in f_jp");
+        assert!(opt_stats[idx_lahf].0 > 0, "PF must be kept in f_lahf");
+
+        // Run shift + no-PF cases (including cl = 0, 3, 32).
+        for (eax, ebx, ecx, edx) in [
+            (0x1234_5678u32, 0x8000_0001, 0, 0x8000_0000),
+            (0xffff_ffff, 0xf0f0_f0f0, 3, 0x7fff_ffff),
+            (0, 1, 32, 0xffff_fffe),
+        ] {
+            h.assert_equiv(
+                f_no_pf,
+                0,
+                [eax, ecx, edx, ebx, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                "f_no_pf",
+            );
+        }
+
+        // JP/JNP & LAHF/PUSHF must match INCLUDING PF!
+        for v in [0x00u32, 0x01, 0x03, 0x07, 0x0f, 0x55, 0xfe, 0xff] {
+            h.assert_equiv(f_jp, 0, [v, 0, 0, 0, 0, 0, 0, 0], 0, &[], &[], true, "f_jp");
+            h.assert_equiv(
+                f_lahf,
+                0,
+                [v, 0, 0, 0x11, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                true,
+                "f_lahf",
+            );
+        }
+
+        // Interprocedural flag liveness checks!
+        for (a, b) in [
+            (5u32, 10),
+            (10, 10),
+            (15, 10),
+            (0x8000_0000, 1),
+            (0x7fff_ffff, 0xffff_ffff),
+        ] {
+            let r1 = h.assert_equiv(
+                f_call_reader,
+                0,
+                [a, 0, 0, b, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                "call_reader",
+            );
+            assert_eq!(r1.gprs[0], if (a as i32) < (b as i32) { 20 } else { 10 });
+
+            let r2 = h.assert_equiv(
+                f_caller_reads,
+                0,
+                [0, a, b, 0, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                "caller_reads",
+            );
+            assert_eq!(r2.gprs[0], if a == b { 200 } else { 100 });
+
+            let r3 = h.assert_equiv(
+                f_preserve,
+                0,
+                [a, 0, 0, b, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                "preserve_across_call",
+            );
+            assert_eq!(r3.gprs[0], if a == b { 2 } else { 1 });
+
+            let r4 = h.assert_equiv(
+                f_multi_jcc,
+                0,
+                [a, 0, 0, b, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                "multi_jcc",
+            );
+            let exp4 = if a == b {
+                1
+            } else if (a as i32) < (b as i32) {
+                2
+            } else {
+                3
+            };
+            assert_eq!(r4.gprs[0], exp4);
+
+            h.assert_equiv(
+                f_fusion_mix,
+                0,
+                [a, a.wrapping_add(1), b, b, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                "fusion_mix",
+            );
+        }
+    }
+
+    #[test]
+    fn phase_c2_exported_register_globals_and_actual_return_cold_path() {
+        // Verify:
+        // 1. native_mode = true exports all 16 register globals and imports 0 globals.
+        // 2. native_mode = false imports 16 globals and exports 0 register globals.
+        // 3. Normal call, non-local unwind (`ESP > ENTRY_SP` / different return), and
+        //    falling off without RET (`ACTUAL_RETURN == -1` -> trap with `TRAP_VA == call.va`).
+        let f_caller = 0x0040_1000u32;
+        let f_good = 0x0040_1040u32;
+        let f_nonlocal = 0x0040_1060u32;
+        let f_falloff = 0x0040_1080u32;
+        let f_call_falloff = 0x0040_10a0u32;
+
+        // f_caller (0x401000): call f_good (0x401040); add eax, 1; ret
+        // call at 0x401000 (next 0x401005) -> 0x401040: rel = 0x3b
+        let code_caller: &[u8] = &[0xe8, 0x3b, 0x00, 0x00, 0x00, 0x83, 0xc0, 0x01, 0xc3];
+        // f_good (0x401040): mov eax, 41; ret
+        let code_good: &[u8] = &[0xb8, 0x29, 0x00, 0x00, 0x00, 0xc3];
+
+        // f_nonlocal_outer (0x401050): call f_nonlocal (0x401060); mov eax, 999; ret
+        // f_nonlocal (0x401060): add esp, 4 (pop outer's fake_ret!); mov eax, 777; ret (pops grandparent!)
+        let f_nonlocal_outer = 0x0040_1050u32;
+        // call at 0x401050 (next 0x401055) -> 0x401060: rel = 0x0b
+        let code_nonlocal_outer: &[u8] = &[
+            0xe8, 0x0b, 0x00, 0x00, 0x00, 0xb8, 0xe7, 0x03, 0x00, 0x00, 0xc3,
+        ];
+        let code_nonlocal: &[u8] = &[0x83, 0xc4, 0x04, 0xb8, 0x09, 0x03, 0x00, 0x00, 0xc3];
+
+        // f_call_falloff (0x4010a0): call f_falloff (0x401080); ret
+        // f_falloff (0x401080): jz +0x10 (unresolved target or invalid falloff -> exits without RET!)
+        // Actually `f_falloff`: `jmp [0x0004_0000]`? Better: `int3` traps inside callee, whereas
+        // exiting without RET happens when `f_falloff` has a `jz` to an unknown out-of-range block?
+        // Even cleaner: `f_falloff` ends with `nop` at an unreachable boundary (`ud2` traps directly;
+        // a 1-instruction `mov eax, 5` followed by `0x00 0x00` decodes `add [eax], al` — instead
+        // use an invalid `RESUME_NEXT` inside `f_falloff`? No, call `f_falloff` where `f_falloff`
+        // is `jcxz`? Easiest: `f_falloff` has `0x66 0x90`? No, in `discovery.rs`, `0xcc` stops decode
+        // and emits `Int3`, whereas an unrecognized opcode `0x0f 0x0b` is `Ud2`. To trigger
+        // `ACTUAL_RETURN == -1` cleanly in both plain & opt: have `f_falloff` do `ret` vs check
+        // by setting `ACTUAL_RETURN = -1`? Wait: if `f_falloff` is `mov eax, 1; jmp 0x0040_9999`
+        // (untranslated), `idxOf` returns 0 (trap trampoline) -> returns without setting ACTUAL_RETURN!
+        // YES!! Calling trap trampoline 0 (our no-op `dispatch` spy!) leaves `ACTUAL_RETURN == -1`!!
+        let code_call_falloff: &[u8] = &[
+            0xe8, 0xdb, 0xff, 0xff, 0xff, // call 0x401080 (from 0x4010a5 -> -0x25 = 0xffffffdb)
+            0xc3,
+        ];
+        // f_falloff (0x401080): call eax (with eax = 0x0040_9999 -> idxOf returns 0 -> dispatch spy does nothing -> ACTUAL_RETURN stays -1!)
+        let code_falloff: &[u8] = &[0xff, 0xd0, 0xc3];
+
+        let h = DiffHarness::new(
+            &[
+                (f_caller, code_caller),
+                (f_good, code_good),
+                (f_nonlocal_outer, code_nonlocal_outer),
+                (f_nonlocal, code_nonlocal),
+                (f_falloff, code_falloff),
+                (f_call_falloff, code_call_falloff),
+            ],
+            f_caller,
+            &[f_nonlocal_outer, f_call_falloff],
+            &[],
+        );
+
+        // Verify global import/export structure!
+        let (plain_imp_globals, _) = sims_compiler::inspect_wasm_for_test(&h.plain_wasm);
+        let (opt_imp_globals, _) = sims_compiler::inspect_wasm_for_test(&h.opt_wasm);
+        assert_eq!(plain_imp_globals, 16);
+        assert_eq!(opt_imp_globals, 0);
+        for name in crate::linker::REGISTER_NAMES {
+            assert!(
+                h.opt_mod.get_export(name).is_some(),
+                "native_mode must export register global `{name}`"
+            );
+            assert!(
+                h.plain_mod.get_export(name).is_none(),
+                "upstream mode must not export register global `{name}`"
+            );
+        }
+
+        // 1. Normal call
+        let r1 = h.assert_equiv(f_caller, 0, [0; 8], 0, &[], &[], false, "normal_call");
+        assert!(!r1.trapped);
+        assert_eq!(r1.gprs[0], 42);
+
+        // 2. Non-local return unwind (`ACTUAL_RETURN != fake_ret` & `ESP > ENTRY_SP`)
+        let r2 = h.assert_equiv(
+            f_nonlocal_outer,
+            0,
+            [0; 8],
+            0,
+            &[],
+            &[],
+            false,
+            "nonlocal_unwind",
+        );
+        assert!(!r2.trapped);
+        assert_eq!(r2.gprs[0], 777);
+
+        // 3. `ACTUAL_RETURN == -1` trap inside cold branch sets exact `TRAP_VA == call.va`!
+        let p_trap = h.run_one(
+            false,
+            f_call_falloff,
+            0,
+            [0x0040_9999, 0, 0, 0, 0, 0, 0, 0],
+            0,
+            &[],
+            &[],
+        );
+        let o_trap = h.run_one(
+            true,
+            f_call_falloff,
+            0,
+            [0x0040_9999, 0, 0, 0, 0, 0, 0, 0],
+            0,
+            &[],
+            &[],
+        );
+        assert!(p_trap.trapped && o_trap.trapped, "expected ACTUAL_RETURN == -1 trap");
+        assert_eq!(o_trap.trap_va, f_falloff, "cold branch must record exact TRAP_VA");
+        assert_eq!(o_trap.trap_va, p_trap.trap_va);
+    }
+
+    #[test]
+    fn phase_c3_structured_loops_resume_mid_loop_irreducible_and_wrappers() {
+        // 1. Single-segment self-loop:
+        //    0x401000: add eax, ecx; dec ecx; jnz -5 (0x401000); ret
+        let f_self_loop = 0x0040_1000u32;
+        let code_self_loop: &[u8] = &[0x01, 0xc8, 0x49, 0x75, 0xfb, 0xc3];
+
+        // 2. 2-level nested multi-segment loop with a CALL inside inner loop (forces multiple segments!)
+        //    Helper `f_inc` @ 0x401040: add eax, 1; ret
+        //    `f_nested` @ 0x401100:
+        //      seg 0 (0x401100): mov esi, 0 (BE 00 00 00 00)             [5B -> 0x401105]
+        //      seg 1 (0x401105, outer header):
+        //                        cmp ebx, 0 (83 FB 00)                   [3B -> 0x401108]
+        //                        jle exit (7E 1B -> 0x401125)            [2B -> 0x40110a]
+        //                        mov edi, ecx (89 CF)                    [2B -> 0x40110c]
+        //      seg 2 (0x40110c, inner header):
+        //                        test edi, edi (85 FF)                   [2B -> 0x40110e]
+        //                        jle outer_tail (7E 0D -> 0x40111d)      [2B -> 0x401110]
+        //                        call f_inc (E8 2B FF FF FF)             [5B -> 0x401115]
+        //      seg 3 (0x401115, mid-inner after call):
+        //                        add esi, eax (01 C6)                    [2B -> 0x401117]
+        //                        dec edi (4F)                            [1B -> 0x401118]
+        //                        jnz inner_header (75 F2 -> 0x40110c)    [2B -> 0x40111a]
+        //                        nop; nop; nop? No, falls straight to 0x40111d! Let's pad or adjust rels!
+        //      Let's compute exact byte offsets cleanly:
+        //        0x401100 (0):  BE 00 00 00 00         mov esi, 0
+        //        0x401105 (5):  83 FB 00               cmp ebx, 0          <- outer header (seg 1)
+        //        0x401108 (8):  7E 18                  jle +0x18 (0x401122)
+        //        0x40110A (10): 89 CF                  mov edi, ecx        <- seg 2
+        //        0x40110C (12): 85 FF                  test edi, edi       <- inner header (seg 3)
+        //        0x40110E (14): 7E 0C                  jle +0x0c (0x40111c)
+        //        0x401110 (16): E8 2B FF FF FF         call 0x401040 (next=0x401115, 0x401040-0x401115=-0xd5=0xffffff2b)
+        //        0x401115 (21): 01 C6                  add esi, eax        <- seg 4 (post-call!)
+        //        0x401117 (23): 4F                     dec edi
+        //        0x401118 (24): 75 F2                  jnz -14 (0x40110c)
+        //        0x40111A (26): EB 00                  jmp +0 (0x40111c)
+        //        0x40111C (28): 01 D8                  add eax, ebx        <- seg 5 (outer tail)
+        //        0x40111E (30): 4B                     dec ebx
+        //        0x40111F (31): 75 E4                  jnz -28 (0x401105)
+        //        0x401121 (33): 90                     nop
+        //        0x401122 (34): 89 F0                  mov eax, esi        <- seg 6 (exit)
+        //        0x401124 (36): C3                     ret
+        let f_inc = 0x0040_1040u32;
+        let code_inc: &[u8] = &[0x83, 0xc0, 0x01, 0xc3];
+        let f_nested = 0x0040_1100u32;
+        let code_nested: &[u8] = &[
+            0xbe, 0x00, 0x00, 0x00, 0x00, // 0: mov esi, 0
+            0x83, 0xfb, 0x00, // 5: cmp ebx, 0
+            0x7e, 0x18, // 8: jle 0x401122
+            0x89, 0xcf, // 10: mov edi, ecx
+            0x85, 0xff, // 12: test edi, edi
+            0x7e, 0x0c, // 14: jle 0x40111c
+            0xe8, 0x2b, 0xff, 0xff, 0xff, // 16: call 0x401040
+            0x01, 0xc6, // 21: add esi, eax
+            0x4f, // 23: dec edi
+            0x75, 0xf2, // 24: jnz 0x40110c
+            0xeb, 0x00, // 26: jmp 0x40111c
+            0x01, 0xd8, // 28: add eax, ebx
+            0x4b, // 30: dec ebx
+            0x75, 0xe4, // 31: jnz 0x401105
+            0x90, // 33: nop
+            0x89, 0xf0, // 34: mov eax, esi
+            0xc3, // 36: ret
+        ];
+
+        // 3. Irreducible 2-entry loop @ 0x401200:
+        //    0x401200 (0):  85 D2        test edx, edx
+        //    0x401202 (2):  75 05        jnz 0x401209 (jumps directly into middle of loop!)
+        //    0x401204 (4):  01 C8        add eax, ecx        <- header A
+        //    0x401206 (6):  49           dec ecx
+        //    0x401207 (7):  74 07        jz 0x401210 (exit)
+        //    0x401209 (9):  83 C0 03     add eax, 3          <- mid-entry B!
+        //    0x40120C (12): 49           dec ecx
+        //    0x40120D (13): 75 F5        jnz 0x401204 (back to A!)
+        //    0x40120F (15): 90           nop
+        //    0x401210 (16): C3           ret
+        let f_irred = 0x0040_1200u32;
+        let code_irred: &[u8] = &[
+            0x85, 0xd2, 0x75, 0x05, 0x01, 0xc8, 0x49, 0x74, 0x07, 0x83, 0xc0, 0x03, 0x49, 0x75,
+            0xf5, 0x90, 0xc3,
+        ];
+
+        // 4. `entry_id != 0` function (entry at 0x401310 jumps backward to shared lower body 0x401300):
+        //    0x401300: add eax, 10; ret
+        //    0x401310: add eax, 1; jmp 0x401300 (EB EC -> next=0x401315, 0x401300-0x401315=-0x15=0xeb)
+        let f_high_entry = 0x0040_1310u32;
+        let code_low_body: &[u8] = &[0x83, 0xc0, 0x0a, 0xc3];
+        let code_high_entry: &[u8] = &[0x83, 0xc0, 0x01, 0xeb, 0xeb];
+
+        // 5. Small acyclic wrapper (Rank 1) calling Rank 0 leaf `f_inc`:
+        //    0x401400: call f_inc (0x401040); add eax, 5; ret
+        //    next=0x401405, 0x401040 - 0x401405 = -0x3c5 = 0xffff_fc3b
+        let f_wrapper = 0x0040_1400u32;
+        let code_wrapper: &[u8] = &[0xe8, 0x3b, 0xfc, 0xff, 0xff, 0x83, 0xc0, 0x05, 0xc3];
+
+        let h = DiffHarness::new(
+            &[
+                (f_self_loop, code_self_loop),
+                (f_inc, code_inc),
+                (f_nested, code_nested),
+                (f_irred, code_irred),
+                (0x0040_1300, code_low_body),
+                (f_high_entry, code_high_entry),
+                (f_wrapper, code_wrapper),
+            ],
+            f_self_loop,
+            &[f_nested, f_irred, f_high_entry, f_wrapper],
+            &[],
+        );
+
+        // Structural checks on `native_mode = true` Wasm bodies:
+        // - `f_inc` (1-seg acyclic leaf): 0 `BrTable`, 0 `Call 1` (no blockTrace!)
+        // - `f_wrapper` (Rank-1 wrapper calling Rank-0 leaf): 0 `blockTrace` calls!
+        // - `f_nested`: has >= 3 `Loop` ops (outer `$top` + outer loop + inner loop)!
+        let (_, opt_stats) = sims_compiler::inspect_wasm_for_test(&h.opt_wasm);
+        let fidx = |va: u32| h.opt_meta.0.iter().position(|&a| a == va).unwrap();
+        let (_, inc_br_tables, inc_trace, _) = opt_stats[fidx(f_inc)];
+        assert_eq!(inc_br_tables, 0, "1-segment leaf f_inc must omit br_table");
+        assert_eq!(inc_trace, 0, "acyclic leaf f_inc must elide blockTrace checkpoint");
+        let (_, _, wrap_trace, _) = opt_stats[fidx(f_wrapper)];
+        assert_eq!(wrap_trace, 0, "Rank-1 acyclic wrapper f_wrapper must elide entry checkpoint");
+        let (_, _, _, nested_loops) = opt_stats[fidx(f_nested)];
+        assert!(
+            nested_loops >= 3,
+            "f_nested must emit structured inner Wasm loops (found {nested_loops})"
+        );
+
+        // 1. Single-segment self-loop
+        for ecx in [1u32, 5, 42] {
+            let r = h.assert_equiv(
+                f_self_loop,
+                0,
+                [10, ecx, 0, 0, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                "self_loop",
+            );
+            assert_eq!(r.gprs[0], 10 + ecx * (ecx + 1) / 2);
+        }
+
+        // 2. Nested multi-segment loop: test normal entry AND EVERY `RESUME_NEXT` segment ID!
+        let nested_blocks = &h
+            .opt_meta
+            .3
+            .iter()
+            .find(|(va, _)| *va == f_nested)
+            .unwrap()
+            .1;
+        assert!(nested_blocks.len() >= 6);
+        for resume in (-1..=(nested_blocks.len() as i32 + 1)).chain(std::iter::once(999)) {
+            h.assert_equiv(
+                f_nested,
+                resume,
+                [1, 3, 0, 4, 0, 0, 7, 2],
+                0,
+                &[],
+                &[],
+                false,
+                &format!("nested_resume_{resume}"),
+            );
+        }
+
+        // 3. Irreducible loop on BOTH entry paths + every `RESUME_NEXT`!
+        let irred_blocks = &h.opt_meta.3.iter().find(|(va, _)| *va == f_irred).unwrap().1;
+        for edx in [0u32, 1] {
+            for resume in 0..=(irred_blocks.len() as i32) {
+                h.assert_equiv(
+                    f_irred,
+                    resume,
+                    [10, 5, edx, 0, 0, 0, 0, 0],
+                    0,
+                    &[],
+                    &[],
+                    false,
+                    &format!("irred_edx{edx}_r{resume}"),
+                );
+            }
+        }
+
+        // 4. `entry_id != 0` function (both normal `RESUME_NEXT == 0` and resume into lower body 0)
+        for resume in [0i32, 1, 2, -1] {
+            h.assert_equiv(
+                f_high_entry,
+                resume,
+                [100, 0, 0, 0, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                &format!("high_entry_r{resume}"),
+            );
+        }
+
+        // 5. Rank-1 acyclic wrapper
+        let rw = h.assert_equiv(
+            f_wrapper,
+            0,
+            [10, 0, 0, 0, 0, 0, 0, 0],
+            0,
+            &[],
+            &[],
+            false,
+            "acyclic_wrapper",
+        );
+        assert_eq!(rw.gprs[0], 16);
+    }
+
+    #[test]
+    fn phase_c_adversarial_pf_call_chain_narrow_af_and_large_dispatch() {
+        // 1a. Caller without local PF ops sets flags -> calls callee reading PF on entry (`jp`).
+        // 0x401000: test eax, 0xff (A9 FF 00 00 00); call 0x401020 (E8 16 00 00 00); ret (C3)
+        let f_call_pf_reader = 0x0040_1000u32;
+        let f_pf_reader = 0x0040_1020u32;
+        let code_call_pf_reader: &[u8] = &[
+            0xa9, 0xff, 0x00, 0x00, 0x00, // test eax, 0xff
+            0xe8, 0x16, 0x00, 0x00, 0x00, // call 0x401020 (next=0x40100a, rel=0x16)
+            0xc3,
+        ];
+        let code_pf_reader: &[u8] = &[
+            0x7a, 0x06, // jp +6
+            0xba, 0x01, 0x00, 0x00, 0x00, // mov edx, 1
+            0xc3,
+            0xba, 0x02, 0x00, 0x00, 0x00, // mov edx, 2
+            0xc3,
+        ];
+
+        // 1b. Tail-jump caller without local PF ops -> `jmp f_pf_reader`.
+        // 0x401040: test eax, 0xff (5B); jmp 0x401020 (next=0x40104a, rel=-0x2a = 0xffffffd6)
+        let f_tail_pf_reader = 0x0040_1040u32;
+        let code_tail_pf_reader: &[u8] = &[
+            0xa9, 0xff, 0x00, 0x00, 0x00,
+            0xe9, 0xd6, 0xff, 0xff, 0xff,
+        ];
+
+        // 1c. Transitive: A calls B (sets flags, no local PF ops), then calls C (`f_pf_reader`).
+        // A @ 0x401060: call B (0x401080); call f_pf_reader (0x401020); ret
+        //   call 0x401080 from 0x401065 => rel = 0x1b
+        //   call 0x401020 from 0x40106a => rel = -0x4a = 0xffffffb6
+        let f_trans_a = 0x0040_1060u32;
+        let f_trans_b = 0x0040_1080u32;
+        let code_trans_a: &[u8] = &[
+            0xe8, 0x1b, 0x00, 0x00, 0x00,
+            0xe8, 0xb6, 0xff, 0xff, 0xff,
+            0xc3,
+        ];
+        let code_trans_b: &[u8] = &[0xa9, 0xff, 0x00, 0x00, 0x00, 0xc3];
+
+        // 2. Deep 10-hop flag-forwarding call chain (> 8 iterations cap!)
+        //    f_chain[0] (0x402000): cmp eax, ebx (39 D8); call f_chain[1] (0x402010); ret
+        //    f_chain[1..9]: mov esi, esi (89 F6); call f_chain[i+1]; ret
+        //    f_chain[10] (0x4020a0): jl +6; mov eax, 11; ret; mov eax, 22; ret
+        let chain_base = 0x0040_2000u32;
+        let mut chain_codes: Vec<(u32, Vec<u8>)> = Vec::new();
+        // f_chain[0]: 39 D8 (2B) + E8 09 00 00 00 (next=+7 -> +0x10 => rel=9) + C3
+        chain_codes.push((chain_base, vec![0x39, 0xd8, 0xe8, 0x09, 0x00, 0x00, 0x00, 0xc3]));
+        for hop in 1..10u32 {
+            let va = chain_base + hop * 0x10;
+            chain_codes.push((va, vec![0x89, 0xf6, 0xe8, 0x09, 0x00, 0x00, 0x00, 0xc3]));
+        }
+        chain_codes.push((
+            chain_base + 10 * 0x10,
+            vec![
+                0x7c, 0x06,
+                0xb8, 0x0b, 0x00, 0x00, 0x00, 0xc3,
+                0xb8, 0x16, 0x00, 0x00, 0x00, 0xc3,
+            ],
+        ));
+
+        // 3a & 3b. Narrow ALU AF preserved across narrow `shl al, 1` and narrow `test al, al` into `lahf`!
+        // 0x4010a0: add al, bl (00 D8); shl al, 1 (D0 E0); lahf (9F); ret (C3)
+        let f_narrow_shl_af = 0x0040_10a0u32;
+        let code_narrow_shl_af: &[u8] = &[0x00, 0xd8, 0xd0, 0xe0, 0x9f, 0xc3];
+        // 0x4010c0: add al, bl (00 D8); test al, al (84 C0); lahf (9F); ret (C3)
+        let f_narrow_test_af = 0x0040_10c0u32;
+        let code_narrow_test_af: &[u8] = &[0x00, 0xd8, 0x84, 0xc0, 0x9f, 0xc3];
+
+        // 1d. Indirect caller without local PF ops -> `mov ebx, f_pf_reader; test eax, 0xff; call ebx; ret`
+        // 0x4010e0: BB 20 10 40 00 (mov ebx, 0x401020); A9 FF 00 00 00 (test eax, 0xff); FF D3 (call ebx); C3 (ret)
+        let f_indirect_pf = 0x0040_10e0u32;
+        let code_indirect_pf: &[u8] = &[
+            0xbb, 0x20, 0x10, 0x40, 0x00, 0xa9, 0xff, 0x00, 0x00, 0x00, 0xff, 0xd3, 0xc3,
+        ];
+
+        // 4. Memory-dest `sub [eax], ebx; setl byte ptr [eax]` + `stc; dec ecx; jb` + `add`/`and`/`or`/`xor` fusion!
+        // 0x401200:
+        //   29 18          sub [eax], ebx
+        //   0F 9C 00       setl byte ptr [eax]
+        //   F9             stc
+        //   49             dec ecx
+        //   72 03          jb +3 (skips add esi, 100)
+        //   83 C6 64       add esi, 100
+        //   01 D3          add ebx, edx
+        //   72 03          jb +3 (carry from add!)
+        //   83 C6 01       add esi, 1
+        //   21 D3          and ebx, edx
+        //   7F 03          jg +3
+        //   83 C6 02       add esi, 2
+        //   C3             ret
+        let f_mem_setcc_and_cf = 0x0040_1200u32;
+        let code_mem_setcc_and_cf: &[u8] = &[
+            0x29, 0x18, 0x0f, 0x9c, 0x00, 0xf9, 0x49, 0x72, 0x03, 0x83, 0xc6, 0x64, 0x01, 0xd3,
+            0x72, 0x03, 0x83, 0xc6, 0x01, 0x21, 0xd3, 0x7f, 0x03, 0x83, 0xc6, 0x02, 0xc3,
+        ];
+
+        // 5. Large region dispatcher with > 6 children AND > 4 multi-segment loops
+        //    (exercises `flow.rs` `$keep_next` double-`br_table` path!) + 1 leaf at start and end:
+        //    Each multi-segment loop has a `call f_noop` inside so `build_segments` splits it into 2 segs!
+        //    f_noop @ 0x401300: add esi, 1; ret
+        let f_noop = 0x0040_1300u32;
+        let code_noop: &[u8] = &[0x83, 0xc6, 0x01, 0xc3];
+        //    f_many_loops @ 0x401400:
+        //      prefix leaf: mov edi, 0 (BF 00 00 00 00) [5B]
+        //      followed by 6 sequential 2-segment loops (each: `call f_noop; add edi, 1; dec ecx; jnz -8`, wait:
+        //      let's make each loop use its own counter or decrement ecx by 1 while ecx > k:
+        //        loop_k header: call f_noop (5B)
+        //        loop_k body  : add edi, (k+1) (3B); dec ecx (1B); jg loop_k_header (2B: 7F F5, -11 bytes!)
+        //        after loop_k : mov ecx, 2 (5B) -> forces a separate segment or next loop starts right at loop_{k+1}!
+        //      Wait: if `jg -11` jumps back to `call f_noop`, then `loop_k` has 2 segments (`call` + `add/dec/jg`),
+        //      and right after `jg` is `mov ecx, 2` (which falls into `loop_{k+1}`'s `call f_noop`, making a leaf
+        //      between loops!). With 5 such loops + 2 leaves => 7+ items and 5 multi-segment loops (> 4)!
+        let f_many_loops = 0x0040_1400u32;
+        let mut code_many_loops: Vec<u8> = Vec::new();
+        // Seg 0 (leaf): mov edi, 0; call f_noop (splits seg 0 and seg 1!) -> actually just `test edx, edx; jz +1; nop`
+        // so seg 0 is a standalone leaf before loop 0!
+        code_many_loops.extend_from_slice(&[0xbf, 0x00, 0x00, 0x00, 0x00]); // mov edi, 0 (5B)
+        code_many_loops.extend_from_slice(&[0x85, 0xd2, 0x74, 0x01, 0x90]); // test edx, edx; jz +1; nop (5B)
+        for k in 0..5u8 {
+            // Loop header: `call f_noop` (5B), `add edi, k+1` (3B), `dec ecx` (1B), `jg -11` (2B -> back to call!)
+            let call_next_va = f_many_loops + code_many_loops.len() as u32 + 5;
+            let rel = (f_noop as i32).wrapping_sub(call_next_va as i32);
+            code_many_loops.push(0xe8);
+            code_many_loops.extend_from_slice(&rel.to_le_bytes());
+            code_many_loops.extend_from_slice(&[0x83, 0xc7, k + 1]); // add edi, k+1 (3B)
+            code_many_loops.push(0x49); // dec ecx (1B)
+            code_many_loops.extend_from_slice(&[0x7f, 0xf5]); // jg -11 (2B -> back to call!)
+            // Separator leaf (`mov ecx, 2; test edx, edx; jz +1; nop`) so next loop header starts a new block!
+            code_many_loops.extend_from_slice(&[0xb9, 0x02, 0x00, 0x00, 0x00]);
+            code_many_loops.extend_from_slice(&[0x85, 0xd2, 0x74, 0x01, 0x90]);
+        }
+        code_many_loops.extend_from_slice(&[0x89, 0xf8, 0xc3]); // mov eax, edi; ret
+
+        let mut writes: Vec<(u32, &[u8])> = vec![
+            (f_call_pf_reader, code_call_pf_reader),
+            (f_pf_reader, code_pf_reader),
+            (f_tail_pf_reader, code_tail_pf_reader),
+            (f_trans_a, code_trans_a),
+            (f_trans_b, code_trans_b),
+            (f_indirect_pf, code_indirect_pf),
+            (f_narrow_shl_af, code_narrow_shl_af),
+            (f_narrow_test_af, code_narrow_test_af),
+            (f_mem_setcc_and_cf, code_mem_setcc_and_cf),
+            (f_noop, code_noop),
+            (f_many_loops, code_many_loops.as_slice()),
+        ];
+        for (va, code) in &chain_codes {
+            writes.push((*va, code.as_slice()));
+        }
+
+        let h = DiffHarness::new(
+            &writes,
+            f_call_pf_reader,
+            &[
+                f_pf_reader,
+                f_tail_pf_reader,
+                f_trans_a,
+                f_indirect_pf,
+                chain_base,
+                f_narrow_shl_af,
+                f_narrow_test_af,
+                f_mem_setcc_and_cf,
+                f_many_loops,
+            ],
+            &[],
+        );
+
+        for v in [0x01u32, 0x03, 0x07, 0x0f] {
+            h.assert_equiv(
+                f_call_pf_reader,
+                0,
+                [v, 0, 0, 0, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                &format!("call_pf_reader_{v:#x}"),
+            );
+            h.assert_equiv(
+                f_tail_pf_reader,
+                0,
+                [v, 0, 0, 0, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                &format!("tail_pf_reader_{v:#x}"),
+            );
+            h.assert_equiv(
+                f_trans_a,
+                0,
+                [v, 0, 0, 0, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                &format!("trans_pf_{v:#x}"),
+            );
+            h.assert_equiv(
+                f_indirect_pf,
+                0,
+                [v, 0, 0, f_pf_reader, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                &format!("indirect_pf_{v:#x}"),
+            );
+        }
+
+        for (a, b) in [(5u32, 10), (10, 5), (0x8000_0000, 1)] {
+            h.assert_equiv(
+                chain_base,
+                0,
+                [a, 0, 0, b, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                &format!("deep_chain_{a}_{b}"),
+            );
+        }
+
+        h.assert_equiv(
+            f_narrow_shl_af,
+            0,
+            [0x0f, 0, 0, 0x01, 0, 0, 0, 0],
+            0,
+            &[],
+            &[],
+            true,
+            "narrow_shl_af",
+        );
+        h.assert_equiv(
+            f_narrow_test_af,
+            0,
+            [0x0f, 0, 0, 0x01, 0, 0, 0, 0],
+            0,
+            &[],
+            &[],
+            true,
+            "narrow_test_af",
+        );
+
+        // Memory-dest sub+setl + stc/dec/jb CF preservation + add/and fusion
+        for (mem_val, ebx, edx) in [
+            (10u32, 20u32, 0xffff_fff0u32),
+            (0x8000_0000, 1, 0x7fff_ffff),
+            (50, 10, 0x10),
+        ] {
+            h.assert_equiv(
+                f_mem_setcc_and_cf,
+                0,
+                [0x0004_0000, 1, edx, ebx, 0, 0, 0, 0],
+                0,
+                &mem_val.to_le_bytes(),
+                &[],
+                false,
+                &format!("mem_setcc_cf_{mem_val:#x}"),
+            );
+        }
+
+        // Large region dispatcher (> 6 items, 5 multi-segment loops): verify `br_table` count == 2
+        // (`$keep_next` path) AND exact equivalence across EVERY `RESUME_NEXT` segment ID!
+        let (_, opt_stats) = sims_compiler::inspect_wasm_for_test(&h.opt_wasm);
+        let idx_many = h.opt_meta.0.iter().position(|&va| va == f_many_loops).unwrap();
+        assert!(
+            opt_stats[idx_many].1 >= 2,
+            "f_many_loops must exercise the >4 multi-loop $keep_next br_table dispatcher (br_tables={})",
+            opt_stats[idx_many].1
+        );
+        assert!(
+            opt_stats[idx_many].3 >= 6,
+            "f_many_loops must emit >= 6 Wasm loops ($top + 5 multi-seg loops, found {})",
+            opt_stats[idx_many].3
+        );
+        let many_blocks = &h
+            .opt_meta
+            .3
+            .iter()
+            .find(|(va, _)| *va == f_many_loops)
+            .unwrap()
+            .1;
+        for resume in (-1..=(many_blocks.len() as i32 + 1)).chain(std::iter::once(999)) {
+            h.assert_equiv(
+                f_many_loops,
+                resume,
+                [0, 2, 0, 0, 0, 0, 0, 0],
+                0,
+                &[],
+                &[],
+                false,
+                &format!("many_loops_resume_{resume}"),
+            );
+        }
+    }
+
+    #[test]
+    fn phase_d1_all_9_macro_kernels_bit_exact_differential() {
+        use crate::kernels::{d1_ok_count, dispatch_phase_d_kernel_for_test, KernelStore};
+        use crate::linker::{resolve_register_globals, REGISTER_NAMES, TRAMPOLINE_CAPACITY};
+        use wasmtime::{
+            AsContextMut, Caller, Func, Global, GlobalType, Linker, Memory, MemoryType, Mutability,
+            Ref, RefType, Store, Table, TableType, Val, ValType,
+        };
+
+        let sims_path = ["/gamedata/Sims.exe", "/mnt/d/Game/The Sims/Sims.exe"]
+            .iter()
+            .map(std::path::Path::new)
+            .find(|p| p.exists());
+        let Some(sims_path) = sims_path else {
+            eprintln!("[skip] Sims.exe not mounted; skipping real-binary Phase D1 differential test");
+            return;
+        };
+        let exe = std::fs::read(sims_path).expect("read Sims.exe");
+        assert!(exe.len() >= 0x2e0000, "unexpected Sims.exe size");
+
+        // Extract exact `.text` (0x401000..0x665000) and `PACODE` (0x665000..0x665c8c) slices.
+        let text_slice = &exe[0x1000..0x265000];
+        let pacode_slice = &exe[0x265000..0x265c8c];
+        let rdata_slice = &exe[0x266000..0x2c0000];
+        let data_slice = &exe[0x2c0000..0x2df000];
+
+        let roots: &[u32] = &[
+            0x4ba5c5, // op = 32: Spr2DecodeRow
+            0x4aef32, // op = 33: IsoWallFlagsRot
+            0x4c9e4d, // op = 34: IsoProjectScreenYZ
+            0x4a9e60, // op = 35: IsoTileToScreen
+            0x4a9fd7, // op = 36: IsoSubtileToScreen
+            0x59a1ce, // op = 37: Aabb8CornerProject
+            0x4b99c2, // op = 38: IsoProjectToDrawCtx
+            0x4b97eb, // op = 39: IsoPosSetupAndProject
+            0x46755a, // op = 40: IsoFloorLightLookup
+            0x665290, // Indirect PACODE target called by 0x5a8130 inside 0x59a1ce
+        ];
+        let imports: &[(&str, &str, u32)] = &[("user32.dll", "OffsetRect", 0x6662fc)];
+
+        let (plain_wasm, pf, pt, ptr, _) = sims_compiler::compile_test_module_with_mode(
+            &[(0x401000, text_slice), (0x665000, pacode_slice)],
+            0x4ba5c5,
+            roots,
+            imports,
+            None,
+            false,
+        )
+        .expect("compile Phase D1 plain module");
+        let (opt_wasm, of, ot, otr, _) = sims_compiler::compile_test_module_with_mode(
+            &[(0x401000, text_slice), (0x665000, pacode_slice)],
+            0x4ba5c5,
+            roots,
+            imports,
+            None,
+            true,
+        )
+        .expect("compile Phase D1 native_mode module");
+        assert_eq!(pf, of);
+
+        let engine = Engine::default();
+        let plain_mod = Module::new(&engine, &plain_wasm).expect("plain Module::new");
+        let opt_mod = Module::new(&engine, &opt_wasm).expect("opt Module::new");
+
+        struct D1Store {
+            memory: Option<Memory>,
+            regs: Option<[Global; 16]>,
+        }
+        impl KernelStore for D1Store {
+            fn k_regs(&self) -> [Global; 16] {
+                self.regs.unwrap()
+            }
+            fn k_memory(&self) -> Memory {
+                self.memory.unwrap()
+            }
+        }
+
+        const TEB_ADDR: u32 = 0x0002_0000;
+        const STACK_TOP: u32 = 0x0004_0000;
+        const WORK_BASE: u32 = 0x0008_0000;
+        const WORK_LEN: usize = 0x0001_0000;
+        const FAKE_RET: u32 = 0x1122_3344;
+
+        let run_case = |native: bool,
+                        fn_va: u32,
+                        ecx_init: u32,
+                        stack_args: &[u32],
+                        setup_mem: &dyn Fn(&mut [u8])|
+         -> (u32, u32, u32, u32, f64, Vec<u8>) {
+            let (module, func_addrs, table_addr, tramp_base) = if native {
+                (&opt_mod, &of, ot, otr)
+            } else {
+                (&plain_mod, &pf, pt, ptr)
+            };
+
+            let mut store = Store::new(
+                &engine,
+                D1Store {
+                    memory: None,
+                    regs: None,
+                },
+            );
+            // 256 pages = 16 MiB (matches module min=256 and covers 0x0000_0000..0x0100_0000).
+            let memory =
+                Memory::new(&mut store, MemoryType::new(256, Some(65536)).unwrap()).unwrap();
+            let table = Table::new(
+                &mut store,
+                TableType::new(RefType::FUNCREF, tramp_base + TRAMPOLINE_CAPACITY, None).unwrap(),
+                Ref::Func(None),
+            )
+            .unwrap();
+
+            // Load real `.rdata`, `.data`, function table, and caller-provided fixture state.
+            memory.write(&mut store, 0x666000, rdata_slice).unwrap();
+            memory.write(&mut store, 0x6c0000, data_slice).unwrap();
+            for (i, &va) in func_addrs.iter().enumerate() {
+                memory
+                    .write(
+                        &mut store,
+                        (table_addr + (i as u32) * 4) as usize,
+                        &va.to_le_bytes(),
+                    )
+                    .unwrap();
+            }
+            // Write OffsetRect API slot address (`API_BASE + 1 * 4`) at IAT `0x6662fc`.
+            let offset_rect_stub = 0x0080_0004u32;
+            memory
+                .write(&mut store, 0x6662fc, &offset_rect_stub.to_le_bytes())
+                .unwrap();
+
+            // Populate runtime-initialized `0x6de81c` 64x64 rotation LUT (rot=1,2,3) and lazy float constants.
+            {
+                let data = memory.data_mut(&mut store);
+                for rot in 1u32..=3 {
+                    for x in 0i32..64 {
+                        for y in 0i32..64 {
+                            let (rx, ry) = match rot {
+                                1 => (63 - y, x),
+                                2 => (63 - x, 63 - y),
+                                3 => (y, 63 - x),
+                                _ => (x, y),
+                            };
+                            let idx = ((((rot << 6) + (x as u32) - 0x40) << 6) + (y as u32)) << 1;
+                            let off = (0x6de81c + idx) as usize;
+                            data[off] = rx as u8;
+                            data[off + 1] = ry as u8;
+                        }
+                    }
+                }
+                // Pre-initialize `0x434e9b` (`2*sqrt(2)`) and `0x454f69` (`1/(2*sqrt(2))` or real value)
+                data[0x703e98] = 1;
+                data[0x703e9c..0x703ea0].copy_from_slice(&(2.828427f32).to_le_bytes());
+                data[0x703e88] = 1;
+                data[0x703e8c..0x703e90].copy_from_slice(&(0.35355338f32).to_le_bytes());
+                // Ensure PACODE dispatch table slot 6 points to `0x665290` & SSE/3DNow flags are 0.
+                data[0x6d2030..0x6d2034].copy_from_slice(&0x665290u32.to_le_bytes());
+                data[0x6d21bc] = 0;
+                data[0x6d21d4] = 0;
+
+                setup_mem(data);
+            }
+
+            let sp = STACK_TOP - ((stack_args.len() as u32 + 1) * 4);
+            memory
+                .write(&mut store, sp as usize, &FAKE_RET.to_le_bytes())
+                .unwrap();
+            for (i, &arg) in stack_args.iter().enumerate() {
+                memory
+                    .write(
+                        &mut store,
+                        (sp + 4 + (i as u32) * 4) as usize,
+                        &arg.to_le_bytes(),
+                    )
+                    .unwrap();
+            }
+
+            let mut init_vals = [0i32; 16];
+            init_vals[1] = ecx_init as i32; // ECX (`this`)
+            init_vals[4] = sp as i32; // ESP
+            init_vals[9] = 7; // fp_top
+            init_vals[14] = -1; // ACTUAL_RETURN
+            init_vals[15] = TEB_ADDR as i32; // TEB
+
+            let mut imported_vec = Vec::with_capacity(16);
+            for &v in &init_vals {
+                imported_vec.push(
+                    Global::new(
+                        &mut store,
+                        GlobalType::new(ValType::I32, Mutability::Var),
+                        Val::I32(v),
+                    )
+                    .unwrap(),
+                );
+            }
+            let imported_regs: [Global; 16] = imported_vec.try_into().unwrap();
+            store.data_mut().memory = Some(memory);
+
+            let mut linker = Linker::new(&engine);
+            linker.define(&store, "env", "memory", memory).unwrap();
+            linker.define(&store, "env", "table", table).unwrap();
+            for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+                linker
+                    .define(&store, "env", name, imported_regs[i])
+                    .unwrap();
+            }
+            // Minimal `dispatch` implementing `OffsetRect` (slot 1) for plain_mod `0x4c9e4d`.
+            let dispatch_fn = Func::wrap(&mut store, |mut caller: Caller<'_, D1Store>, slot: i32| {
+                if slot == 1 {
+                    let regs = caller.data().k_regs();
+                    let mem = caller.data().k_memory();
+                    let esp = regs[4].get(caller.as_context_mut()).unwrap_i32() as u32;
+                    let data = mem.data_mut(caller.as_context_mut());
+                    let ret = u32::from_le_bytes(data[esp as usize..esp as usize + 4].try_into().unwrap());
+                    let rptr = u32::from_le_bytes(data[esp as usize + 4..esp as usize + 8].try_into().unwrap()) as usize;
+                    let dx = i32::from_le_bytes(data[esp as usize + 8..esp as usize + 12].try_into().unwrap());
+                    let dy = i32::from_le_bytes(data[esp as usize + 12..esp as usize + 16].try_into().unwrap());
+                    let l = i32::from_le_bytes(data[rptr..rptr + 4].try_into().unwrap()).wrapping_add(dx);
+                    let t = i32::from_le_bytes(data[rptr + 4..rptr + 8].try_into().unwrap()).wrapping_add(dy);
+                    let r = i32::from_le_bytes(data[rptr + 8..rptr + 12].try_into().unwrap()).wrapping_add(dx);
+                    let b = i32::from_le_bytes(data[rptr + 12..rptr + 16].try_into().unwrap()).wrapping_add(dy);
+                    data[rptr..rptr + 4].copy_from_slice(&l.to_le_bytes());
+                    data[rptr + 4..rptr + 8].copy_from_slice(&t.to_le_bytes());
+                    data[rptr + 8..rptr + 12].copy_from_slice(&r.to_le_bytes());
+                    data[rptr + 12..rptr + 16].copy_from_slice(&b.to_le_bytes());
+                    let _ = regs[0].set(caller.as_context_mut(), Val::I32(1));
+                    let _ = regs[4].set(caller.as_context_mut(), Val::I32((esp + 16) as i32));
+                    let _ = regs[14].set(caller.as_context_mut(), Val::I32(ret as i32));
+                }
+            });
+            let trace_fn = Func::wrap(&mut store, |_va: i32| {});
+            let nk_fn = Func::wrap(
+                &mut store,
+                |mut caller: Caller<'_, D1Store>, op: i32, _a0: i32, _a1: i32, _a2: i32| -> i32 {
+                    dispatch_phase_d_kernel_for_test(&mut caller, op)
+                },
+            );
+            linker.define(&store, "env", "dispatch", dispatch_fn).unwrap();
+            linker.define(&store, "env", "blockTrace", trace_fn).unwrap();
+            linker.define(&store, "env", "nativeKernel", nk_fn).unwrap();
+
+            let inst = linker.instantiate(&mut store, module).unwrap();
+            // Wire `OffsetRect` API trampoline at `table[tramp_base + 1]` (`API_BASE + 4 = 0x800004`)
+            // so `plain_mod` (`native_mode = false`) can invoke IAT `[0x6662fc]`.
+            let offset_rect_tramp = Func::wrap(&mut store, |mut caller: Caller<'_, D1Store>| {
+                let regs = caller.data().k_regs();
+                let mem = caller.data().k_memory();
+                let esp = regs[4].get(caller.as_context_mut()).unwrap_i32() as u32;
+                let data = mem.data_mut(caller.as_context_mut());
+                let ret = u32::from_le_bytes(data[esp as usize..esp as usize + 4].try_into().unwrap());
+                let rptr = u32::from_le_bytes(data[esp as usize + 4..esp as usize + 8].try_into().unwrap()) as usize;
+                let dx = i32::from_le_bytes(data[esp as usize + 8..esp as usize + 12].try_into().unwrap());
+                let dy = i32::from_le_bytes(data[esp as usize + 12..esp as usize + 16].try_into().unwrap());
+                let l = i32::from_le_bytes(data[rptr..rptr + 4].try_into().unwrap()).wrapping_add(dx);
+                let t = i32::from_le_bytes(data[rptr + 4..rptr + 8].try_into().unwrap()).wrapping_add(dy);
+                let r = i32::from_le_bytes(data[rptr + 8..rptr + 12].try_into().unwrap()).wrapping_add(dx);
+                let b = i32::from_le_bytes(data[rptr + 12..rptr + 16].try_into().unwrap()).wrapping_add(dy);
+                data[rptr..rptr + 4].copy_from_slice(&l.to_le_bytes());
+                data[rptr + 4..rptr + 8].copy_from_slice(&t.to_le_bytes());
+                data[rptr + 8..rptr + 12].copy_from_slice(&r.to_le_bytes());
+                data[rptr + 12..rptr + 16].copy_from_slice(&b.to_le_bytes());
+                let _ = regs[0].set(caller.as_context_mut(), Val::I32(1));
+                let _ = regs[4].set(caller.as_context_mut(), Val::I32((esp + 16) as i32));
+                let _ = regs[14].set(caller.as_context_mut(), Val::I32(ret as i32));
+            });
+            // First import slot (`OffsetRect` @ `0x6662fc`) maps to `table[func_addrs.len() + 1]`.
+            table
+                .set(
+                    &mut store,
+                    (func_addrs.len() as u64) + 1,
+                    Ref::Func(Some(offset_rect_tramp)),
+                )
+                .unwrap();
+            let regs = resolve_register_globals(
+                store.as_context_mut(),
+                &inst,
+                imported_regs,
+                init_vals,
+            )
+            .unwrap();
+            store.data_mut().regs = Some(regs);
+
+            let run_at = inst.get_typed_func::<i32, ()>(&mut store, "runAt").unwrap();
+            run_at
+                .call(&mut store, fn_va as i32)
+                .unwrap_or_else(|e| panic!("runAt({fn_va:#x}, native={native}) trapped: {e:?}"));
+
+            let eax = regs[0].get(&mut store).unwrap_i32() as u32;
+            let esp_out = regs[4].get(&mut store).unwrap_i32() as u32;
+            let fp_top = regs[9].get(&mut store).unwrap_i32() as u32;
+            let actual_ret = regs[14].get(&mut store).unwrap_i32() as u32;
+            let st0_addr = (TEB_ADDR + 0x400 + (fp_top & 7) * 8) as usize;
+            let mut st0_bytes = [0u8; 8];
+            memory.read(&store, st0_addr, &mut st0_bytes).unwrap();
+            let st0 = f64::from_le_bytes(st0_bytes);
+            let mut work_out = vec![0u8; WORK_LEN];
+            memory.read(&store, WORK_BASE as usize, &mut work_out).unwrap();
+            (eax, esp_out, actual_ret, fp_top, st0, work_out)
+        };
+
+        let put32 = |mem: &mut [u8], addr: u32, v: u32| {
+            mem[addr as usize..addr as usize + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let put16 = |mem: &mut [u8], addr: u32, v: u16| {
+            mem[addr as usize..addr as usize + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let putf = |mem: &mut [u8], addr: u32, v: f32| {
+            mem[addr as usize..addr as usize + 4].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // ---------------------------------------------------------------------
+        // 1. op = 32: Spr2DecodeRow (`0x4ba5c5`) — cmd 1, 2 (incl. count=0), 3, 4 (incl. 05 ff), 5, 9 (init & cont), EOF
+        // ---------------------------------------------------------------------
+        let ok_before = d1_ok_count(32);
+        let spr2_cases: &[(&[u8], u32, u8)] = &[
+            // cmd 4 + cmd 1 (skip 3) + cmd 2 (fill 7 of 0xaa) + cmd 3 (copy 5 bytes + pad) + cmd 4 (end row)
+            (&[4, 2, 0x05, 0xff, 0, 0, 1, 3, 2, 7, 0xaa, 0, 3, 5, 11, 22, 33, 44, 55, 0, 4, 0], 0, 0),
+            // cmd 1 only + cmd 5 (end of sprite -> al == 0, eof = 1)
+            (&[1, 4, 5, 0], 0, 0),
+            // cmd 4 + cmd 9 (empty row repeat count=3 -> backs up & sets [this+0xc]=3)
+            (&[4, 0, 9, 3], 0, 0),
+            // cmd 9 directly without prior cmd 4 (decrements count 3 -> 2 and backs up)
+            (&[9, 3], 0, 0),
+            // cmd 9 continuation with rem_init=2 -> decrements to 1 and backs up
+            (&[9, 3], 2, 0),
+            // cmd 2 with count=0 (sets al=1 without writing dst) + cmd 4
+            (&[4, 0, 2, 0, 0xbb, 0, 4, 0], 0, 0),
+            // eof == 1 fast exit -> writes *out_start_ptr = dst_init and returns al=0
+            (&[4, 0, 5, 0], 0, 1),
+        ];
+        for (idx, &(stream, rem_init, eof_init)) in spr2_cases.iter().enumerate() {
+            let this_va = WORK_BASE;
+            let out_ptr = WORK_BASE + 0x40;
+            let dst_va = WORK_BASE + 0x100;
+            let src_va = WORK_BASE + 0x400;
+            let setup = |mem: &mut [u8]| {
+                put32(mem, this_va + 0x08, src_va);
+                put32(mem, this_va + 0x0c, rem_init);
+                mem[(this_va + 0x14) as usize] = eof_init;
+                mem[src_va as usize..src_va as usize + stream.len()].copy_from_slice(stream);
+                mem[dst_va as usize..dst_va as usize + 64].fill(0x55);
+            };
+            let p = run_case(false, 0x4ba5c5, this_va, &[dst_va, out_ptr], &setup);
+            let o = run_case(true, 0x4ba5c5, this_va, &[dst_va, out_ptr], &setup);
+            assert_eq!(o.0 & 0xff, p.0 & 0xff, "op=32 case {idx}: AL mismatch");
+            assert_eq!(o.1, p.1, "op=32 case {idx}: ESP mismatch");
+            assert_eq!(o.2, p.2, "op=32 case {idx}: ACTUAL_RETURN mismatch");
+            assert_eq!(o.5, p.5, "op=32 case {idx}: guest RAM mismatch");
+        }
+        assert_eq!(
+            d1_ok_count(32),
+            ok_before + spr2_cases.len() as u64,
+            "op=32 did not hit native kernel for all cases"
+        );
+
+        // ---------------------------------------------------------------------
+        // 2. op = 33: IsoWallFlagsRot (`0x4aef32`) — distinct per-tile grid, rotations 0..3 & count 0, 1 (both slots), 2
+        // ---------------------------------------------------------------------
+        let ok_before = d1_ok_count(33);
+        let wall_quads: [[u8; 4]; 4] = [
+            [0x7f, 0x7f, 0x7f, 0x7f], // count = 0
+            [3, 0xfc, 0x7f, 0x7f],    // count = 1 (b0 active)
+            [0x7f, 0x09, 0xf7, 0x04], // count = 1 (b2 active, b0 sentinel)
+            [5, 0xfb, 0xf9, 2],       // count = 2
+        ];
+        for rot in 0u32..4 {
+            let neg_rot = 0u32.wrapping_sub(rot) & 3;
+            let (tx, ty) = (10u32, 15u32);
+            let (rx, ry) = match neg_rot {
+                1 => (63 - ty, tx),
+                2 => (63 - tx, 63 - ty),
+                3 => (ty, 63 - tx),
+                _ => (tx, ty),
+            };
+            let target_flat = (ry << 6) + rx;
+            for quad in wall_quads {
+                let this_va = WORK_BASE;
+                let out_ptr = WORK_BASE + 0x100;
+                let slot_ptr = WORK_BASE + 0x200;
+                let arr_va = WORK_BASE + 0x1000;
+                let packed_xyz = tx | (ty << 8) | (1u32 << 16); // x=10, y=15, z=1
+                let setup = |mem: &mut [u8]| {
+                    put32(mem, this_va + 0x84, rot);
+                    put32(mem, this_va + 0x68, slot_ptr);
+                    put32(mem, slot_ptr, arr_va);
+                    // Populate every tile with a unique coordinate-dependent quad so any
+                    // (x, y) transpose or rotation direction mismatch fails immediately.
+                    for tile in 0..4096u32 {
+                        let off = (arr_va + tile * 4) as usize;
+                        mem[off] = ((tile * 3 + 1) & 0x7e) as u8;
+                        mem[off + 1] = ((tile * 5 + 7) & 0xff) as u8;
+                        mem[off + 2] = ((tile * 7 + 11) & 0x7e) as u8;
+                        mem[off + 3] = ((tile * 11 + 13) & 0xff) as u8;
+                    }
+                    let toff = (arr_va + target_flat * 4) as usize;
+                    mem[toff..toff + 4].copy_from_slice(&quad);
+                };
+                let p = run_case(false, 0x4aef32, this_va, &[out_ptr, packed_xyz], &setup);
+                let o = run_case(true, 0x4aef32, this_va, &[out_ptr, packed_xyz], &setup);
+                assert_eq!(o.0, p.0, "op=33 rot={rot}: EAX mismatch");
+                assert_eq!(o.1, p.1, "op=33 rot={rot}: ESP mismatch");
+                assert_eq!(o.2, p.2, "op=33 rot={rot}: ACTUAL_RETURN mismatch");
+                assert_eq!(o.5, p.5, "op=33 rot={rot}: guest RAM mismatch");
+            }
+        }
+        assert_eq!(
+            d1_ok_count(33),
+            ok_before + (4 * wall_quads.len()) as u64,
+            "op=33 did not hit native kernel for all cases"
+        );
+
+        // ---------------------------------------------------------------------
+        // 3. op = 34: IsoProjectScreenYZ (`0x4c9e4d`) — alt=0, alt>1e-6, out-of-range
+        // ---------------------------------------------------------------------
+        let ok_before = d1_ok_count(34);
+        for (zoom, base_y, alt_val, floor) in [
+            (2u32, 120i32, 0.0f32, 1i32),
+            (2, 120, 4.75, 2),
+            (1, 80, 2.25, 1),
+            (2, -500, 1.5, 1), // triggers min_y clip branch (`0x4c9f8c`)
+        ] {
+            let z_obj = WORK_BASE;
+            let draw_ctx = WORK_BASE + 0x100;
+            let rect_owner = WORK_BASE + 0x200;
+            let alt_ptr = WORK_BASE + 0x300;
+            let z_tbl = WORK_BASE + 0x1000;
+            let alt_tbl = WORK_BASE + 0x2000;
+            let setup = |mem: &mut [u8]| {
+                put32(mem, 0x6f0084, 50); // cam_y
+                put32(mem, draw_ctx + 0x20, zoom);
+                put32(mem, draw_ctx + 0x2c, rect_owner);
+                put32(mem, rect_owner + 0x68, 10);
+                put32(mem, rect_owner + 0x6c, 20);
+                put32(mem, rect_owner + 0x70, 810);
+                put32(mem, rect_owner + 0x74, 620);
+                put32(mem, z_obj + 0x28, 600); // max_y
+                for i in 0..4u32 {
+                    put32(mem, z_obj + i * 4 + 0x1c, 32); // min_y = -32
+                    put32(mem, z_obj + i * 4 + 0x48, alt_tbl);
+                    put32(mem, z_obj + i * 4 + 0x6c, 48); // floor_y_step
+                    put32(mem, z_obj + i * 4 + 0x84, 1000); // floor_z_step
+                }
+                for i in 0..8u32 {
+                    put32(mem, z_obj + i * 4, z_tbl);
+                }
+                for r in 0..600u32 {
+                    put32(mem, z_tbl + r * 4, 20000 + r * 17);
+                }
+                for a in 0..64u32 {
+                    put16(mem, alt_tbl + a * 2, (a as i16 * 13 - 20) as u16);
+                }
+                putf(mem, alt_ptr, alt_val);
+            };
+            let p = run_case(
+                false,
+                0x4c9e4d,
+                z_obj,
+                &[draw_ctx, base_y as u32, alt_ptr, floor as u32],
+                &setup,
+            );
+            let o = run_case(
+                true,
+                0x4c9e4d,
+                z_obj,
+                &[draw_ctx, base_y as u32, alt_ptr, floor as u32],
+                &setup,
+            );
+            assert_eq!(o.1, p.1, "op=34 zoom={zoom} alt={alt_val}: ESP mismatch");
+            assert_eq!(o.2, p.2, "op=34 zoom={zoom} alt={alt_val}: ACTUAL_RETURN mismatch");
+            assert_eq!(o.5, p.5, "op=34 zoom={zoom} alt={alt_val}: guest RAM mismatch");
+        }
+        assert!(d1_ok_count(34) >= ok_before + 4, "op=34 did not hit native kernel");
+
+        // Shared fixture builder for world altitude grid + HouseViewer (`0x4a9e60`, `0x4a9fd7`, `0x4b99c2`, `0x4b97eb`).
+        let setup_world_and_viewer = |mem: &mut [u8], rot: u32, cur_zoom: u32| {
+            let world = WORK_BASE + 0x400;
+            let grid = WORK_BASE + 0x500;
+            let row_ptrs = WORK_BASE + 0x600;
+            let row_data = WORK_BASE + 0x2000;
+            let viewer = WORK_BASE + 0x800;
+            let vtbl = WORK_BASE + 0x980;
+            put32(mem, 0x6e54d8, world);
+            put32(mem, 0x6e54dc, world);
+            put32(mem, 0x6f0080, 320); // cam_x
+            put32(mem, 0x6f0084, 140); // cam_y
+            put32(mem, 0x6f0088, cur_zoom);
+            put32(mem, world + 0x14, grid);
+            put32(mem, world + 0x70, 0);
+            put32(mem, world + 0x74, 63);
+            put32(mem, world + 0x78, 0);
+            put32(mem, world + 0x7c, 63);
+            put32(mem, world + 0x84, rot);
+            put32(mem, grid + 0x0c, row_ptrs);
+            for rx in 0..64u32 {
+                let r_va = row_data + rx * 256;
+                put32(mem, row_ptrs + rx * 4, r_va);
+                for ry in 0..64u32 {
+                    let q_va = (r_va + ry * 4) as usize;
+                    mem[q_va] = ((rx * 3 + ry) & 0x1f) as u8;
+                    mem[q_va + 1] = ((rx + ry * 2 + 4) & 0x1f) as u8;
+                    mem[q_va + 2] = ((rx * 2 + ry * 3 + 7) & 0x1f) as u8;
+                    mem[q_va + 3] = ((rx + ry + 11) & 0x1f) as u8;
+                }
+            }
+            // Viewer object: vtable[0] = 0x4a9fd7, half_tile_w at +0x5c, floor heights at +(0x4c - zoom)*4
+            put32(mem, viewer, vtbl);
+            put32(mem, vtbl, 0x4a9fd7);
+            put32(mem, viewer + 0x5c, 64);
+            for z in 0..4u32 {
+                put32(mem, viewer + (0x4c - z) * 4, 24 << z);
+            }
+            (world, viewer)
+        };
+
+        // ---------------------------------------------------------------------
+        // 4. op = 35: IsoTileToScreen (`0x4a9e60`) — matching/higher/lower zoom, opt_alt NULL/non-NULL
+        // ---------------------------------------------------------------------
+        let ok_before = d1_ok_count(35);
+        for (rot, cur_zoom, zoom_arg, use_opt_alt) in [
+            (0u32, 2u32, 2u32, false),
+            (1, 2, 1, false),
+            (2, 1, 2, false),
+            (3, 2, 2, true),
+        ] {
+            let out_ptr = WORK_BASE + 0x10;
+            let alt_byte_ptr = WORK_BASE + 0x20;
+            let viewer_va = WORK_BASE + 0x800;
+            let setup = |mem: &mut [u8]| {
+                setup_world_and_viewer(mem, rot, cur_zoom);
+                mem[alt_byte_ptr as usize] = 9;
+            };
+            let opt_alt = if use_opt_alt { alt_byte_ptr } else { 0 };
+            let args = [out_ptr, 12, 18, 2, zoom_arg, opt_alt];
+            let p = run_case(false, 0x4a9e60, viewer_va, &args, &setup);
+            let o = run_case(true, 0x4a9e60, viewer_va, &args, &setup);
+            assert_eq!(o.0, p.0, "op=35 rot={rot}: EAX mismatch");
+            assert_eq!(o.1, p.1, "op=35 rot={rot}: ESP mismatch");
+            assert_eq!(o.2, p.2, "op=35 rot={rot}: ACTUAL_RETURN mismatch");
+            assert_eq!(o.5, p.5, "op=35 rot={rot}: guest RAM mismatch");
+        }
+        assert!(d1_ok_count(35) >= ok_before + 4, "op=35 did not hit native kernel");
+
+        // ---------------------------------------------------------------------
+        // 5. op = 36: IsoSubtileToScreen (`0x4a9fd7`) — fx==fy, fx>fy, fx<fy across rotations
+        // ---------------------------------------------------------------------
+        let ok_before = d1_ok_count(36);
+        for (rot, sub_x, sub_y, use_opt_alt) in [
+            (0u32, 12 * 16 + 7, 15 * 16 + 7, false),  // fx == fy
+            (1, 12 * 16 + 13, 15 * 16 + 4, false),     // fx > fy
+            (2, 12 * 16 + 3, 15 * 16 + 11, false),     // fx < fy (idiv -16!)
+            (3, 12 * 16 + 2, 15 * 16 + 14, true),      // opt_alt non-NULL
+        ] {
+            let out_ptr = WORK_BASE + 0x10;
+            let alt_byte_ptr = WORK_BASE + 0x20;
+            let viewer_va = WORK_BASE + 0x800;
+            let setup = |mem: &mut [u8]| {
+                setup_world_and_viewer(mem, rot, 2);
+                mem[alt_byte_ptr as usize] = 6;
+            };
+            let opt_alt = if use_opt_alt { alt_byte_ptr } else { 0 };
+            let args = [out_ptr, sub_y as u32, sub_x as u32, 1, 2, opt_alt];
+            let p = run_case(false, 0x4a9fd7, viewer_va, &args, &setup);
+            let o = run_case(true, 0x4a9fd7, viewer_va, &args, &setup);
+            assert_eq!(o.0, p.0, "op=36 rot={rot}: EAX mismatch");
+            assert_eq!(o.1, p.1, "op=36 rot={rot}: ESP mismatch");
+            assert_eq!(o.2, p.2, "op=36 rot={rot}: ACTUAL_RETURN mismatch");
+            assert_eq!(o.5, p.5, "op=36 rot={rot}: guest RAM mismatch");
+        }
+        assert!(d1_ok_count(36) >= ok_before + 4, "op=36 did not hit native kernel");
+
+        // ---------------------------------------------------------------------
+        // 6. op = 37: Aabb8CornerProject (`0x59a1ce`: `0x59a2f5 -> 0x59a3a4`)
+        // ---------------------------------------------------------------------
+        let ok_before = d1_ok_count(37);
+        {
+            let this_va = WORK_BASE;
+            let arg_obj = WORK_BASE + 0x100;
+            let entries_va = WORK_BASE + 0x200; // 2 entries of 0x18 bytes
+            let boxes_va = WORK_BASE + 0x300;   // 2 boxes of 0x18 bytes (6 f32s)
+            let ptr_arr = WORK_BASE + 0x400;    // 2 bone pointers
+            let bone0 = WORK_BASE + 0x500;
+            let bone1 = WORK_BASE + 0x700;
+            let setup = |mem: &mut [u8]| {
+                put32(mem, this_va + 0x40, entries_va);
+                put32(mem, this_va + 0x44, entries_va + 48); // 2 entries (48 / 24 = 2)
+                put32(mem, this_va + 0x70, boxes_va);
+                put32(mem, arg_obj + 0x10, ptr_arr);
+                put32(mem, ptr_arr, bone0);
+                put32(mem, ptr_arr + 4, bone1);
+                // Force update: [entry + 0x14] != [bone + 0x130]
+                put32(mem, entries_va + 0x14, 1);
+                put32(mem, entries_va + 24 + 0x14, 1);
+                put32(mem, bone0 + 0x130, 2);
+                put32(mem, bone1 + 0x130, 3);
+                // Box 0: [-1, -2, -0.5]..[1.5, 2.5, 3.0], Box 1: [0, 1, 2]..[4, 5, 6]
+                for (i, v) in [-1.0f32, -2.0, -0.5, 1.5, 2.5, 3.0].iter().enumerate() {
+                    putf(mem, boxes_va + (i as u32) * 4, *v);
+                }
+                for (i, v) in [0.0f32, 1.0, 2.0, 4.0, 5.0, 6.0].iter().enumerate() {
+                    putf(mem, boxes_va + 24 + (i as u32) * 4, *v);
+                }
+                // Bone0 translation @ +0x4c (3 f32), 3x3 matrix @ +0xc4 (9 f32)
+                for (i, v) in [10.0f32, -5.0, 2.25].iter().enumerate() {
+                    putf(mem, bone0 + 0x4c + (i as u32) * 4, *v);
+                }
+                for (i, v) in [0.8f32, 0.6, 0.0, -0.6, 0.8, 0.0, 0.0, 0.0, 1.0]
+                    .iter()
+                    .enumerate()
+                {
+                    putf(mem, bone0 + 0xc4 + (i as u32) * 4, *v);
+                }
+                for (i, v) in [-3.0f32, 7.5, -1.0].iter().enumerate() {
+                    putf(mem, bone1 + 0x4c + (i as u32) * 4, *v);
+                }
+                for (i, v) in [1.0f32, 0.0, 0.0, 0.0, 0.5, 0.866, 0.0, -0.866, 0.5]
+                    .iter()
+                    .enumerate()
+                {
+                    putf(mem, bone1 + 0xc4 + (i as u32) * 4, *v);
+                }
+            };
+            let p = run_case(false, 0x59a1ce, this_va, &[arg_obj, 0], &setup);
+            let o = run_case(true, 0x59a1ce, this_va, &[arg_obj, 0], &setup);
+            assert_eq!(o.0 & 0xff, p.0 & 0xff, "op=37: AL mismatch");
+            assert_eq!(o.1, p.1, "op=37: ESP mismatch");
+            assert_eq!(o.2, p.2, "op=37: ACTUAL_RETURN mismatch");
+            assert_eq!(o.5, p.5, "op=37: guest RAM (output AABB @ this+0x94) mismatch");
+        }
+        assert!(d1_ok_count(37) >= ok_before + 2, "op=37 did not hit native kernel");
+
+        // ---------------------------------------------------------------------
+        // 7 & 8. op = 38 (`0x4b99c2`) & op = 39 (`0x4b97eb`) — flag(3,1)=0 & 1, opt_alt=-1 & >=0,
+        //        all 3 `0x478f70` subtile branches (`fx < fy`, `fx == fy`, `fx > fy`), and `floor == 0`
+        // ---------------------------------------------------------------------
+        let ok38_before = d1_ok_count(38);
+        let ok39_before = d1_ok_count(39);
+        let proj_cases = [
+            // (flag31, rot, opt_alt, sub_x, sub_y, floor)
+            (0u32, 0u32, -1i32, 12 * 16 + 5, 15 * 16 + 9, 1u32),  // fx < fy
+            (0, 1, -1, 12 * 16 + 7, 15 * 16 + 7, 0),               // fx == fy & floor 0 -> 1
+            (0, 2, -1, 12 * 16 + 13, 15 * 16 + 4, 2),              // fx > fy
+            (0, 3, 12, 12 * 16 + 5, 15 * 16 + 9, 1),               // explicit opt_alt
+            (1, 1, -1, 12 * 16 + 5, 15 * 16 + 9, 1),               // flag(3,1) set -> relative delta branch
+        ];
+        for (flag31, rot, opt_alt, sx, sy, floor) in proj_cases {
+            let pos_obj = WORK_BASE;
+            let coord_ptr = WORK_BASE + 0x40;
+            let draw_ctx = WORK_BASE + 0x100;
+            let z_obj = WORK_BASE + 0x200;
+            let rect_owner = WORK_BASE + 0x300;
+            let z_tbl = WORK_BASE + 0xa00;
+            let alt_tbl = WORK_BASE + 0x1800;
+            let setup = |mem: &mut [u8]| {
+                let (_, viewer) = setup_world_and_viewer(mem, rot, 2);
+                put32(mem, coord_ptr, sy as u32); // y
+                put32(mem, coord_ptr + 4, sx as u32); // x
+                putf(mem, pos_obj, sx as f32);
+                putf(mem, pos_obj + 4, sy as f32);
+                putf(mem, pos_obj + 8, 3.5);
+                put32(mem, pos_obj + 0x0c, floor);
+                put32(mem, pos_obj + 0x10, 200);
+                put32(mem, pos_obj + 0x14, 150);
+
+                put32(mem, draw_ctx + 0x18, viewer);
+                put32(mem, draw_ctx + 0x20, 2); // zoom
+                put32(mem, draw_ctx + 0x2c, rect_owner);
+                put32(mem, draw_ctx + 0x44, z_obj);
+                put32(mem, draw_ctx + 0x50, 10 * 16);
+                put32(mem, draw_ctx + 0x54, 8 * 16);
+                put32(mem, draw_ctx + 0x64, flag31);
+                put32(mem, rect_owner + 0x68, 0);
+                put32(mem, rect_owner + 0x6c, 0);
+                put32(mem, rect_owner + 0x70, 800);
+                put32(mem, rect_owner + 0x74, 600);
+                put32(mem, z_obj + 0x28, 1200);
+                for i in 0..4u32 {
+                    put32(mem, z_obj + i * 4 + 0x1c, 64);
+                    put32(mem, z_obj + i * 4 + 0x48, alt_tbl);
+                    put32(mem, z_obj + i * 4 + 0x6c, 48);
+                    put32(mem, z_obj + i * 4 + 0x84, 1000);
+                }
+                for i in 0..8u32 {
+                    put32(mem, z_obj + i * 4, z_tbl);
+                }
+                for r in 0..800u32 {
+                    put32(mem, z_tbl + r * 4, 10000 + r * 7);
+                }
+                for a in 0..64u32 {
+                    put16(mem, alt_tbl + a * 2, (a as i16 * 11) as u16);
+                }
+            };
+            // Test op=38 (`0x4b99c2`) directly
+            let p38 = run_case(false, 0x4b99c2, pos_obj, &[draw_ctx], &setup);
+            let o38 = run_case(true, 0x4b99c2, pos_obj, &[draw_ctx], &setup);
+            assert_eq!(o38.1, p38.1, "op=38 flag31={flag31}: ESP mismatch");
+            assert_eq!(o38.2, p38.2, "op=38 flag31={flag31}: ACTUAL_RETURN mismatch");
+            assert_eq!(o38.5, p38.5, "op=38 flag31={flag31}: guest RAM mismatch");
+
+            // Test op=39 (`0x4b97eb`) directly
+            let p39 = run_case(
+                false,
+                0x4b97eb,
+                pos_obj,
+                &[coord_ptr, floor, draw_ctx, opt_alt as u32],
+                &setup,
+            );
+            let o39 = run_case(
+                true,
+                0x4b97eb,
+                pos_obj,
+                &[coord_ptr, floor, draw_ctx, opt_alt as u32],
+                &setup,
+            );
+            assert_eq!(o39.1, p39.1, "op=39 flag31={flag31} alt={opt_alt}: ESP mismatch");
+            assert_eq!(o39.2, p39.2, "op=39 flag31={flag31} alt={opt_alt}: ACTUAL_RETURN mismatch");
+            assert_eq!(o39.5, p39.5, "op=39 flag31={flag31} alt={opt_alt}: guest RAM mismatch");
+        }
+        assert_eq!(
+            d1_ok_count(38),
+            ok38_before + proj_cases.len() as u64,
+            "op=38 did not hit native kernel for all cases"
+        );
+        assert_eq!(
+            d1_ok_count(39),
+            ok39_before + proj_cases.len() as u64,
+            "op=39 did not hit native kernel for all cases"
+        );
+
+        // ---------------------------------------------------------------------
+        // 9. op = 40: IsoFloorLightLookup (`0x46755a`) — unique per-tile grid across all 4 rotations
+        // ---------------------------------------------------------------------
+        let ok_before = d1_ok_count(40);
+        for rot in 0u32..4 {
+            let this_va = WORK_BASE;
+            let coord_ptr = WORK_BASE + 0x100;
+            let world = WORK_BASE + 0x200;
+            let lot_root = WORK_BASE + 0x300;
+            let t_grid = WORK_BASE + 0x400;
+            let l_grid = WORK_BASE + 0x440;
+            let t_rows = WORK_BASE + 0x500;
+            let l_rows = WORK_BASE + 0x700;
+            let t_data = WORK_BASE + 0x2000;
+            let l_data = WORK_BASE + 0x6000;
+            let setup = |mem: &mut [u8]| {
+                put32(mem, 0x6e54d8, world);
+                put32(mem, 0x6e54dc, lot_root);
+                put32(mem, world + 0x84, rot);
+                put32(mem, coord_ptr, 11 * 16 + 3); // y (tile 11)
+                put32(mem, coord_ptr + 4, 9 * 16 + 7); // x (tile 9, intentionally != y!)
+                put32(mem, lot_root + 0x28 + 4, t_grid); // floor z = 1
+                put32(mem, this_va + 0x40 + 4, l_grid); // floor z = 1
+                put32(mem, t_grid + 0x0c, t_rows);
+                put32(mem, l_grid + 0x0c, l_rows);
+                for rx in 0..64u32 {
+                    let tr = t_data + rx * 128;
+                    let lr = l_data + rx * 64;
+                    put32(mem, t_rows + rx * 4, tr);
+                    put32(mem, l_rows + rx * 4, lr);
+                    for ry in 0..64u32 {
+                        put16(mem, tr + ry * 2, 0x0001); // non-0xfffb normal tile
+                        // Unique per-(rx, ry) light value so any indexing/rotation bug fails immediately.
+                        mem[(lr + ry) as usize] = ((rx * 7 + ry * 13 + rot * 31) & 0xff) as u8;
+                    }
+                }
+            };
+            let p = run_case(false, 0x46755a, this_va, &[coord_ptr, 1], &setup);
+            let o = run_case(true, 0x46755a, this_va, &[coord_ptr, 1], &setup);
+            assert_eq!(o.1, p.1, "op=40 rot={rot}: ESP mismatch");
+            assert_eq!(o.2, p.2, "op=40 rot={rot}: ACTUAL_RETURN mismatch");
+            assert_eq!(o.3, p.3, "op=40 rot={rot}: FP_TOP mismatch");
+            assert_eq!(
+                o.4.to_bits(),
+                p.4.to_bits(),
+                "op=40 rot={rot}: x87 st(0) bits mismatch (plain={}, opt={})",
+                p.4,
+                o.4
+            );
+        }
+        assert_eq!(d1_ok_count(40), ok_before + 4, "op=40 did not hit native kernel for all cases");
     }
 }

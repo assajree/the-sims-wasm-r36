@@ -13,9 +13,11 @@ use sims_runtime::{
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use wasmtime::{StoreContextMut, Table};
+use wasmtime::{Global, Instance, StoreContextMut, Table, Val};
 
 pub const API_BASE: u32 = 0x0080_0000;
+pub const IDX_CACHE_ADDR: u32 = 0x00a2_0000;
+pub const IDX_CACHE_SIZE: u32 = 2048 * 8;
 pub const ALLOCATION_START: u32 = 0x0100_0000;
 pub const ADDRESS_LIMIT: u64 = 0x8000_0000;
 pub const MAIN_TEB: u32 = 0x1f00_0000;
@@ -132,9 +134,15 @@ pub fn map_guest_memory<M: sims_runtime::GuestMemory>(
     process
         .adopt(cmd_addr, 4096, true)
         .map_err(|e| anyhow::anyhow!("adopt(commandLine): {e}"))?;
+    let func_table_size = (metadata.func_count + 4) * 4;
     process
-        .adopt(metadata.table_addr, (metadata.func_count + 4) * 4, true)
+        .adopt(metadata.table_addr, func_table_size, true)
         .map_err(|e| anyhow::anyhow!("adopt(funcTable): {e}"))?;
+    if metadata.table_addr.saturating_add(func_table_size) <= IDX_CACHE_ADDR {
+        process
+            .adopt(IDX_CACHE_ADDR, IDX_CACHE_SIZE, true)
+            .map_err(|e| anyhow::anyhow!("adopt(idxCache): {e}"))?;
+    }
 
     for image in &plan.images {
         process
@@ -313,6 +321,35 @@ pub fn prepare_imports(
         aliases,
         trap_slot: metadata.tramp_base,
     })
+}
+
+/// Bind the 16 guest CPU register globals for a freshly-instantiated thread `Instance`.
+///
+/// Native AOT modules (Phase C2.1) define and export all 16 register globals inline inside
+/// `VMContext` for 1-load access; legacy/upstream modules import them from `env`.
+/// When exported globals are present, they are initialized from `init_values` and returned;
+/// otherwise `imported_fallback` is returned unchanged.
+pub fn resolve_register_globals<T>(
+    mut store: StoreContextMut<'_, T>,
+    instance: &Instance,
+    imported_fallback: [Global; 16],
+    init_values: [i32; 16],
+) -> Result<[Global; 16]> {
+    if instance.get_global(&mut store, REGISTER_NAMES[0]).is_none() {
+        return Ok(imported_fallback);
+    }
+    let mut exported = Vec::with_capacity(16);
+    for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+        let g = instance
+            .get_global(&mut store, name)
+            .with_context(|| format!("missing exported register global `{name}`"))?;
+        if init_values[i] != 0 {
+            g.set(&mut store, Val::I32(init_values[i]))
+                .map_err(|e| anyhow::anyhow!("init exported global {name}: {e:?}"))?;
+        }
+        exported.push(g);
+    }
+    Ok(exported.try_into().unwrap())
 }
 
 /// Wire each guest thread's private `Table` slots to its instance's trampolines & trap handler.

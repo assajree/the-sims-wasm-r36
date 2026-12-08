@@ -3,6 +3,7 @@
 pub type ValType = u8; // 0x7f i32, 0x7e i64, 0x7d f32, 0x7c f64
 
 pub const I32: ValType = 0x7f;
+pub const I64: ValType = 0x7e;
 
 pub struct Op;
 impl Op {
@@ -37,6 +38,7 @@ impl Op {
     pub const F64_STORE: u8 = 0x39;
     pub const I32_STORE8: u8 = 0x3a;
     pub const I32_STORE16: u8 = 0x3b;
+    pub const MEMORY_SIZE: u8 = 0x3f;
     pub const I32_CONST: u8 = 0x41;
     pub const F64_CONST: u8 = 0x44;
     pub const I32_EQZ: u8 = 0x45;

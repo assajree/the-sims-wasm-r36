@@ -40,6 +40,7 @@ impl Kernel {
         match api.call {
             Call::ExitThread => Ok(ScheduleOutcome::Exit { code: a[0] }),
             Call::EnterCriticalSection => {
+                self.pull_cs_mirror(p, a[0]);
                 let lock = self
                     .locks
                     .get_mut(&a[0])
@@ -47,10 +48,12 @@ impl Kernel {
                 if lock.owner.is_none() || lock.owner == Some(self.thread_id) {
                     lock.owner = Some(self.thread_id);
                     lock.depth = lock.depth.checked_add(1).ok_or(Error::InvalidRange)?;
+                    self.push_cs_mirror(p, a[0]);
                     return Ok(ScheduleOutcome::Return { value: 0 });
                 }
                 let token = self.events.lock_wait(self.thread_id)?;
                 lock.queue.push_back((self.thread_id, token));
+                self.push_cs_mirror(p, a[0]);
                 Ok(ScheduleOutcome::Wait {
                     token,
                     deadline_ms: None,

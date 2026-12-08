@@ -149,6 +149,7 @@ pub struct Kernel {
     unhandled_exception_filter: u32,
     ansi_codepage: u32,
     lcid: u32,
+    cs_mirror: bool,
 }
 impl Default for Kernel {
     fn default() -> Self {
@@ -182,10 +183,16 @@ impl Default for Kernel {
             unhandled_exception_filter: 0,
             ansi_codepage: 1252,
             lcid: 0x409,
+            cs_mirror: false,
         }
     }
 }
 impl Kernel {
+    /// Enable opt-in guest-RAM mirroring of `CRITICAL_SECTION` state
+    /// (`[owner_tid, depth, waiters, CS_MIRROR_MAGIC]`) for 0-FFI inline Wasm shims.
+    pub fn set_cs_mirror(&mut self, enabled: bool) {
+        self.cs_mirror = enabled;
+    }
     /// Configure the active Win32 locale (LCID) and ANSI codepage (e.g. `0x41e`, `874` for Thai).
     pub fn set_locale(&mut self, lcid: u32, ansi_codepage: u32) {
         self.lcid = lcid;

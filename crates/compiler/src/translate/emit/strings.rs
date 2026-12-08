@@ -1,12 +1,12 @@
 //! String instructions and repeat-prefix loops.
 
 use super::{
-    abi, emit_store, flag_narrow_alu, flag_sub, i32c, local_get, local_set, mem_at, reg, set_reg,
-    size_mask, Insn, Op, Operand, Seq, A, B, RES, T2,
+    abi, emit_store, flag_narrow_alu_opt, flag_sub_opt, i32c, local_get, local_set, mem_at, reg,
+    set_reg, size_mask, Insn, Op, Operand, Seq, A, B, RES, T2,
 };
 
 /// REP string ops: inline loop over ECX. ops[0] = operand size in bytes.
-pub(super) fn emit_string(insn: &Insn, checkpoint_import: Option<u32>) -> Seq {
+pub(super) fn emit_string(insn: &Insn, checkpoint_import: Option<u32>, emit_pf: bool) -> Seq {
     let size = match insn.ops[0] {
         Operand::Imm(v) => v as u8,
         _ => panic!("string op without size imm"),
@@ -43,13 +43,13 @@ pub(super) fn emit_string(insn: &Insn, checkpoint_import: Option<u32>) -> Seq {
         v.push(Op::I32_SUB);
         v.extend(local_set(RES));
         if size < 4 {
-            v.extend(flag_narrow_alu(crate::x86::types::Mnem::Cmp, size));
+            v.extend(flag_narrow_alu_opt(crate::x86::types::Mnem::Cmp, size, emit_pf));
         } else {
             v.extend(reg(abi::FLAGS));
             v.extend(i32c(!0x8d5));
             v.push(Op::I32_AND);
             v.extend(local_set(T2));
-            v.extend(flag_sub());
+            v.extend(flag_sub_opt(emit_pf));
             let mut flags = reg(abi::FLAGS);
             flags.extend(local_get(T2));
             flags.push(Op::I32_OR);
