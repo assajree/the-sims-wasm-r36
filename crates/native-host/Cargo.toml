@@ -46,3 +46,11 @@ wasmtime = { version = "51", default-features = false, features = [
 [profile.release]
 lto = "thin"
 opt-level = 3
+
+# Fast iteration profile for PC/x86_64 host tools, `--features jit` tests, and R36H debug builds (`--fast`).
+# Keeps `opt-level = 3` in a separate `target/release-fast/` cache without invalidating `target/release/`.
+# Never use for final R36H FPS benchmarks or GitHub releases (use `--release` with `lto = "thin"`).
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
