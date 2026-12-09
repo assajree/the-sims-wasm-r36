@@ -116,13 +116,13 @@ impl FrameMailbox {
         })
     }
 
-    /// Returns `true` if enough time (~16ms) has elapsed to warrant copying a new framebuffer.
+    /// Returns `true` if at least `min_interval` has elapsed to warrant copying a new framebuffer.
     /// Avoids cloning 960 KiB frames 600+ times/sec during unthrottled loading screens.
-    pub fn should_accept_frame(&self) -> bool {
+    pub fn should_accept_frame_with_min(&self, min_interval: Duration) -> bool {
         let guard = self.state.lock().unwrap();
         match guard.last_publish {
             None => true,
-            Some(last) => last.elapsed() >= Duration::from_millis(16),
+            Some(last) => last.elapsed() >= min_interval,
         }
     }
 
@@ -1226,6 +1226,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
         'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         _ => [0; 7],
     }
 }
@@ -1331,5 +1332,15 @@ mod tests {
         assert!((zw.ndc_bottom - zh.ndc_top).abs() < 1e-6);
         assert!((zh.uv_rect[1] - 0.75).abs() < 1e-6);
         assert_eq!(zh.uv_rect[3], 1.0);
+    }
+
+    #[test]
+    fn osd_badge_renders_slash_for_fps_cap_format() {
+        let (w, h, rgba) = render_osd_badge("FPS 30.0/30");
+        assert!(w > 50 && h == 11);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        // Verify '/' glyph has lit yellow pixels (not blank fallback).
+        let slash_rows = glyph_5x7('/');
+        assert!(slash_rows.iter().any(|&r| r != 0));
     }
 }

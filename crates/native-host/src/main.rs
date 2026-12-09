@@ -185,6 +185,45 @@ struct Args {
     /// Invert Right Stick X/Y camera pan axes (`1`/`true` = drag-style invert X/Y, `0`/`false` = standard).
     #[arg(long, default_value = "1")]
     pan_invert: String,
+
+    /// Target FPS cap (`20`, `30`, or `60`; default `30`).
+    #[arg(long, default_value_t = 30)]
+    fps_cap: u32,
+
+    /// FPS cap scope: `guest` (cap guest FPS, keep 60 Hz cursor/OSK) or `both` (cap guest + GPU display).
+    #[arg(long, default_value = "guest")]
+    fps_cap_mode: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FpsCapMode {
+    Guest,
+    Both,
+}
+
+impl FpsCapMode {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "both" | "full" | "all" => Self::Both,
+            _ => Self::Guest,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Guest => "guest",
+            Self::Both => "both",
+        }
+    }
+}
+
+fn normalize_fps_cap(raw: u32) -> u32 {
+    match raw {
+        20 | 30 | 60 => raw,
+        v if v < 25 => 20,
+        v if v < 45 => 30,
+        _ => 60,
+    }
 }
 
 fn parse_bool_flag(raw: &str, default: bool) -> bool {
@@ -540,6 +579,19 @@ fn main() -> Result<()> {
         }
     }
 
+    let fps_cap = normalize_fps_cap(args.fps_cap);
+    let fps_cap_mode = FpsCapMode::parse(&args.fps_cap_mode);
+    let guest_fps_cap = if args.headless_out.is_some() {
+        None
+    } else {
+        Some(fps_cap)
+    };
+    println!(
+        "[boot] fps_cap={} mode={}",
+        fps_cap,
+        fps_cap_mode.as_str()
+    );
+
     let headless_audio = audio_ring_opt.clone();
     let host = SharedHost::new(
         engine,
@@ -557,6 +609,7 @@ fn main() -> Result<()> {
         audio_ring_opt,
         Arc::clone(&profiler),
         snapshot_cfg,
+        guest_fps_cap,
         mono_offset_ms,
         already_restored,
     );
@@ -609,8 +662,11 @@ fn main() -> Result<()> {
         let mut osd_timer = Instant::now();
         let mut osd_frames = 0u32;
         let mut last_frame = None;
+        let display_cap_interval = (fps_cap_mode == FpsCapMode::Both && fps_cap < 60)
+            .then(|| Duration::from_secs_f64(1.0 / f64::from(fps_cap)));
+        let mut next_present_at: Option<Instant> = None;
         if args.show_fps {
-            disp.set_fps_overlay(Some("FPS 0.0"));
+            disp.set_fps_overlay(Some(&format!("FPS 0.0/{fps_cap}")));
         }
 
         loop {
@@ -643,31 +699,52 @@ fn main() -> Result<()> {
             if args.show_fps && osd_timer.elapsed() >= Duration::from_millis(500) {
                 let secs = osd_timer.elapsed().as_secs_f64();
                 let osd_fps = f64::from(osd_frames) / secs;
-                disp.set_fps_overlay(Some(&format!("FPS {osd_fps:.1}")));
+                disp.set_fps_overlay(Some(&format!("FPS {osd_fps:.1}/{fps_cap}")));
                 osd_timer = Instant::now();
                 osd_frames = 0;
             }
             if let Some(frame) = last_frame.as_ref() {
-                let present_t0 = Instant::now();
-                let cursor_snap = (!input_state.is_osk_visible())
-                    .then(|| cursor_state.active_sprite())
-                    .flatten();
-                let (cx, cy) = input_state.cursor_pos();
-                let cursor_overlay = cursor_snap.as_ref().map(|(version, sprite)| CursorOverlay {
-                    version: *version,
-                    sprite: sprite.as_ref(),
-                    game_x: cx,
-                    game_y: cy,
-                    scale: args.cursor_scale,
-                });
-                let gpu_pan = smooth_pan.gpu_pan_params(frame.cam);
-                let uv_rect = input_state.uv_rect();
-                let osk_overlay = input_state.osk_overlay();
-                disp.present(frame, uv_rect, gpu_pan, cursor_overlay, osk_overlay);
-                // Guard against non-vsync drivers spinning above 60 Hz.
-                let elapsed = present_t0.elapsed();
-                if elapsed < Duration::from_millis(4) {
-                    thread::sleep(Duration::from_millis(16).saturating_sub(elapsed));
+                let mut should_present = true;
+                if let Some(target) = next_present_at {
+                    let cur = Instant::now();
+                    if cur < target {
+                        let rem = target.saturating_duration_since(cur);
+                        thread::sleep(rem.min(Duration::from_millis(8)));
+                        should_present = false;
+                    }
+                }
+                if should_present {
+                    let present_t0 = Instant::now();
+                    let cursor_snap = (!input_state.is_osk_visible())
+                        .then(|| cursor_state.active_sprite())
+                        .flatten();
+                    let (cx, cy) = input_state.cursor_pos();
+                    let cursor_overlay = cursor_snap.as_ref().map(|(version, sprite)| CursorOverlay {
+                        version: *version,
+                        sprite: sprite.as_ref(),
+                        game_x: cx,
+                        game_y: cy,
+                        scale: args.cursor_scale,
+                    });
+                    let gpu_pan = smooth_pan.gpu_pan_params(frame.cam);
+                    let uv_rect = input_state.uv_rect();
+                    let osk_overlay = input_state.osk_overlay();
+                    disp.present(frame, uv_rect, gpu_pan, cursor_overlay, osk_overlay);
+                    let elapsed = present_t0.elapsed();
+                    if let Some(cap_iv) = display_cap_interval {
+                        if elapsed < Duration::from_millis(4) {
+                            // Non-vsync driver: pace full display interval from present start.
+                            next_present_at = Some(present_t0 + cap_iv);
+                        } else {
+                            // 60 Hz hardware VSync: wake ~4 ms before the 2nd (30 Hz) or 3rd (20 Hz)
+                            // VSync edge so SwapWindow latches cleanly without beating.
+                            next_present_at =
+                                Some(Instant::now() + cap_iv.saturating_sub(Duration::from_millis(4)));
+                        }
+                    } else if elapsed < Duration::from_millis(4) {
+                        // Guard against non-vsync drivers spinning above 60 Hz.
+                        thread::sleep(Duration::from_millis(16).saturating_sub(elapsed));
+                    }
                 }
             }
 
@@ -677,7 +754,7 @@ fn main() -> Result<()> {
                 let rss = current_rss_mib()
                     .map(|v| format!("{v:.1} MiB"))
                     .unwrap_or_else(|| "?".into());
-                println!("[perf] FPS={fps:.1} RSS={rss}");
+                println!("[perf] FPS={fps:.1}/{fps_cap} RSS={rss}");
                 fps_timer = Instant::now();
                 fps_frames = 0;
             }
@@ -3478,5 +3555,29 @@ mod promote_native_exec_tests {
             );
         }
         assert_eq!(d1_ok_count(40), ok_before + 4, "op=40 did not hit native kernel for all cases");
+    }
+}
+
+#[cfg(test)]
+mod fps_cap_tests {
+    use super::*;
+
+    #[test]
+    fn fps_cap_normalization_and_mode_parsing() {
+        assert_eq!(normalize_fps_cap(20), 20);
+        assert_eq!(normalize_fps_cap(30), 30);
+        assert_eq!(normalize_fps_cap(60), 60);
+        assert_eq!(normalize_fps_cap(0), 20);
+        assert_eq!(normalize_fps_cap(24), 20);
+        assert_eq!(normalize_fps_cap(25), 30);
+        assert_eq!(normalize_fps_cap(44), 30);
+        assert_eq!(normalize_fps_cap(45), 60);
+        assert_eq!(normalize_fps_cap(120), 60);
+
+        assert_eq!(FpsCapMode::parse("guest"), FpsCapMode::Guest);
+        assert_eq!(FpsCapMode::parse("GUEST"), FpsCapMode::Guest);
+        assert_eq!(FpsCapMode::parse("both"), FpsCapMode::Both);
+        assert_eq!(FpsCapMode::parse("BOTH"), FpsCapMode::Both);
+        assert_eq!(FpsCapMode::parse("unknown"), FpsCapMode::Guest);
     }
 }

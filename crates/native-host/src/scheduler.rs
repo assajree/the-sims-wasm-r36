@@ -78,6 +78,8 @@ pub struct RuntimeCore {
     pub storage: SaveStorage,
     last_mono_ms: f64,
     last_audio_mix_ms: f64,
+    next_frame_deadline: Option<Instant>,
+    frame_published_since_pace: bool,
 }
 
 #[derive(Clone)]
@@ -111,6 +113,7 @@ pub struct SharedHost {
     pub audio_ring: Option<Arc<AudioRingBuffer>>,
     pub profiler: Arc<BootProfiler>,
     pub snapshot_cfg: Option<SnapshotConfig>,
+    fps_cap_interval: Option<Duration>,
     mono_offset_ms: f64,
     start_instant: Instant,
     aborted: AtomicBool,
@@ -148,6 +151,7 @@ impl SharedHost {
         audio_ring: Option<Arc<AudioRingBuffer>>,
         profiler: Arc<BootProfiler>,
         snapshot_cfg: Option<SnapshotConfig>,
+        fps_cap_hz: Option<u32>,
         mono_offset_ms: f64,
         already_restored: bool,
     ) -> Arc<Self> {
@@ -155,6 +159,9 @@ impl SharedHost {
             .as_ref()
             .map(|c| save_journal_stamp(&c.save_dir))
             .unwrap_or((0, 0));
+        let fps_cap_interval = fps_cap_hz
+            .filter(|&hz| hz > 0)
+            .map(|hz| Duration::from_secs_f64(1.0 / f64::from(hz)));
         Arc::new(Self {
             engine,
             module,
@@ -168,6 +175,7 @@ impl SharedHost {
             audio_ring,
             profiler,
             snapshot_cfg,
+            fps_cap_interval,
             mono_offset_ms,
             start_instant: Instant::now(),
             aborted: AtomicBool::new(false),
@@ -194,6 +202,8 @@ impl SharedHost {
                 storage,
                 last_mono_ms: mono_offset_ms,
                 last_audio_mix_ms: 0.0,
+                next_frame_deadline: None,
+                frame_published_since_pace: false,
             }),
         })
     }
@@ -206,6 +216,61 @@ impl SharedHost {
             st.abort_reason = Some(msg);
         }
         self.turn_cv.notify_all();
+    }
+
+    /// Pace the main guest thread (`tid == 1`) after publishing a frame to honor `--fps-cap`.
+    /// Auto-bypasses during cold-boot loading (`!loader_finished`) and whenever a frame naturally
+    /// exceeds the cap interval (e.g. heavy Lot rendering or synchronous Lot loading). Releases
+    /// the cooperative turn in <=8 ms chunks so background guest threads (such as `tid=2` audio
+    /// streaming) run freely while `tid=1` waits without resetting or aborting the frame deadline,
+    /// wakes immediately on abort, and reports sleep time to `SmoothPanState` so `DynamicPanLOD`
+    /// measures real render cost rather than intentional cap sleep.
+    unsafe fn pace_guest_frame(self: &Arc<Self>, tid: u32) -> wasmtime::Result<()> {
+        let Some(interval) = self.fps_cap_interval else {
+            return Ok(());
+        };
+        if !self.loader_finished.load(Ordering::Acquire) {
+            self.core_mut().next_frame_deadline = None;
+            return Ok(());
+        }
+
+        let now = Instant::now();
+        let Some(deadline) = plan_frame_pace(&mut self.core_mut().next_frame_deadline, now, interval)
+        else {
+            return Ok(());
+        };
+
+        let sleep_t0 = now;
+        loop {
+            self.check_abort()?;
+            let cur = Instant::now();
+            if cur >= deadline {
+                break;
+            }
+            let chunk = deadline
+                .saturating_duration_since(cur)
+                .min(Duration::from_millis(8));
+            {
+                let mut st = self.turn_lock.lock().unwrap();
+                if st.active_thread == Some(tid) {
+                    st.active_thread = st.ready_queue.pop_front();
+                    self.turn_cv.notify_all();
+                }
+                if !self.is_aborted() {
+                    let _ = self.turn_cv.wait_timeout(st, chunk).unwrap();
+                }
+            }
+            self.acquire_turn(tid)?;
+            let _ = self.core_mut().kernel.set_thread(tid);
+            // Keep audio mixer & USER32 input queue serviced during long 20/30 FPS waits.
+            self.service_host_locked(tid)?;
+        }
+
+        self.smooth_pan.record_pacing_sleep(sleep_t0.elapsed());
+        let after = Instant::now();
+        self.core_mut().next_frame_deadline =
+            Some(advance_frame_deadline(deadline, after, interval));
+        Ok(())
     }
 
     #[inline]
@@ -1512,9 +1577,23 @@ fn finish_call(
                 eprintln!("[storage] flush_registry error on {}: {e}", binding.label);
             }
         }
-        if api.dll == "ddraw.dll" && host.mailbox.should_accept_frame() {
-            let dd_t0 = host.profiler.is_enabled().then(Instant::now);
+        let min_publish = if host.fps_cap_interval.is_some()
+            && host.loader_finished.load(Ordering::Acquire)
+        {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_millis(16)
+        };
+        if api.dll == "ddraw.dll" && host.mailbox.should_accept_frame_with_min(min_publish) {
             if let Some(frame) = core.kernel.take_packed_frame() {
+                // Fallback for tight loops that never hit a `PeekMessageA(0)` idle boundary:
+                // pace BEFORE publishing so `last_publish` is stamped after sleep and any
+                // follow-up dirty-rect `Surface_Blt`s in the same game frame still coalesce.
+                if tid == 1 && core.frame_published_since_pace {
+                    core.frame_published_since_pace = false;
+                    host.pace_guest_frame(tid)?;
+                }
+                let dd_t0 = host.profiler.is_enabled().then(Instant::now);
                 let live_cam = (|| -> Option<(i32, i32)> {
                     let mut buf = [0u8; 8];
                     core.process.read(crate::kernels::GLOBAL_CAM_X, &mut buf).ok()?;
@@ -1543,6 +1622,9 @@ fn finish_call(
                     host.acquire_turn(tid)?;
                     let _ = core.kernel.set_thread(tid);
                 }
+                if tid == 1 && host.fps_cap_interval.is_some() {
+                    core.frame_published_since_pace = true;
+                }
             }
         }
         if api.wake {
@@ -1561,6 +1643,17 @@ fn finish_call(
             } else {
                 host.service_host_locked(tid)?;
             }
+        }
+        // Pace at the Win32 idle message-pump boundary (`PeekMessageA` returning 0 = queue empty)
+        // rather than mid-draw between dirty-rect `Surface_Blt` calls, so multi-Blt frames never
+        // double-sleep (half-speed bug) or expose half-drawn frames while waiting for the deadline.
+        if tid == 1
+            && api.name == "PeekMessageA"
+            && value == 0
+            && core.frame_published_since_pace
+        {
+            core.frame_published_since_pace = false;
+            host.pace_guest_frame(tid)?;
         }
     }
 
@@ -2072,6 +2165,35 @@ fn format_api_error(
     ))
 }
 
+fn plan_frame_pace(
+    next_deadline: &mut Option<Instant>,
+    now: Instant,
+    interval: Duration,
+) -> Option<Instant> {
+    let deadline = match *next_deadline {
+        Some(dl) => dl,
+        None => {
+            *next_deadline = Some(now + interval);
+            return None;
+        }
+    };
+    if now >= deadline {
+        // Frame ran longer than the cap interval: advance cleanly with zero catch-up burst.
+        *next_deadline = Some(now + interval);
+        return None;
+    }
+    Some(deadline)
+}
+
+fn advance_frame_deadline(deadline: Instant, after: Instant, interval: Duration) -> Instant {
+    let next = deadline + interval;
+    if after > next {
+        after + interval
+    } else {
+        next
+    }
+}
+
 fn wall_time_ms(kind: &str) -> f64 {
     let utc_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2087,5 +2209,294 @@ fn wall_time_ms(kind: &str) -> f64 {
         utc_ms + (tm.tm_gmtoff as f64) * 1000.0
     } else {
         utc_ms
+    }
+}
+
+#[cfg(test)]
+mod frame_pacer_tests {
+    use super::*;
+
+    #[test]
+    fn paces_fast_frames_to_exact_cap_without_drift() {
+        let interval = Duration::from_secs_f64(1.0 / 30.0);
+        let t0 = Instant::now();
+        let mut next_dl: Option<Instant> = None;
+
+        // Frame 0 initializes the deadline without sleeping.
+        assert_eq!(plan_frame_pace(&mut next_dl, t0, interval), None);
+        assert_eq!(next_dl, Some(t0 + interval));
+
+        // Simulate 30 fast frames (each renders in 5 ms + 0.5 ms OS wake jitter + 0.5 ms bg thread).
+        let mut now = t0;
+        for _ in 0..30 {
+            now += Duration::from_millis(5);
+            let dl = plan_frame_pace(&mut next_dl, now, interval)
+                .expect("fast frame under 30 FPS cap must sleep until deadline");
+            // Wake slightly past deadline (simulating Linux timer slack + tid=2 handoff).
+            let after = dl + Duration::from_micros(500);
+            next_dl = Some(advance_frame_deadline(dl, after, interval));
+            now = after;
+        }
+        let total = now.duration_since(t0).as_secs_f64();
+        let fps = 30.0 / total;
+        assert!(
+            (29.5..=30.5).contains(&fps),
+            "expected ~30.0 FPS over 30 paced frames, got {fps:.2} FPS (total={total:.4}s)"
+        );
+    }
+
+    #[test]
+    fn overrunning_frame_or_lot_load_has_zero_sleep_and_zero_catchup_burst() {
+        let interval = Duration::from_secs_f64(1.0 / 30.0);
+        let t0 = Instant::now();
+        let mut next_dl = Some(t0 + interval);
+
+        // Simulate a 500 ms synchronous Lot loading stall.
+        let after_load = t0 + Duration::from_millis(500);
+        assert_eq!(plan_frame_pace(&mut next_dl, after_load, interval), None);
+        assert_eq!(next_dl, Some(after_load + interval));
+
+        // The very next fast frame (4 ms later) must still wait a full interval (no catch-up burst).
+        let next_fast = after_load + Duration::from_millis(4);
+        let dl = plan_frame_pace(&mut next_dl, next_fast, interval)
+            .expect("fast frame after stall must still be capped");
+        assert_eq!(dl, after_load + interval);
+    }
+
+    #[test]
+    fn long_preemption_during_sleep_resets_phase_cleanly() {
+        let interval = Duration::from_secs_f64(1.0 / 30.0);
+        let t0 = Instant::now();
+        let dl = t0 + interval;
+        // Suppose background thread / OS preempted us for 80 ms past `dl`.
+        let after = dl + Duration::from_millis(80);
+        let next = advance_frame_deadline(dl, after, interval);
+        assert_eq!(next, after + interval);
+    }
+
+    #[test]
+    fn multi_blt_dirty_rects_coalesce_and_pace_once_per_game_frame() {
+        // Simulate 30 game frames where each game frame issues 3 primary-surface `Surface_Blt`
+        // calls 0.2 ms apart (world + HUD + tooltip), followed by `PeekMessageA(0)`.
+        let interval = Duration::from_secs_f64(1.0 / 30.0);
+        let min_publish = Duration::from_millis(10);
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut last_publish: Option<Instant> = None;
+        let mut next_dl: Option<Instant> = None;
+        let mut pending_pace = false;
+        let mut published_frames = 0u32;
+
+        // Warmup frame 0 + 30 paced game frames.
+        for _game_frame in 0..31 {
+            // Render work (3 ms) before dirty-rect blits.
+            now += Duration::from_millis(3);
+            for _blt in 0..3 {
+                now += Duration::from_micros(200);
+                let accept = match last_publish {
+                    None => true,
+                    Some(lp) => now.saturating_duration_since(lp) >= min_publish,
+                };
+                if accept {
+                    if pending_pace {
+                        if let Some(dl) = plan_frame_pace(&mut next_dl, now, interval) {
+                            now = dl;
+                            next_dl = Some(advance_frame_deadline(dl, now, interval));
+                        }
+                    }
+                    last_publish = Some(now);
+                    published_frames += 1;
+                    pending_pace = true;
+                }
+            }
+            // Idle message-pump boundary (`PeekMessageA` returning 0).
+            if pending_pace {
+                pending_pace = false;
+                if let Some(dl) = plan_frame_pace(&mut next_dl, now, interval) {
+                    now = dl;
+                    next_dl = Some(advance_frame_deadline(dl, now, interval));
+                }
+            }
+        }
+        // Frame 0 doesn't sleep so the first 1-2 ultra-fast warmup frames may coalesce within
+        // `min_publish = 10 ms`; steady state must publish 1 frame per multi-Blt game tick (~30 FPS)
+        // rather than double-sleeping to 10–15 FPS.
+        let total = now.duration_since(t0).as_secs_f64();
+        let fps = f64::from(published_frames.saturating_sub(1)) / total;
+        assert!(
+            published_frames >= 28 && (29.0..=31.0).contains(&fps),
+            "expected ~30 FPS (1 pace per multi-Blt frame), got {fps:.2} FPS (published={published_frames}, total={total:.4}s)"
+        );
+    }
+
+    #[test]
+    fn tight_loop_without_peek_message_still_caps_and_coalesces() {
+        // Simulate an inner animation loop that never hits `PeekMessageA(0)` and issues
+        // 2 `Surface_Blt`s per 12 ms tick. Pre-publish fallback must cap at 30 FPS AND
+        // keep the 2nd Blt coalesced because `last_publish` is stamped after sleep.
+        let interval = Duration::from_secs_f64(1.0 / 30.0);
+        let min_publish = Duration::from_millis(10);
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut last_publish: Option<Instant> = None;
+        let mut next_dl: Option<Instant> = None;
+        let mut pending_pace = false;
+        let mut published_frames = 0u32;
+
+        for _tick in 0..31 {
+            now += Duration::from_millis(12);
+            for _blt in 0..2 {
+                now += Duration::from_micros(200);
+                let accept = match last_publish {
+                    None => true,
+                    Some(lp) => now.saturating_duration_since(lp) >= min_publish,
+                };
+                if accept {
+                    if pending_pace {
+                        if let Some(dl) = plan_frame_pace(&mut next_dl, now, interval) {
+                            now = dl;
+                            next_dl = Some(advance_frame_deadline(dl, now, interval));
+                        }
+                    }
+                    last_publish = Some(now);
+                    published_frames += 1;
+                    pending_pace = true;
+                }
+            }
+        }
+        let total = now.duration_since(t0).as_secs_f64();
+        let fps = f64::from(published_frames.saturating_sub(1)) / total;
+        assert!(
+            published_frames == 31 && (29.0..=31.0).contains(&fps),
+            "expected 31 published frames at ~30 FPS, got published={published_frames}, fps={fps:.2}"
+        );
+    }
+
+    #[test]
+    fn cooperative_pacing_holds_30fps_under_50hz_bg_thread_contention() {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+
+        let turn_lock = Arc::new(Mutex::new(TurnState {
+            active_thread: Some(1),
+            ready_queue: VecDeque::new(),
+            completed_waits: HashMap::new(),
+            parked_threads: HashMap::new(),
+            active_worker_count: 1,
+            abort_reason: None,
+        }));
+        let turn_cv = Arc::new(Condvar::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let bg_runs = Arc::new(AtomicU32::new(0));
+
+        // Spawn a background thread simulating `tid=2` audio streaming waking at ~50 Hz.
+        let lock_bg = Arc::clone(&turn_lock);
+        let cv_bg = Arc::clone(&turn_cv);
+        let done_bg = Arc::clone(&done);
+        let runs_bg = Arc::clone(&bg_runs);
+        let bg = thread::spawn(move || {
+            while !done_bg.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(18));
+                if done_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                // Acquire cooperative turn as tid=2.
+                {
+                    let mut st = lock_bg.lock().unwrap();
+                    if st.active_thread.is_none() && st.ready_queue.is_empty() {
+                        st.active_thread = Some(2);
+                    } else {
+                        if !st.ready_queue.contains(&2) {
+                            st.ready_queue.push_back(2);
+                        }
+                        while st.active_thread != Some(2) {
+                            if st.active_thread.is_none() && st.ready_queue.front() == Some(&2) {
+                                st.ready_queue.pop_front();
+                                st.active_thread = Some(2);
+                                break;
+                            }
+                            st = cv_bg.wait(st).unwrap();
+                        }
+                    }
+                }
+                runs_bg.fetch_add(1, Ordering::Relaxed);
+                // Short 0.5 ms audio refill work.
+                thread::sleep(Duration::from_micros(500));
+                // Release turn.
+                {
+                    let mut st = lock_bg.lock().unwrap();
+                    if st.active_thread == Some(2) {
+                        st.active_thread = st.ready_queue.pop_front();
+                        cv_bg.notify_all();
+                    }
+                }
+            }
+        });
+
+        let interval = Duration::from_secs_f64(1.0 / 30.0);
+        let mut next_dl: Option<Instant> = None;
+        let t0 = Instant::now();
+        let frames = 12u32; // ~0.40s wall time
+        for _ in 0..=frames {
+            // Simulate fast 2 ms Neighborhood/Pause render.
+            thread::sleep(Duration::from_millis(2));
+            let now = Instant::now();
+            if let Some(deadline) = plan_frame_pace(&mut next_dl, now, interval) {
+                loop {
+                    let cur = Instant::now();
+                    if cur >= deadline {
+                        break;
+                    }
+                    let chunk = deadline
+                        .saturating_duration_since(cur)
+                        .min(Duration::from_millis(8));
+                    {
+                        let mut st = turn_lock.lock().unwrap();
+                        if st.active_thread == Some(1) {
+                            st.active_thread = st.ready_queue.pop_front();
+                            turn_cv.notify_all();
+                        }
+                        let _ = turn_cv.wait_timeout(st, chunk).unwrap();
+                    }
+                    // Re-acquire turn as tid=1.
+                    let mut st = turn_lock.lock().unwrap();
+                    if st.active_thread.is_none() && st.ready_queue.is_empty() {
+                        st.active_thread = Some(1);
+                    } else if st.active_thread != Some(1) {
+                        if !st.ready_queue.contains(&1) {
+                            st.ready_queue.push_back(1);
+                        }
+                        while st.active_thread != Some(1) {
+                            if st.active_thread.is_none() && st.ready_queue.front() == Some(&1) {
+                                st.ready_queue.pop_front();
+                                st.active_thread = Some(1);
+                                break;
+                            }
+                            st = turn_cv.wait(st).unwrap();
+                        }
+                    }
+                }
+                let after = Instant::now();
+                next_dl = Some(advance_frame_deadline(deadline, after, interval));
+            }
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        done.store(true, Ordering::Release);
+        {
+            let mut st = turn_lock.lock().unwrap();
+            st.active_thread = None;
+            turn_cv.notify_all();
+        }
+        bg.join().unwrap();
+
+        let fps = f64::from(frames) / elapsed;
+        let bg_count = bg_runs.load(Ordering::Relaxed);
+        assert!(
+            (26.0..=31.5).contains(&fps),
+            "expected ~30 FPS under 50 Hz bg contention, got {fps:.2} FPS (elapsed={elapsed:.4}s)"
+        );
+        assert!(
+            bg_count >= 10,
+            "expected bg thread tid=2 to run freely during 30 FPS pacing, only ran {bg_count} times"
+        );
     }
 }

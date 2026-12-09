@@ -224,6 +224,9 @@ pub struct SmoothPanState {
     lod_shadow_skips: AtomicU64,
     lod_gc_defers: AtomicU64,
     lod_invalidates: AtomicU64,
+    /// Accumulated intentional FPS-cap sleep (microseconds) since the last `HouseViewer::Draw`
+    /// tick, subtracted from `frame_ms` so 20/30 FPS pacing never falsely triggers Dynamic Pan LOD.
+    pacing_sleep_us: AtomicU64,
 }
 
 impl SmoothPanState {
@@ -282,7 +285,17 @@ impl SmoothPanState {
             lod_shadow_skips: AtomicU64::new(0),
             lod_gc_defers: AtomicU64::new(0),
             lod_invalidates: AtomicU64::new(0),
+            pacing_sleep_us: AtomicU64::new(0),
         })
+    }
+
+    /// Record intentional guest FPS-cap pacing sleep so Dynamic Pan LOD evaluates real render time.
+    #[inline(always)]
+    pub fn record_pacing_sleep(&self, slept: Duration) {
+        let us = slept.as_micros().min(u64::MAX as u128) as u64;
+        if us > 0 {
+            self.pacing_sleep_us.fetch_add(us, Ordering::Relaxed);
+        }
     }
 
     /// Lock-free hot-path query used by `op = 16` (`CacheGcSweep`) and `op = 21` (`IsoShadowSpan`).
@@ -564,9 +577,12 @@ impl SmoothPanState {
         let cur_x = cam_x.wrapping_add(pending_dx);
         let cur_y = cam_y.wrapping_add(pending_dy);
 
-        // Update Lot heartbeat and live telemetry.
+        // Update Lot heartbeat and live telemetry (excluding intentional FPS-cap pacing sleep).
         let prev_hv_tick = st.last_hv_tick.replace(now);
-        let frame_ms = prev_hv_tick.map(|t| now.saturating_duration_since(t).as_secs_f32() * 1000.0);
+        let pacing_ms = (self.pacing_sleep_us.swap(0, Ordering::AcqRel) as f32) * 0.001;
+        let frame_ms = prev_hv_tick.map(|t| {
+            (now.saturating_duration_since(t).as_secs_f32() * 1000.0 - pacing_ms).max(0.0)
+        });
         st.lot_heartbeat = Some(now);
         st.in_lot = true;
         if !g_scrolling {
@@ -1283,5 +1299,30 @@ mod tests {
         assert_eq!(off.lod_stats(), PanLodStats::default());
         assert_eq!(PanLodMode::parse("off"), PanLodMode::Off);
         assert_eq!(PanLodMode::parse("auto"), PanLodMode::Auto);
+
+        // 3) Intentional 20 FPS pacing sleep (25 ms render + 25 ms sleep = 50 ms wall delta)
+        //    must be subtracted so Dynamic Pan LOD does not falsely trigger.
+        let paced = SmoothPanState::new_with_lod(PanMode::Smooth, 320.0, false, PanLodMode::Auto);
+        let _ = paced.guest_house_viewer_tick_at(1000, 500, 0, 0, 2, 0, HUD_TOP_LIVE, false, t0);
+        assert!(!paced.update_stick_at(1.0, 0.0, 0.05, t0 + Duration::from_millis(20)));
+        for i in 1..=5u64 {
+            paced.record_pacing_sleep(Duration::from_millis(28));
+            let _ = paced.guest_house_viewer_tick_at(
+                1000 + (i as i32) * 16,
+                500,
+                0,
+                0,
+                2,
+                0,
+                HUD_TOP_LIVE,
+                true,
+                t0 + Duration::from_millis(20 + i * 52),
+            );
+            assert!(
+                !paced.is_pan_lod_active(),
+                "20 FPS pacing sleep should not falsely trigger Dynamic Pan LOD"
+            );
+        }
+        assert_eq!(paced.lod_stats().activations, 0);
     }
 }

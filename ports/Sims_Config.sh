@@ -167,6 +167,8 @@ SIMS_SWAP_AB="auto"
 SIMS_SPLASH_SECONDS="30"
 SIMS_FONT_BOOST="0"
 SIMS_SHOW_FPS="0"
+SIMS_FPS_CAP="30"
+SIMS_FPS_CAP_MODE="guest"
 SIMS_PAN_MODE="smooth"
 SIMS_PAN_SPEED="320"
 SIMS_PAN_INVERT="1"
@@ -205,6 +207,8 @@ SIMS_SWAP_AB="${SIMS_SWAP_AB}"
 SIMS_SPLASH_SECONDS="${SIMS_SPLASH_SECONDS}"
 SIMS_FONT_BOOST="${SIMS_FONT_BOOST}"
 SIMS_SHOW_FPS="${SIMS_SHOW_FPS}"
+SIMS_FPS_CAP="${SIMS_FPS_CAP}"
+SIMS_FPS_CAP_MODE="${SIMS_FPS_CAP_MODE}"
 SIMS_PAN_MODE="${SIMS_PAN_MODE}"
 SIMS_PAN_SPEED="${SIMS_PAN_SPEED}"
 SIMS_PAN_INVERT="${SIMS_PAN_INVERT}"
@@ -455,14 +459,18 @@ menu_settings() {
     while true; do
         local fps_label="OFF"
         [ "$SIMS_SHOW_FPS" = "1" ] && fps_label="ON"
+        local fps_mode_label="Guest (60Hz Cursor)"
+        [ "$SIMS_FPS_CAP_MODE" = "both" ] && fps_mode_label="Both (Max Battery)"
         if ! run_menu "Game Settings (sims.cfg)" "\nSelect a setting to modify:" "$last_opt" \
-            "LANG"   "Language          : $SIMS_LANG" \
-            "SWAPAB" "A/B Click Mapping : $SIMS_SWAP_AB" \
-            "SPEED"  "Cursor Speed      : $SIMS_CURSOR_SPEED px/s" \
-            "FPS"    "Show FPS Overlay  : $fps_label" \
-            "FILTER" "Scaling Filter    : $SIMS_FILTER" \
-            "FONT"   "Thai Font Boost   : +$SIMS_FONT_BOOST px" \
-            "SPLASH" "Splash Delay      : ${SIMS_SPLASH_SECONDS}s"; then
+            "LANG"    "Language          : $SIMS_LANG" \
+            "SWAPAB"  "A/B Click Mapping : $SIMS_SWAP_AB" \
+            "SPEED"   "Cursor Speed      : $SIMS_CURSOR_SPEED px/s" \
+            "FPS"     "Show FPS Overlay  : $fps_label" \
+            "FPSCAP"  "FPS Cap           : ${SIMS_FPS_CAP} FPS" \
+            "FPSMODE" "FPS Cap Mode      : $fps_mode_label" \
+            "FILTER"  "Scaling Filter    : $SIMS_FILTER" \
+            "FONT"    "Thai Font Boost   : +$SIMS_FONT_BOOST px" \
+            "SPLASH"  "Splash Delay      : ${SIMS_SPLASH_SECONDS}s"; then
             return
         fi
         last_opt="$PICK"
@@ -504,6 +512,25 @@ menu_settings() {
                     SIMS_SHOW_FPS="$PICK"
                     save_sims_cfg
                     show_msg "Saved" "  SIMS_SHOW_FPS set to $SIMS_SHOW_FPS."
+                fi
+                ;;
+            FPSCAP)
+                if run_menu "FPS Cap" "\nSelect target FPS cap (auto-bypassed during loading):" "$SIMS_FPS_CAP" \
+                    "20" "20 FPS (Max battery saving / lowest heat)" \
+                    "30" "30 FPS (Recommended: steady pacing & battery)" \
+                    "60" "60 FPS (Full speed / 60 Hz VSync)"; then
+                    SIMS_FPS_CAP="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_FPS_CAP set to ${SIMS_FPS_CAP} FPS."
+                fi
+                ;;
+            FPSMODE)
+                if run_menu "FPS Cap Mode" "\nSelect what the FPS cap applies to:" "$SIMS_FPS_CAP_MODE" \
+                    "guest" "Guest Only (Smooth 60 Hz Cursor & OSK)" \
+                    "both"  "Guest + GPU Display (Max Battery Saving)"; then
+                    SIMS_FPS_CAP_MODE="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_FPS_CAP_MODE set to $SIMS_FPS_CAP_MODE."
                 fi
                 ;;
             FILTER)
@@ -579,6 +606,8 @@ menu_maintenance() {
                 SIMS_SPLASH_SECONDS="30"
                 SIMS_FONT_BOOST="0"
                 SIMS_SHOW_FPS="0"
+                SIMS_FPS_CAP="30"
+                SIMS_FPS_CAP_MODE="guest"
                 SIMS_PAN_MODE="smooth"
                 SIMS_PAN_SPEED="320"
                 SIMS_PAN_INVERT="1"
@@ -607,7 +636,7 @@ load_controls_cfg
 
 MAIN_LAST="1"
 while true; do
-    if ! run_menu "The Sims 1 Config Manager" "\nLang: $SIMS_LANG | Preset: $CTRL_PRESET | FPS: $SIMS_SHOW_FPS\nSelect a category:" "$MAIN_LAST" \
+    if ! run_menu "The Sims 1 Config Manager" "\nLang: $SIMS_LANG | Cap: ${SIMS_FPS_CAP} (${SIMS_FPS_CAP_MODE}) | OSD: $SIMS_SHOW_FPS\nSelect a category:" "$MAIN_LAST" \
         "1" "Control Presets & View Mapping" \
         "2" "Remap Gamepad Buttons (controls.cfg)" \
         "3" "Game Settings (sims.cfg)" \
