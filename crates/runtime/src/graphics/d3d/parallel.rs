@@ -10,12 +10,26 @@ use super::raster::{BandTarget, Options, PreparedTri, Target};
 /// Minimum prepared triangle count to justify waking worker threads.
 #[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_MIN_TRIS: usize = 8;
+/// Minimum total triangle bounding-box pixel area required alongside `PARALLEL_MIN_TRIS`
+/// so small multi-triangle meshes (e.g. distant Sim heads/hands) stay single-threaded.
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_MIN_TRIS_AREA: u64 = 1536;
 /// Minimum total triangle bounding-box pixel area to justify waking worker threads.
 #[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_MIN_AREA: u64 = 4096;
 /// Minimum scanlines per band so workers do real shading work rather than fighting overhead.
 #[cfg(not(target_arch = "wasm32"))]
 const MIN_ROWS_PER_BAND: i32 = 4;
+
+/// Decide whether a prepared triangle batch justifies waking the horizontal-band worker pool.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn should_use_parallel(max_bands: usize, tri_count: usize, total_area: u64, span_rows: i32) -> bool {
+    max_bands >= 2
+        && (total_area >= PARALLEL_MIN_AREA
+            || (tri_count >= PARALLEL_MIN_TRIS && total_area >= PARALLEL_MIN_TRIS_AREA))
+        && span_rows >= MIN_ROWS_PER_BAND * 2
+}
 
 /// Rasterize all prepared triangles onto `target`, automatically using the persistent
 /// horizontal-band worker pool on multi-core native hosts when the workload is large enough.
@@ -35,10 +49,7 @@ pub(super) fn rasterize_triangles(
     {
         let span_rows = max_y - min_y + 1;
         let max_bands = pool_max_bands();
-        if max_bands >= 2
-            && (tris.len() >= PARALLEL_MIN_TRIS || total_area >= PARALLEL_MIN_AREA)
-            && span_rows >= MIN_ROWS_PER_BAND * 2
-        {
+        if should_use_parallel(max_bands, tris.len(), total_area, span_rows) {
             let bands = (span_rows / MIN_ROWS_PER_BAND)
                 .clamp(2, max_bands as i32) as usize;
             return rasterize_parallel_bands(target, options, tris, min_y, max_y, bands);
@@ -790,6 +801,105 @@ mod tests {
             assert_eq!(par_px, ref_px, "stress iter {iter} bands={bands}: pixel count");
             assert_eq!(par_pix, ref_pix, "stress iter {iter} bands={bands}: color");
             assert_eq!(par_z, ref_z, "stress iter {iter} bands={bands}: depth");
+        }
+    }
+
+    #[test]
+    fn area_gate_thresholds_and_bit_exact_parity() {
+        // Gate unit checks: `tris >= 8` requires `area >= 1536`, while `tris < 8` requires `area >= 4096`.
+        assert!(!should_use_parallel(4, PARALLEL_MIN_TRIS, PARALLEL_MIN_TRIS_AREA - 1, 32));
+        assert!(should_use_parallel(4, PARALLEL_MIN_TRIS, PARALLEL_MIN_TRIS_AREA, 32));
+        assert!(!should_use_parallel(4, PARALLEL_MIN_TRIS - 1, PARALLEL_MIN_AREA - 1, 32));
+        assert!(should_use_parallel(4, PARALLEL_MIN_TRIS - 1, PARALLEL_MIN_AREA, 32));
+        assert!(!should_use_parallel(4, PARALLEL_MIN_TRIS, PARALLEL_MIN_AREA, MIN_ROWS_PER_BAND * 2 - 1));
+        assert!(!should_use_parallel(1, PARALLEL_MIN_TRIS, PARALLEL_MIN_AREA, 32));
+
+        let width = 128u32;
+        let height = 128u32;
+        let pitch = width * 2;
+        let z_pitch = width * 2;
+        let options = make_options(width, height, 0, 0, 1, None);
+
+        // Build two >= 8-triangle batches:
+        //   1) `small` (`area < 1536`): stays single-threaded under `rasterize_triangles`.
+        //   2) `medium` (`1536 <= area < 4096`): dispatches to the parallel pool.
+        for (label, tri_size, expect_parallel) in [("small", 8.0f64, false), ("medium", 16.0f64, true)] {
+            let raw_tris: Vec<[[f64; 7]; 3]> = (0..10u32)
+                .map(|i| {
+                    let x0 = 8.0 + (i % 5) as f64 * 22.0;
+                    let y0 = 12.0 + (i / 5) as f64 * 48.0;
+                    [
+                        [x0, y0, 0.5 - i as f64 * 0.02, 1.0, (0xff3060a0u32 + i * 0x00090705) as f64, 0.0, 0.0],
+                        [x0 + tri_size, y0 + 2.0, 0.45 - i as f64 * 0.02, 1.0, (0xffa06030u32 + i * 0x00050907) as f64, 1.0, 0.0],
+                        [x0 + tri_size * 0.5, y0 + tri_size, 0.4 - i as f64 * 0.02, 1.0, (0xff60a030u32 + i * 0x00070509) as f64, 0.5, 1.0],
+                    ]
+                })
+                .collect();
+
+            let mut prepared = Vec::new();
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            let mut total_area = 0u64;
+            for &tri in &raw_tris {
+                if let Some(p) = PreparedTri::prepare(width, height, &options, tri) {
+                    min_y = min_y.min(p.top);
+                    max_y = max_y.max(p.bottom);
+                    total_area = total_area.saturating_add(p.bbox_area());
+                    prepared.push(p);
+                }
+            }
+            assert!(prepared.len() >= PARALLEL_MIN_TRIS, "{label}: expected >= 8 tris");
+            let span_rows = max_y - min_y + 1;
+            if expect_parallel {
+                assert!(
+                    (PARALLEL_MIN_TRIS_AREA..PARALLEL_MIN_AREA).contains(&total_area),
+                    "{label}: expected area in [1536, 4096), got {total_area}"
+                );
+            } else {
+                assert!(
+                    total_area < PARALLEL_MIN_TRIS_AREA,
+                    "{label}: expected area < 1536, got {total_area}"
+                );
+            }
+            assert_eq!(
+                should_use_parallel(4, prepared.len(), total_area, span_rows),
+                expect_parallel,
+                "{label}: gate decision mismatch"
+            );
+
+            let mut ref_pix = vec![0x42u8; (pitch * height) as usize];
+            let mut ref_z = vec![0xffu8; (z_pitch * height) as usize];
+            let ref_px = {
+                let mut t = Target {
+                    pixels: &mut ref_pix,
+                    width,
+                    height,
+                    pitch,
+                    bpp: 16,
+                    depth: &mut [],
+                    native_depth: Some((&mut ref_z, z_pitch)),
+                };
+                rasterize_single(&mut t, &options, &prepared, min_y, max_y)
+            };
+
+            let mut auto_pix = vec![0x42u8; (pitch * height) as usize];
+            let mut auto_z = vec![0xffu8; (z_pitch * height) as usize];
+            let auto_px = {
+                let mut t = Target {
+                    pixels: &mut auto_pix,
+                    width,
+                    height,
+                    pitch,
+                    bpp: 16,
+                    depth: &mut [],
+                    native_depth: Some((&mut auto_z, z_pitch)),
+                };
+                rasterize_triangles(&mut t, &options, &prepared, min_y, max_y, total_area)
+            };
+
+            assert_eq!(auto_px, ref_px, "{label}: pixel count mismatch");
+            assert_eq!(auto_pix, ref_pix, "{label}: color buffer mismatch");
+            assert_eq!(auto_z, ref_z, "{label}: native depth mismatch");
         }
     }
 }

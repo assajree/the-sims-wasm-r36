@@ -2471,3 +2471,2552 @@ pub(super) fn emit_iso_wall_cols_with_early_out(nk_import: u32) -> Seq {
     code.extend([Op::I32_EQZ, Op::BR_IF, 0, Op::RETURN, Op::END]);
     code
 }
+
+// =============================================================================
+// Sub-phase E2.1 — Dirty-Rect Top-Cull, Empty-Tile Skip, Shadow LOD Pre-check,
+// and 0-FFI Inline Wasm Leaf Kernels (`0x4aef32`, `0x46755a`, `0x4a9e60`, `0x4b97eb`)
+// =============================================================================
+
+fn sign_extend_i8(val: Seq) -> Seq {
+    binary(binary(val, i32c(24), Op::I32_SHL), i32c(24), Op::I32_SHR_S)
+}
+
+fn sign_extend_i16(val: Seq) -> Seq {
+    binary(binary(val, i32c(16), Op::I32_SHL), i32c(16), Op::I32_SHR_S)
+}
+
+fn load_f32_as_f64(addr: Seq) -> Seq {
+    let mut code = load(addr, Op::F32_LOAD, 2);
+    code.push(Op::F64_PROMOTE_F32);
+    code
+}
+
+fn f64_round_f32(val: Seq) -> Seq {
+    let mut code = val;
+    code.push(Op::F32_DEMOTE_F64);
+    code.push(Op::F64_PROMOTE_F32);
+    code
+}
+
+fn store_f64_as_f32(addr: Seq, val: Seq) -> Seq {
+    let mut code = addr;
+    code.extend(val);
+    code.push(Op::F32_DEMOTE_F64);
+    code.extend([Op::F32_STORE, 2, 0]);
+    code
+}
+
+fn store_u8(addr: Seq, val: Seq) -> Seq {
+    let mut code = addr;
+    code.extend(val);
+    code.extend([Op::I32_STORE8, 0, 0]);
+    code
+}
+
+/// Emit guard: branch to `fallback_depth` unless `f64` local `l` is finite (`l - l == 0.0`).
+fn guard_f64_finite(l: u32, fallback_depth: u32) -> Seq {
+    let mut code = binary(
+        binary(local_get(l), local_get(l), Op::F64_SUB),
+        f64c(0.0),
+        Op::F64_EQ,
+    );
+    code.push(Op::I32_EQZ);
+    code.push(Op::BR_IF);
+    code.extend(crate::wasm::leb::uleb(fallback_depth));
+    code
+}
+
+/// Emit guard: branch to `fallback_depth` unless `lo <= l <= hi` (also rejects NaN/±Inf).
+fn guard_f64_range(l: u32, lo: f64, hi: f64, fallback_depth: u32) -> Seq {
+    let mut code = binary(local_get(l), f64c(lo), Op::F64_GE);
+    code.extend(binary(local_get(l), f64c(hi), Op::F64_LE));
+    code.push(Op::I32_AND);
+    code.push(Op::I32_EQZ);
+    code.push(Op::BR_IF);
+    code.extend(crate::wasm::leb::uleb(fallback_depth));
+    code
+}
+
+/// Emit guard: branch to `fallback_depth` if `within_length(addr, len)` is false.
+fn guard_within(addr: Seq, len: Seq, fallback_depth: u32) -> Seq {
+    let mut code = within_length(addr, len);
+    code.push(Op::I32_EQZ);
+    code.push(Op::BR_IF);
+    code.extend(crate::wasm::leb::uleb(fallback_depth));
+    code
+}
+
+/// Rotate `(rx_local, ry_local)` (holding low-byte tile coordinates) by `neg_rot_local` (`0..=3`)
+/// via the `0x6de81c` LUT (exact mirror of `0x434ffd`). Uses `T1` as scratch.
+fn emit_rot_tile_xy_lut(
+    rx_local: u32,
+    ry_local: u32,
+    neg_rot_local: u32,
+    fallback_depth: u32,
+) -> Seq {
+    let mut code = local_get(neg_rot_local);
+    code.extend([Op::IF, 0x40]); // depth +1
+    // row = (neg_rot << 6) + (i8)rx - 0x40
+    let sx = sign_extend_i8(local_get(rx_local));
+    let sy = sign_extend_i8(local_get(ry_local));
+    let row = binary(
+        binary(
+            binary(local_get(neg_rot_local), i32c(6), Op::I32_SHL),
+            sx,
+            Op::I32_ADD,
+        ),
+        i32c(0x40),
+        Op::I32_SUB,
+    );
+    let idx = binary(
+        binary(binary(row, i32c(6), Op::I32_SHL), sy, Op::I32_ADD),
+        i32c(1),
+        Op::I32_SHL,
+    );
+    code.extend(binary(i32c(0x6de81cu32 as i32), idx, Op::I32_ADD));
+    code.extend(local_set(T1));
+    code.extend(guard_within(local_get(T1), i64c(2), fallback_depth + 1));
+    code.extend(load(local_get(T1), Op::I32_LOAD8_U, 0));
+    code.extend(local_set(rx_local));
+    code.extend(load(
+        binary(local_get(T1), i32c(1), Op::I32_ADD),
+        Op::I32_LOAD8_U,
+        0,
+    ));
+    code.extend(local_set(ry_local));
+    code.push(Op::END);
+    code
+}
+
+/// Mid-function inline Wasm `rect.top` cull at `0x4ad76a -> 0x4ad798` inside `0x4ad6cc` Loop 1.
+/// Mirrors Loop 2's exact check (`0x4ad924..0x4ad92f`): skips diagonal rows entirely above
+/// `rect.top` (`y_screen + [esi + 0x60] < (i16)[ebx]`) when `iso_cull_disabled == 0`.
+pub(super) fn emit_iso_bounds_top_cull(successor: i32, depth: i32) -> Seq {
+    let mut code = vec![Op::BLOCK, 0x40]; // br 0 -> fall through to normal 0x4ad76a
+
+    // Check shared host flag: `iso_cull_disabled == 0`.
+    let flag_addr = (abi::HOST_FLAGS_ADDR + abi::HOST_FLAG_ISO_CULL_DISABLED_OFFSET) as i32;
+    code.extend(guard_within(i32c(flag_addr), i64c(4), 0));
+    code.extend(load(i32c(flag_addr), Op::I32_LOAD, 2));
+    code.extend([Op::BR_IF, 0]);
+
+    // Guard ebp >= 0x24, esi != 0, ebx != 0, and memory bounds.
+    code.extend(binary(reg(abi::EBP), i32c(0x24), Op::I32_LT_U));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(reg(abi::ESI));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(reg(abi::EBX));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(
+        binary(reg(abi::EBP), i32c(0x24), Op::I32_SUB),
+        i64c(4),
+        0,
+    ));
+    code.extend(guard_within(reg(abi::ESI), i64c(0x64), 0));
+    code.extend(guard_within(reg(abi::EBX), i64c(2), 0));
+
+    // T1 = y_screen ([ebp - 0x24]) + max_tile_h ([esi + 0x60])
+    code.extend(binary(
+        load(
+            binary(reg(abi::EBP), i32c(0x24), Op::I32_SUB),
+            Op::I32_LOAD,
+            2,
+        ),
+        load(
+            binary(reg(abi::ESI), i32c(0x60), Op::I32_ADD),
+            Op::I32_LOAD,
+            2,
+        ),
+        Op::I32_ADD,
+    ));
+    // T2 = rect.top ((i16)[ebx])
+    code.extend(load(reg(abi::EBX), Op::I32_LOAD16_S, 1));
+    // If T1 >= rect.top -> cannot cull, fall through (br 0).
+    code.extend([Op::I32_GE_S, Op::BR_IF, 0]);
+
+    // Cull entire diagonal row: jump directly to `0x4ad798` (`and [ebp-4], 0; jmp 0x4ad8c1`).
+    code.extend(i32c(successor));
+    code.extend(local_set(crate::translate::layout::NEXT));
+    code.push(Op::BR);
+    code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
+    code.push(Op::END);
+    code
+}
+
+/// Mid-function inline Wasm empty-tile fast-skip at `0x4adba1 -> 0x4aedfc` inside `0x4adabb`.
+/// When `iso_cull_disabled == 0`, checks `obj_id == 0` plus floor-specific visibility conditions
+/// (Floor 1 overlay/pool, Floor >= 2 floor_id & build-mode grid) before jumping straight to
+/// `0x4aedfc`, skipping 6 redundant per-tile helper calls on empty tiles.
+pub(super) fn emit_iso_floor_tile_skip(successor: i32, depth: i32) -> Seq {
+    const L_RX: u32 = 15;
+    const L_RY: u32 = 16;
+    const L_RZ: u32 = 17;
+    const L_FLOOR: u32 = 18;
+    const L_WORLD: u32 = 19;
+    const L_LOT: u32 = 20;
+    const L_PTR: u32 = 21;
+
+    let mut code = vec![Op::BLOCK, 0x40]; // br 0 -> fall through to normal 0x4adba1
+
+    // 1. Check shared host flag: `iso_cull_disabled == 0`.
+    let flag_addr = (abi::HOST_FLAGS_ADDR + abi::HOST_FLAG_ISO_CULL_DISABLED_OFFSET) as i32;
+    code.extend(guard_within(i32c(flag_addr), i64c(4), 0));
+    code.extend(load(i32c(flag_addr), Op::I32_LOAD, 2));
+    code.extend([Op::BR_IF, 0]);
+
+    // 2. Guard stack frame `[ebp - 0xdc .. ebp + 0x28]` (0x104 bytes) and world/lot globals.
+    code.extend(binary(reg(abi::EBP), i32c(0xdc), Op::I32_LT_U));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(guard_within(
+        binary(reg(abi::EBP), i32c(0xdc), Op::I32_SUB),
+        i64c(0x104),
+        0,
+    ));
+    code.extend(guard_within(i32c(0x6e54d8), i64c(8), 0));
+
+    // 3. Load rotated tile coords `(rx, ry, rz)` (`[ebp-0x14..ebp-0x12]`) and `floor` (`[ebp+0x24]`).
+    code.extend(load(
+        binary(reg(abi::EBP), i32c(0x14), Op::I32_SUB),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(L_RX));
+    code.extend(load(
+        binary(reg(abi::EBP), i32c(0x13), Op::I32_SUB),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(L_RY));
+    code.extend(load(
+        binary(reg(abi::EBP), i32c(0x12), Op::I32_SUB),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(L_RZ));
+    code.extend(load(
+        binary(reg(abi::EBP), i32c(0x24), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_FLOOR));
+
+    // Guard rx >= 0, ry >= 0, 0 <= rz <= 8, floor >= 1.
+    code.extend(binary(local_get(L_RX), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(binary(local_get(L_RY), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(binary(local_get(L_RZ), i32c(8), Op::I32_GT_U));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(binary(local_get(L_FLOOR), i32c(1), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 0]);
+
+    // 4. Load `world = [0x6e54d8]` and `lot = [0x6e54dc]`.
+    code.extend(load(i32c(0x6e54d8), Op::I32_LOAD, 2));
+    code.extend(local_set(L_WORLD));
+    code.extend(load(i32c(0x6e54dc), Op::I32_LOAD, 2));
+    code.extend(local_set(L_LOT));
+    code.extend(local_get(L_WORLD));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(local_get(L_LOT));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    // world needs up to `0x38 + 8*4 + 4 = 0x5c`; lot needs up to `0x60 + 4 = 0x64`.
+    code.extend(guard_within(local_get(L_WORLD), i64c(0x5c), 0));
+    code.extend(guard_within(local_get(L_LOT), i64c(0x64), 0));
+
+    // Helper closure to dereference a 2D `[grid + 0x0c][rx][ry]` table (or `[pool_obj + 0x10][rx][ry]`).
+    let emit_2d_elem_addr = |code: &mut Seq,
+                             grid_addr: Seq,
+                             rows_off: i32,
+                             elem_shift: i32,
+                             fb: u32| {
+        code.extend(load(grid_addr, Op::I32_LOAD, 2));
+        code.extend(local_set(L_PTR));
+        code.extend(local_get(L_PTR));
+        code.push(Op::I32_EQZ);
+        code.push(Op::BR_IF);
+        code.extend(crate::wasm::leb::uleb(fb));
+        code.extend(guard_within(local_get(L_PTR), i64c((rows_off + 4) as i64), fb));
+
+        code.extend(load(
+            binary(local_get(L_PTR), i32c(rows_off), Op::I32_ADD),
+            Op::I32_LOAD,
+            2,
+        ));
+        code.extend(local_set(L_PTR));
+        code.extend(local_get(L_PTR));
+        code.push(Op::I32_EQZ);
+        code.push(Op::BR_IF);
+        code.extend(crate::wasm::leb::uleb(fb));
+        code.extend(guard_within(
+            local_get(L_PTR),
+            binary(
+                extend(binary(local_get(L_RX), i32c(1), Op::I32_ADD)),
+                i64c(2),
+                Op::I64_SHL,
+            ),
+            fb,
+        ));
+
+        code.extend(load(
+            binary(
+                local_get(L_PTR),
+                binary(local_get(L_RX), i32c(2), Op::I32_SHL),
+                Op::I32_ADD,
+            ),
+            Op::I32_LOAD,
+            2,
+        ));
+        code.extend(local_set(L_PTR));
+        code.extend(local_get(L_PTR));
+        code.push(Op::I32_EQZ);
+        code.push(Op::BR_IF);
+        code.extend(crate::wasm::leb::uleb(fb));
+        let row_need = if elem_shift == 0 {
+            extend(binary(local_get(L_RY), i32c(1), Op::I32_ADD))
+        } else {
+            binary(
+                extend(binary(local_get(L_RY), i32c(1), Op::I32_ADD)),
+                i64c(i64::from(elem_shift)),
+                Op::I64_SHL,
+            )
+        };
+        code.extend(guard_within(local_get(L_PTR), row_need, fb));
+        let elem_off = if elem_shift == 0 {
+            local_get(L_RY)
+        } else {
+            binary(local_get(L_RY), i32c(elem_shift), Op::I32_SHL)
+        };
+        code.extend(binary(local_get(L_PTR), elem_off, Op::I32_ADD));
+        code.extend(local_set(L_PTR));
+    };
+
+    // 5. Check `obj_id == 0`: `u16[[[[world + rz*4 + 0x38] + 0x0c] + rx*4] + ry*2]` (`0x492b33`).
+    emit_2d_elem_addr(
+        &mut code,
+        binary(
+            binary(local_get(L_WORLD), i32c(0x38), Op::I32_ADD),
+            binary(local_get(L_RZ), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        0x0c,
+        1,
+        0,
+    );
+    code.extend(load(local_get(L_PTR), Op::I32_LOAD16_U, 1));
+    code.extend([Op::BR_IF, 0]); // obj_id != 0 -> fall through
+
+    // 6. Branch on `floor == 1` vs `floor >= 2`.
+    code.extend(binary(local_get(L_FLOOR), i32c(1), Op::I32_EQ));
+    code.extend([Op::IF, 0x40]); // depth +1 (fallback = br 1)
+
+    // 6a. Floor 1 overlay flag `[0x6f0668]` must be 0.
+    code.extend(guard_within(i32c(0x6f0668), i64c(4), 1));
+    code.extend(load(i32c(0x6f0668), Op::I32_LOAD, 2));
+    code.extend([Op::BR_IF, 1]);
+
+    // 6b. Floor 1 pool byte `u8[[[[lot + 0x60] + 0x10] + rx*4] + ry]` must be > 0x10 (unsigned).
+    emit_2d_elem_addr(
+        &mut code,
+        binary(local_get(L_LOT), i32c(0x60), Op::I32_ADD),
+        0x10,
+        0,
+        1,
+    );
+    code.extend(binary(
+        load(local_get(L_PTR), Op::I32_LOAD8_U, 0),
+        i32c(0x10),
+        Op::I32_LE_U,
+    ));
+    code.extend([Op::BR_IF, 1]);
+
+    code.push(Op::ELSE); // Floor >= 2 (depth +1, fallback = br 1)
+
+    // 6c. Guard `0x6c7238..0x6c723c` (covers `u16[0x6c7238]` build grid + `u8[0x6c723b]` draw floors).
+    code.extend(guard_within(i32c(0x6c7238), i64c(4), 1));
+
+    // If `u8[0x6c723b] != 0`, check `floor_id == 0`: `u16[[[[lot + rz*4 + 0x20] + 0x0c] + rx*4] + ry*2]`.
+    code.extend(load(i32c(0x6c723b), Op::I32_LOAD8_U, 0));
+    code.extend([Op::IF, 0x40]); // depth +2 (fallback = br 2)
+    emit_2d_elem_addr(
+        &mut code,
+        binary(
+            binary(local_get(L_LOT), i32c(0x20), Op::I32_ADD),
+            binary(local_get(L_RZ), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        0x0c,
+        1,
+        2,
+    );
+    code.extend(load(local_get(L_PTR), Op::I32_LOAD16_U, 1));
+    code.extend([Op::BR_IF, 2]); // floor_id != 0 -> fall through
+    code.push(Op::END);
+
+    // 6d. Build-mode grid guard (`0x4ae76f..0x4ae7bb`):
+    //     if `u16[0x6c7238] != 0 && u32[ebp - 0xdc] != 0 && floor == [this + 0x18]`:
+    //       if `(grid_byte & 1) != 0` -> fall through!
+    code.extend(load(i32c(0x6c7238), Op::I32_LOAD16_U, 1));
+    code.extend([Op::IF, 0x40]); // depth +2 (fallback = br 2)
+    code.extend(load(
+        binary(reg(abi::EBP), i32c(0xdc), Op::I32_SUB),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend([Op::IF, 0x40]); // depth +3 (fallback = br 3)
+    code.extend(load(
+        binary(reg(abi::EBP), i32c(0x1c), Op::I32_SUB),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_PTR));
+    code.extend(local_get(L_PTR));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 3]);
+    code.extend(guard_within(local_get(L_PTR), i64c(0x1c), 3));
+    code.extend(binary(
+        local_get(L_FLOOR),
+        load(
+            binary(local_get(L_PTR), i32c(0x18), Op::I32_ADD),
+            Op::I32_LOAD,
+            2,
+        ),
+        Op::I32_EQ,
+    ));
+    code.extend([Op::IF, 0x40]); // depth +4 (fallback = br 4)
+    emit_2d_elem_addr(
+        &mut code,
+        binary(
+            binary(local_get(L_LOT), i32c(0x30), Op::I32_ADD),
+            binary(local_get(L_RZ), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        0x0c,
+        0,
+        4,
+    );
+    code.extend(binary(
+        load(local_get(L_PTR), Op::I32_LOAD8_U, 0),
+        i32c(1),
+        Op::I32_AND,
+    ));
+    code.extend([Op::BR_IF, 4]); // build grid visible -> fall through
+    code.push(Op::END); // floor == [this+0x18]
+    code.push(Op::END); // [ebp-0xdc] != 0
+    code.push(Op::END); // [0x6c7238] != 0
+
+    code.push(Op::END); // end floor == 1 / else
+
+    // Empty tile confirmed: jump straight to `0x4aedfc` (tile loop advance).
+    code.extend(i32c(successor));
+    code.extend(local_set(crate::translate::layout::NEXT));
+    code.push(Op::BR);
+    code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
+    code.push(Op::END);
+    code
+}
+
+/// Mid-function `IsoShadowSpan` (`0x4b14c7 -> 0x4b1555`) with a 0-FFI inline Wasm pre-check
+/// on `HOST_FLAGS_ADDR + 0` (`pan_lod_active`). When Dynamic Pan LOD is active, loads
+/// `EAX = [ebp - 0x1c]`, increments `HOST_FLAGS_ADDR + 8`, and jumps straight to `0x4b1555`
+/// without crossing `env.nativeKernel(21)`.
+pub(super) fn emit_iso_shadow_span_with_lod_precheck(
+    successor: i32,
+    depth: i32,
+    nk_import: u32,
+) -> Seq {
+    let flags_base = abi::HOST_FLAGS_ADDR as i32;
+    let pan_lod_addr = (abi::HOST_FLAGS_ADDR + abi::HOST_FLAG_PAN_LOD_OFFSET) as i32;
+    let skip_cnt_addr =
+        (abi::HOST_FLAGS_ADDR + abi::HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET) as i32;
+
+    let mut code = vec![Op::BLOCK, 0x40]; // br 0 -> not LOD-skipped, call nativeKernel(21)
+    code.extend(guard_within(i32c(flags_base), i64c(12), 0));
+    code.extend(load(i32c(pan_lod_addr), Op::I32_LOAD, 2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(binary(reg(abi::EBP), i32c(0x24), Op::I32_LT_U));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(guard_within(
+        binary(reg(abi::EBP), i32c(0x1c), Op::I32_SUB),
+        i64c(4),
+        0,
+    ));
+
+    // Mirror `0x4b155e`: EAX = [ebp - 0x1c] (`color_stride_px`).
+    code.extend(set_reg(
+        abi::EAX,
+        load(
+            binary(reg(abi::EBP), i32c(0x1c), Op::I32_SUB),
+            Op::I32_LOAD,
+            2,
+        ),
+    ));
+    // Increment inline shadow-skip counter at `HOST_FLAGS_ADDR + 8` (drained by `op=31`).
+    code.extend(store(
+        i32c(skip_cnt_addr),
+        binary(load(i32c(skip_cnt_addr), Op::I32_LOAD, 2), i32c(1), Op::I32_ADD),
+    ));
+    code.extend(i32c(successor));
+    code.extend(local_set(crate::translate::layout::NEXT));
+    code.push(Op::BR);
+    code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
+    code.push(Op::END);
+
+    // Normal path: call `env.nativeKernel(21, 0, 0, 0)`.
+    code.extend([Op::BLOCK, 0x40]);
+    code.extend(i32c(21));
+    code.extend(i32c(0));
+    code.extend(i32c(0));
+    code.extend(i32c(0));
+    code.push(Op::CALL);
+    code.extend(crate::wasm::leb::uleb(nk_import));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(i32c(successor));
+    code.extend(local_set(crate::translate::layout::NEXT));
+    code.push(Op::BR);
+    code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
+    code.push(Op::END);
+    code
+}
+
+/// Whole-function 0-FFI inline Wasm replacement for `0x4aef32` (`IsoWallFlagsRot`, 159 B).
+/// Eliminates ~1,735 Wasm->Host FFI crossings/pan-frame while staying bit-exact with x86.
+pub(super) fn emit_iso_wall_flags_rot_native() -> Seq {
+    const L_OUT: u32 = 15;
+    const L_XYZ: u32 = 16;
+    const L_ROT: u32 = 17;
+    const L_NEGROT: u32 = 18;
+    const L_RX: u32 = 19;
+    const L_RY: u32 = 20;
+    const L_B0: u32 = 21;
+    const L_B1: u32 = 22;
+    const L_B2: u32 = 23;
+    const L_B3: u32 = 24;
+    const L_CNT: u32 = 25;
+
+    let mut code = vec![Op::BLOCK, 0x40]; // br 0 -> fallback to original x86
+
+    // Guard esp + 12 <= mem, ecx != 0, ecx + 0x88 <= mem.
+    code.extend(guard_within(reg(abi::ESP), i64c(12), 0));
+    code.extend(reg(abi::ECX));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(reg(abi::ECX), i64c(0x88), 0));
+
+    // Load args: out_ptr = [esp+4], packed_xyz = [esp+8].
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_OUT));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(8), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_XYZ));
+    code.extend(local_get(L_OUT));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(local_get(L_OUT), i64c(4), 0));
+
+    // rot = [this + 0x84], neg_rot = (0 - rot) & 3.
+    code.extend(load(
+        binary(reg(abi::ECX), i32c(0x84), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_ROT));
+    code.extend(binary(
+        binary(i32c(0), local_get(L_ROT), Op::I32_SUB),
+        i32c(3),
+        Op::I32_AND,
+    ));
+    code.extend(local_set(L_NEGROT));
+
+    // slot_off = 0x68 + (((i8)(xyz >> 16)) - 1) * 4; guard 0 <= slot_off <= 0x1000.
+    let z_i8 = sign_extend_i8(binary(local_get(L_XYZ), i32c(16), Op::I32_SHR_U));
+    code.extend(binary(
+        i32c(0x68),
+        binary(binary(z_i8, i32c(1), Op::I32_SUB), i32c(2), Op::I32_SHL),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T2)); // T2 = slot_off
+    code.extend(binary(local_get(T2), i32c(0x1000), Op::I32_GT_U));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(guard_within(
+        reg(abi::ECX),
+        extend(binary(local_get(T2), i32c(4), Op::I32_ADD)),
+        0,
+    ));
+
+    // Rotate (x, y) via `0x6de81c` LUT.
+    code.extend(binary(local_get(L_XYZ), i32c(0xff), Op::I32_AND));
+    code.extend(local_set(L_RX));
+    code.extend(binary(
+        binary(local_get(L_XYZ), i32c(8), Op::I32_SHR_U),
+        i32c(0xff),
+        Op::I32_AND,
+    ));
+    code.extend(local_set(L_RY));
+    code.extend(emit_rot_tile_xy_lut(L_RX, L_RY, L_NEGROT, 0));
+
+    // slot_ptr = [ecx + slot_off]; guard non-null & within 4.
+    code.extend(load(
+        binary(reg(abi::ECX), local_get(T2), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T2));
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(local_get(T2), i64c(4), 0));
+
+    // arr = [slot_ptr]; flat_idx = ((i8)ry << 6) + (i8)rx; guard arr != 0, flat_idx >= 0.
+    code.extend(load(local_get(T2), Op::I32_LOAD, 2));
+    code.extend(local_set(T2));
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(binary(
+        binary(sign_extend_i8(local_get(L_RY)), i32c(6), Op::I32_SHL),
+        sign_extend_i8(local_get(L_RX)),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T3)); // flat_idx
+    code.extend(binary(local_get(T3), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(guard_within(
+        local_get(T2),
+        binary(
+            extend(binary(local_get(T3), i32c(1), Op::I32_ADD)),
+            i64c(2),
+            Op::I64_SHL,
+        ),
+        0,
+    ));
+
+    // T1 = elem_addr = arr + (flat_idx << 2); load b0..b3.
+    code.extend(binary(
+        local_get(T2),
+        binary(local_get(T3), i32c(2), Op::I32_SHL),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T1));
+    code.extend(load(local_get(T1), Op::I32_LOAD8_U, 0));
+    code.extend(local_set(L_B0));
+    code.extend(load(
+        binary(local_get(T1), i32c(1), Op::I32_ADD),
+        Op::I32_LOAD8_U,
+        0,
+    ));
+    code.extend(local_set(L_B1));
+    code.extend(load(
+        binary(local_get(T1), i32c(2), Op::I32_ADD),
+        Op::I32_LOAD8_U,
+        0,
+    ));
+    code.extend(local_set(L_B2));
+    code.extend(load(
+        binary(local_get(T1), i32c(3), Op::I32_ADD),
+        Op::I32_LOAD8_U,
+        0,
+    ));
+    code.extend(local_set(L_B3));
+
+    // count = (b0 != 0x7f) + (b2 != 0x7f).
+    code.extend(binary(
+        binary(local_get(L_B0), i32c(0x7f), Op::I32_NE),
+        binary(local_get(L_B2), i32c(0x7f), Op::I32_NE),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(L_CNT));
+
+    // Rotate 2D normal vectors if `rot != 0 && count != 0`.
+    code.extend(binary(
+        binary(local_get(L_ROT), i32c(0), Op::I32_NE),
+        binary(local_get(L_CNT), i32c(0), Op::I32_NE),
+        Op::I32_AND,
+    ));
+    code.extend([Op::IF, 0x40]);
+
+    // rot == 1: (b0, b1) = (-b1, b0); if count > 1: (b2, b3) = (-b3, b2)
+    code.extend(binary(local_get(L_ROT), i32c(1), Op::I32_EQ));
+    code.extend([Op::IF, 0x40]);
+    code.extend(local_get(L_B0));
+    code.extend(local_set(T1));
+    code.extend(binary(i32c(0), local_get(L_B1), Op::I32_SUB));
+    code.extend(local_set(L_B0));
+    code.extend(local_get(T1));
+    code.extend(local_set(L_B1));
+    code.extend(binary(local_get(L_CNT), i32c(1), Op::I32_GT_S));
+    code.extend([Op::IF, 0x40]);
+    code.extend(local_get(L_B2));
+    code.extend(local_set(T1));
+    code.extend(binary(i32c(0), local_get(L_B3), Op::I32_SUB));
+    code.extend(local_set(L_B2));
+    code.extend(local_get(T1));
+    code.extend(local_set(L_B3));
+    code.push(Op::END);
+    code.push(Op::ELSE);
+
+    // rot == 2: negate b0, b1; if count > 1: negate b2, b3
+    code.extend(binary(local_get(L_ROT), i32c(2), Op::I32_EQ));
+    code.extend([Op::IF, 0x40]);
+    code.extend(binary(i32c(0), local_get(L_B0), Op::I32_SUB));
+    code.extend(local_set(L_B0));
+    code.extend(binary(i32c(0), local_get(L_B1), Op::I32_SUB));
+    code.extend(local_set(L_B1));
+    code.extend(binary(local_get(L_CNT), i32c(1), Op::I32_GT_S));
+    code.extend([Op::IF, 0x40]);
+    code.extend(binary(i32c(0), local_get(L_B2), Op::I32_SUB));
+    code.extend(local_set(L_B2));
+    code.extend(binary(i32c(0), local_get(L_B3), Op::I32_SUB));
+    code.extend(local_set(L_B3));
+    code.push(Op::END);
+    code.push(Op::ELSE);
+
+    // rot == 3: (b0, b1) = (b1, -b0); if count > 1: (b2, b3) = (b3, -b2)
+    code.extend(binary(local_get(L_ROT), i32c(3), Op::I32_EQ));
+    code.extend([Op::IF, 0x40]);
+    code.extend(local_get(L_B0));
+    code.extend(local_set(T1));
+    code.extend(local_get(L_B1));
+    code.extend(local_set(L_B0));
+    code.extend(binary(i32c(0), local_get(T1), Op::I32_SUB));
+    code.extend(local_set(L_B1));
+    code.extend(binary(local_get(L_CNT), i32c(1), Op::I32_GT_S));
+    code.extend([Op::IF, 0x40]);
+    code.extend(local_get(L_B2));
+    code.extend(local_set(T1));
+    code.extend(local_get(L_B3));
+    code.extend(local_set(L_B2));
+    code.extend(binary(i32c(0), local_get(T1), Op::I32_SUB));
+    code.extend(local_set(L_B3));
+    code.push(Op::END);
+    code.push(Op::END); // rot == 3
+    code.push(Op::END); // rot == 2
+    code.push(Op::END); // rot == 1
+    code.push(Op::END); // rot != 0 && count != 0
+
+    // Write 4 output bytes and commit `thiscall ret 8`.
+    code.extend(store_u8(local_get(L_OUT), local_get(L_B0)));
+    code.extend(store_u8(
+        binary(local_get(L_OUT), i32c(1), Op::I32_ADD),
+        local_get(L_B1),
+    ));
+    code.extend(store_u8(
+        binary(local_get(L_OUT), i32c(2), Op::I32_ADD),
+        local_get(L_B2),
+    ));
+    code.extend(store_u8(
+        binary(local_get(L_OUT), i32c(3), Op::I32_ADD),
+        local_get(L_B3),
+    ));
+    code.extend(set_reg(abi::EAX, local_get(L_OUT)));
+    code.extend(set_reg(
+        abi::ACTUAL_RETURN,
+        load(reg(abi::ESP), Op::I32_LOAD, 2),
+    ));
+    code.extend(set_reg(
+        abi::ESP,
+        binary(reg(abi::ESP), i32c(12), Op::I32_ADD),
+    ));
+    code.extend([Op::RETURN, Op::END]);
+    code
+}
+
+/// Whole-function 0-FFI inline Wasm replacement for `0x46755a` (`IsoFloorLightLookup`, 526 B).
+/// Handles the 99.94% normal-tile path directly in Wasm, pushing `u8_light * f32[0x667664]` onto
+/// x87 `st(0)` (`TEB_BASE + 0x400 + ((FP_TOP - 1) & 7) * 8`), and falls back cleanly to original
+/// x86 translation for rare `0xfffb` sloped/stair tiles.
+pub(super) fn emit_iso_floor_light_lookup_native() -> Seq {
+    const L_COORD: u32 = 15;
+    const L_FLOOR: u32 = 16;
+    const L_NEWTOP: u32 = 17;
+    const L_ST0: u32 = 18;
+    const L_WORLD: u32 = 19;
+    const L_LOT: u32 = 20;
+    const L_NEGROT: u32 = 21;
+    const L_RX: u32 = 22;
+    const L_RY: u32 = 23;
+    const L_TROW: u32 = 24;
+    const L_LROW: u32 = 25;
+
+    let mut code = vec![Op::BLOCK, 0x40]; // br 0 -> fallback to original x86
+
+    // Guard ecx != 0, esp + 12 <= mem, globals [0x6e54d8..0x6e54e0] & [0x667664].
+    code.extend(reg(abi::ECX));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(reg(abi::ESP), i64c(12), 0));
+    code.extend(guard_within(i32c(0x6e54d8), i64c(8), 0));
+    code.extend(guard_within(i32c(0x667664), i64c(4), 0));
+
+    // Load coord_ptr = [esp+4], floor_arg = [esp+8].
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_COORD));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(8), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_FLOOR));
+
+    // Guard coord_ptr != 0, within(coord_ptr, 8), 0 <= floor_arg <= 16.
+    code.extend(local_get(L_COORD));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(local_get(L_COORD), i64c(8), 0));
+    code.extend(binary(local_get(L_FLOOR), i32c(16), Op::I32_GT_U));
+    code.extend([Op::BR_IF, 0]);
+
+    // Compute x87 push target: new_top = (FP_TOP + 7) & 7, st0 = TEB_BASE + 0x400 + (new_top << 3).
+    code.extend(binary(
+        binary(reg(abi::FP_TOP), i32c(7), Op::I32_ADD),
+        i32c(7),
+        Op::I32_AND,
+    ));
+    code.extend(local_set(L_NEWTOP));
+    code.extend(binary(
+        binary(reg(abi::TEB_BASE), i32c(abi::FP_OFFSET), Op::I32_ADD),
+        binary(local_get(L_NEWTOP), i32c(3), Op::I32_SHL),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(L_ST0));
+    code.extend(guard_within(local_get(L_ST0), i64c(8), 0));
+
+    // Load world = [0x6e54d8], lot_root = [0x6e54dc]; guard both non-null & within bounds.
+    code.extend(load(i32c(0x6e54d8), Op::I32_LOAD, 2));
+    code.extend(local_set(L_WORLD));
+    code.extend(load(i32c(0x6e54dc), Op::I32_LOAD, 2));
+    code.extend(local_set(L_LOT));
+    code.extend(local_get(L_WORLD));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(local_get(L_LOT));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(local_get(L_WORLD), i64c(0x88), 0));
+
+    // neg_rot = (0 - [world + 0x84]) & 3.
+    code.extend(binary(
+        binary(
+            i32c(0),
+            load(
+                binary(local_get(L_WORLD), i32c(0x84), Op::I32_ADD),
+                Op::I32_LOAD,
+                2,
+            ),
+            Op::I32_SUB,
+        ),
+        i32c(3),
+        Op::I32_AND,
+    ));
+    code.extend(local_set(L_NEGROT));
+
+    // raw_x = ([coord+4] >>s 4) & 0xff, raw_y = ([coord] >>s 4) & 0xff; rotate via 0x6de81c LUT.
+    code.extend(binary(
+        binary(
+            load(
+                binary(local_get(L_COORD), i32c(4), Op::I32_ADD),
+                Op::I32_LOAD,
+                2,
+            ),
+            i32c(4),
+            Op::I32_SHR_S,
+        ),
+        i32c(0xff),
+        Op::I32_AND,
+    ));
+    code.extend(local_set(L_RX));
+    code.extend(binary(
+        binary(
+            load(local_get(L_COORD), Op::I32_LOAD, 2),
+            i32c(4),
+            Op::I32_SHR_S,
+        ),
+        i32c(0xff),
+        Op::I32_AND,
+    ));
+    code.extend(local_set(L_RY));
+    code.extend(emit_rot_tile_xy_lut(L_RX, L_RY, L_NEGROT, 0));
+
+    // Sign-extend rxi, ryi; guard >= 0.
+    code.extend(sign_extend_i8(local_get(L_RX)));
+    code.extend(local_set(L_RX));
+    code.extend(sign_extend_i8(local_get(L_RY)));
+    code.extend(local_set(L_RY));
+    code.extend(binary(local_get(L_RX), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(binary(local_get(L_RY), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 0]);
+
+    // Guard lot_root & this slots for floor_arg (since 0 <= floor_arg <= 16, z_i8 == floor_arg).
+    code.extend(guard_within(
+        local_get(L_LOT),
+        extend(binary(
+            i32c(0x2c),
+            binary(local_get(L_FLOOR), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        )),
+        0,
+    ));
+    code.extend(guard_within(
+        reg(abi::ECX),
+        extend(binary(
+            i32c(0x44),
+            binary(local_get(L_FLOOR), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        )),
+        0,
+    ));
+
+    // t_grid = [lot_root + 0x28 + floor*4], l_grid = [this + 0x40 + floor*4].
+    code.extend(load(
+        binary(
+            binary(local_get(L_LOT), i32c(0x28), Op::I32_ADD),
+            binary(local_get(L_FLOOR), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_TROW));
+    code.extend(load(
+        binary(
+            binary(reg(abi::ECX), i32c(0x40), Op::I32_ADD),
+            binary(local_get(L_FLOOR), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_LROW));
+    code.extend(local_get(L_TROW));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(local_get(L_LROW));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(local_get(L_TROW), i64c(0x10), 0));
+    code.extend(guard_within(local_get(L_LROW), i64c(0x10), 0));
+
+    // t_rows = [t_grid + 0x0c], l_rows = [l_grid + 0x0c].
+    code.extend(load(
+        binary(local_get(L_TROW), i32c(0x0c), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_TROW));
+    code.extend(load(
+        binary(local_get(L_LROW), i32c(0x0c), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_LROW));
+    code.extend(local_get(L_TROW));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(local_get(L_LROW));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    let rx_need = binary(
+        extend(binary(local_get(L_RX), i32c(1), Op::I32_ADD)),
+        i64c(2),
+        Op::I64_SHL,
+    );
+    code.extend(guard_within(local_get(L_TROW), rx_need.clone(), 0));
+    code.extend(guard_within(local_get(L_LROW), rx_need, 0));
+
+    // t_row = [t_rows + rx*4], l_row = [l_rows + rx*4].
+    code.extend(load(
+        binary(
+            local_get(L_TROW),
+            binary(local_get(L_RX), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_TROW));
+    code.extend(load(
+        binary(
+            local_get(L_LROW),
+            binary(local_get(L_RX), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_LROW));
+    code.extend(local_get(L_TROW));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(local_get(L_LROW));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(
+        local_get(L_TROW),
+        binary(
+            extend(binary(local_get(L_RY), i32c(1), Op::I32_ADD)),
+            i64c(1),
+            Op::I64_SHL,
+        ),
+        0,
+    ));
+    code.extend(guard_within(
+        local_get(L_LROW),
+        extend(binary(local_get(L_RY), i32c(1), Op::I32_ADD)),
+        0,
+    ));
+
+    // Check tile_type != 0xfffb (rare sloped/stair tile falls back cleanly to x86).
+    code.extend(binary(
+        load(
+            binary(
+                local_get(L_TROW),
+                binary(local_get(L_RY), i32c(1), Op::I32_SHL),
+                Op::I32_ADD,
+            ),
+            Op::I32_LOAD16_U,
+            1,
+        ),
+        i32c(0xfffb),
+        Op::I32_EQ,
+    ));
+    code.extend([Op::BR_IF, 0]);
+
+    // Compute `f64(u8[l_row + ry]) * f64(f32[0x667664])`, store to x87 `st(0)`, commit FP_TOP & return.
+    code.extend(local_get(L_ST0));
+    code.extend(load(
+        binary(local_get(L_LROW), local_get(L_RY), Op::I32_ADD),
+        Op::I32_LOAD8_U,
+        0,
+    ));
+    code.push(Op::F64_CONVERT_I32_S);
+    code.extend(load_f32_as_f64(i32c(0x667664)));
+    code.push(Op::F64_MUL);
+    code.extend([Op::F64_STORE, 3, 0]);
+
+    code.extend(set_reg(abi::FP_TOP, local_get(L_NEWTOP)));
+    code.extend(set_reg(
+        abi::ACTUAL_RETURN,
+        load(reg(abi::ESP), Op::I32_LOAD, 2),
+    ));
+    code.extend(set_reg(
+        abi::ESP,
+        binary(reg(abi::ESP), i32c(12), Op::I32_ADD),
+    ));
+    code.extend([Op::RETURN, Op::END]);
+    code
+}
+
+/// Whole-function 0-FFI inline Wasm replacement for `0x4a9e60` (`IsoTileToScreen`, 375 B).
+/// Eliminates SEH, global zoom save/restore, and FFI while staying bit-exact with x86.
+pub(super) fn emit_iso_tile_to_screen_native() -> Seq {
+    const L_OUT: u32 = 15;
+    const L_X: u32 = 16;
+    const L_Y: u32 = 17;
+    const L_Z: u32 = 18;
+    const L_ZOOM: u32 = 19;
+    const L_OPT_ALT: u32 = 20;
+    const L_ALT: u32 = 21;
+    const L_CAMX: u32 = 22;
+    const L_CAMY: u32 = 23;
+    const L_RX: u32 = 24;
+    const L_RY: u32 = 25;
+    const L_NEGROT: u32 = 26;
+    const L_ROT: u32 = 27;
+
+    let mut code = vec![Op::BLOCK, 0x40]; // br 0 -> fallback to original x86
+
+    // Guard ecx != 0, esp + 28 <= mem, globals [0x6f0080..+12] & [0x6e54d8..+4].
+    code.extend(reg(abi::ECX));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(reg(abi::ESP), i64c(28), 0));
+    code.extend(guard_within(i32c(0x6f0080), i64c(12), 0));
+    code.extend(guard_within(i32c(0x6e54d8), i64c(4), 0));
+
+    // Load stack args: out_ptr, x(i8), y(i8), z(i8), zoom_arg, opt_alt_ptr.
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_OUT));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(8), Op::I32_ADD),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(L_X));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(12), Op::I32_ADD),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(L_Y));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(16), Op::I32_ADD),
+        Op::I32_LOAD8_S,
+        0,
+    ));
+    code.extend(local_set(L_Z));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(20), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_ZOOM));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(24), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_OPT_ALT));
+
+    code.extend(local_get(L_OUT));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(local_get(L_OUT), i64c(4), 0));
+
+    // Resolve `L_ALT` (u8 terrain altitude at tile corner 1).
+    code.extend(local_get(L_OPT_ALT));
+    code.extend([Op::IF, 0x40]); // depth +1 (fallback = br 1)
+    code.extend(guard_within(local_get(L_OPT_ALT), i64c(1), 1));
+    code.extend(load(local_get(L_OPT_ALT), Op::I32_LOAD8_U, 0));
+    code.extend(local_set(L_ALT));
+    code.push(Op::ELSE); // opt_alt_ptr == NULL (depth +1, fallback = br 1)
+    code.extend(load(i32c(0x6e54d8), Op::I32_LOAD, 2));
+    code.extend(local_set(T2)); // T2 = world
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+    code.extend(guard_within(local_get(T2), i64c(0x88), 1));
+
+    // Check bounds: min_x = [world+0x70]+1, max_x = [world+0x74]-1, min_y = [world+0x78]+1, max_y = [world+0x7c]-1.
+    let oob_x_lo = binary(
+        local_get(L_X),
+        binary(
+            load(
+                binary(local_get(T2), i32c(0x70), Op::I32_ADD),
+                Op::I32_LOAD,
+                2,
+            ),
+            i32c(1),
+            Op::I32_ADD,
+        ),
+        Op::I32_LT_S,
+    );
+    let oob_x_hi = binary(
+        local_get(L_X),
+        binary(
+            load(
+                binary(local_get(T2), i32c(0x74), Op::I32_ADD),
+                Op::I32_LOAD,
+                2,
+            ),
+            i32c(1),
+            Op::I32_SUB,
+        ),
+        Op::I32_GT_S,
+    );
+    let oob_y_lo = binary(
+        local_get(L_Y),
+        binary(
+            load(
+                binary(local_get(T2), i32c(0x78), Op::I32_ADD),
+                Op::I32_LOAD,
+                2,
+            ),
+            i32c(1),
+            Op::I32_ADD,
+        ),
+        Op::I32_LT_S,
+    );
+    let oob_y_hi = binary(
+        local_get(L_Y),
+        binary(
+            load(
+                binary(local_get(T2), i32c(0x7c), Op::I32_ADD),
+                Op::I32_LOAD,
+                2,
+            ),
+            i32c(1),
+            Op::I32_SUB,
+        ),
+        Op::I32_GT_S,
+    );
+    code.extend(binary(
+        binary(oob_x_lo, oob_x_hi, Op::I32_OR),
+        binary(oob_y_lo, oob_y_hi, Op::I32_OR),
+        Op::I32_OR,
+    ));
+    code.extend([Op::IF, 0x40]); // depth +2 (fallback = br 2)
+    code.extend(i32c(0));
+    code.extend(local_set(L_ALT));
+    code.push(Op::ELSE); // in-bounds: read byte 1 of rotated altitude quad (`0x4796d9`)
+    code.extend(load(
+        binary(local_get(T2), i32c(0x84), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_ROT));
+    code.extend(binary(local_get(L_ROT), i32c(4), Op::I32_GE_U));
+    code.extend([Op::BR_IF, 2]);
+    code.extend(binary(
+        binary(i32c(0), local_get(L_ROT), Op::I32_SUB),
+        i32c(3),
+        Op::I32_AND,
+    ));
+    code.extend(local_set(L_NEGROT));
+    code.extend(binary(local_get(L_X), i32c(0xff), Op::I32_AND));
+    code.extend(local_set(L_RX));
+    code.extend(binary(local_get(L_Y), i32c(0xff), Op::I32_AND));
+    code.extend(local_set(L_RY));
+    code.extend(emit_rot_tile_xy_lut(L_RX, L_RY, L_NEGROT, 2));
+
+    code.extend(sign_extend_i8(local_get(L_RX)));
+    code.extend(local_set(L_RX));
+    code.extend(sign_extend_i8(local_get(L_RY)));
+    code.extend(local_set(L_RY));
+    code.extend(binary(local_get(L_RX), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 2]);
+    code.extend(binary(local_get(L_RY), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 2]);
+
+    // grid = [world + 0x14]; rows = [grid + 0x0c]; row = [rows + rx*4]; quad = row + ry*4.
+    code.extend(load(
+        binary(local_get(T2), i32c(0x14), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T2));
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 2]);
+    code.extend(guard_within(local_get(T2), i64c(0x10), 2));
+    code.extend(load(
+        binary(local_get(T2), i32c(0x0c), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T2));
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 2]);
+    code.extend(guard_within(
+        local_get(T2),
+        binary(
+            extend(binary(local_get(L_RX), i32c(1), Op::I32_ADD)),
+            i64c(2),
+            Op::I64_SHL,
+        ),
+        2,
+    ));
+    code.extend(load(
+        binary(
+            local_get(T2),
+            binary(local_get(L_RX), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T2));
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 2]);
+    code.extend(guard_within(
+        local_get(T2),
+        binary(
+            extend(binary(local_get(L_RY), i32c(1), Op::I32_ADD)),
+            i64c(2),
+            Op::I64_SHL,
+        ),
+        2,
+    ));
+    // T3 = perm1 = u8[0x6c4eac + rot*4 + 1]; guard within & perm1 < 4.
+    code.extend(binary(
+        i32c(0x6c4ead),
+        binary(local_get(L_ROT), i32c(2), Op::I32_SHL),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T3));
+    code.extend(guard_within(local_get(T3), i64c(1), 2));
+    code.extend(load(local_get(T3), Op::I32_LOAD8_U, 0));
+    code.extend(local_set(T3));
+    code.extend(binary(local_get(T3), i32c(4), Op::I32_GE_U));
+    code.extend([Op::BR_IF, 2]);
+    // L_ALT = u8[row + ry*4 + perm1].
+    code.extend(load(
+        binary(
+            binary(
+                local_get(T2),
+                binary(local_get(L_RY), i32c(2), Op::I32_SHL),
+                Op::I32_ADD,
+            ),
+            local_get(T3),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD8_U,
+        0,
+    ));
+    code.extend(local_set(L_ALT));
+    code.push(Op::END); // end oob / in-bounds
+    code.push(Op::END); // end opt_alt != 0 / else
+
+    // Load global cam_x, cam_y, cur_zoom and adjust if zoom_arg != cur_zoom.
+    code.extend(load(i32c(0x6f0080), Op::I32_LOAD, 2));
+    code.extend(local_set(L_CAMX));
+    code.extend(load(i32c(0x6f0084), Op::I32_LOAD, 2));
+    code.extend(local_set(L_CAMY));
+    code.extend(load(i32c(0x6f0088), Op::I32_LOAD, 2));
+    code.extend(local_set(T1)); // cur_zoom
+    code.extend(binary(local_get(L_ZOOM), local_get(T1), Op::I32_NE));
+    code.extend([Op::IF, 0x40]); // depth +1 (fallback = br 1)
+    code.extend(binary(local_get(T1), local_get(L_ZOOM), Op::I32_SUB));
+    code.extend(local_set(T2)); // diff = cur_zoom - zoom_arg
+    code.extend(binary(local_get(T2), i32c(0), Op::I32_GT_S));
+    code.extend([Op::IF, 0x40]); // depth +2 (fallback = br 2)
+    code.extend(binary(local_get(T2), i32c(31), Op::I32_GE_S));
+    code.extend([Op::BR_IF, 2]);
+    code.extend(binary(i32c(1), local_get(T2), Op::I32_SHL));
+    code.extend(local_set(T3)); // div = 1 << diff (2..=2^30, cannot trap)
+    code.extend(binary(local_get(L_CAMX), local_get(T3), Op::I32_DIV_S));
+    code.extend(local_set(L_CAMX));
+    code.extend(binary(local_get(L_CAMY), local_get(T3), Op::I32_DIV_S));
+    code.extend(local_set(L_CAMY));
+    code.push(Op::ELSE);
+    code.extend(binary(
+        i32c(1),
+        binary(i32c(0), local_get(T2), Op::I32_SUB),
+        Op::I32_SHL,
+    ));
+    code.extend(local_set(T3)); // mul = 1 << (-diff & 31)
+    code.extend(binary(local_get(L_CAMX), local_get(T3), Op::I32_MUL));
+    code.extend(local_set(L_CAMX));
+    code.extend(binary(local_get(L_CAMY), local_get(T3), Op::I32_MUL));
+    code.extend(local_set(L_CAMY));
+    code.push(Op::END);
+    code.push(Op::END);
+
+    // floor_h = [this + (0x4c - zoom) * 4]; guard floor_idx < 0x100 & within.
+    code.extend(binary(i32c(0x4c), local_get(L_ZOOM), Op::I32_SUB));
+    code.extend(local_set(T1));
+    code.extend(binary(local_get(T1), i32c(0x100), Op::I32_GE_U));
+    code.extend([Op::BR_IF, 0]);
+    code.extend(guard_within(
+        reg(abi::ECX),
+        binary(
+            extend(binary(local_get(T1), i32c(1), Op::I32_ADD)),
+            i64c(2),
+            Op::I64_SHL,
+        ),
+        0,
+    ));
+    code.extend(load(
+        binary(
+            reg(abi::ECX),
+            binary(local_get(T1), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T1)); // floor_h
+
+    // sx = (x - y) * (8 << zoom) + cam_x
+    code.extend(binary(
+        binary(
+            binary(local_get(L_X), local_get(L_Y), Op::I32_SUB),
+            binary(i32c(8), local_get(L_ZOOM), Op::I32_SHL),
+            Op::I32_MUL,
+        ),
+        local_get(L_CAMX),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T2)); // sx
+
+    // sy = (x + y) * (4 << zoom) + cam_y - floor_h * (z - 1) - (alt << (zoom + 1))
+    code.extend(binary(
+        binary(
+            binary(
+                binary(
+                    binary(local_get(L_X), local_get(L_Y), Op::I32_ADD),
+                    binary(i32c(4), local_get(L_ZOOM), Op::I32_SHL),
+                    Op::I32_MUL,
+                ),
+                local_get(L_CAMY),
+                Op::I32_ADD,
+            ),
+            binary(
+                local_get(T1),
+                binary(local_get(L_Z), i32c(1), Op::I32_SUB),
+                Op::I32_MUL,
+            ),
+            Op::I32_SUB,
+        ),
+        binary(
+            local_get(L_ALT),
+            binary(local_get(L_ZOOM), i32c(1), Op::I32_ADD),
+            Op::I32_SHL,
+        ),
+        Op::I32_SUB,
+    ));
+    code.extend(local_set(T3)); // sy
+
+    // Store packed `(sy & 0xffff) | ((sx & 0xffff) << 16)` to `*out_ptr` and return.
+    code.extend(store(
+        local_get(L_OUT),
+        binary(
+            binary(local_get(T3), i32c(0xffff), Op::I32_AND),
+            binary(local_get(T2), i32c(16), Op::I32_SHL),
+            Op::I32_OR,
+        ),
+    ));
+    code.extend(set_reg(abi::EAX, local_get(L_OUT)));
+    code.extend(set_reg(
+        abi::ACTUAL_RETURN,
+        load(reg(abi::ESP), Op::I32_LOAD, 2),
+    ));
+    code.extend(set_reg(
+        abi::ESP,
+        binary(reg(abi::ESP), i32c(28), Op::I32_ADD),
+    ));
+    code.extend([Op::RETURN, Op::END]);
+    code
+}
+
+/// Whole-function 0-FFI inline Wasm replacement for `0x4b97eb` (`IsoPosSetupAndProject`, 88 B).
+/// Inlines world-pos setup + `0x478f70` bilinear terrain height + `0x4b99c2` DrawContext
+/// projection (including `0x4a9fd7` vtable-checked subtile projection & `0x4c9e4d` screen-Y/Z)
+/// with zero FFI crossings and atomic commit (zero guest memory writes on fallback).
+pub(super) fn emit_iso_pos_setup_and_project_native() -> Seq {
+    const L_POS: u32 = 15;
+    const L_COORD: u32 = 16;
+    const L_FLOOR: u32 = 17;
+    const L_CTX: u32 = 18;
+    const L_OPT_ALT: u32 = 19;
+    const L_ZOOM: u32 = 20;
+    const L_SUBX: u32 = 21;
+    const L_SUBY: u32 = 22;
+    const L_NEWSX: u32 = 23;
+    const L_NEWSY: u32 = 24;
+    const L_SCRY: u32 = 25; // holds `flag_3_1_clear` until step 8
+    const L_ZVAL: u32 = 26;
+    const L_ZOBJ: u32 = 27;
+
+    // f64 locals (40..=45, inside FP_LOCALS)
+    const L_FX: u32 = 40;
+    const L_FY: u32 = 41;
+    const L_FZ: u32 = 42;
+    const L_CHALF: u32 = 43;
+    const L_SCALED_Z: u32 = 44;
+    const L_H: u32 = 45;
+
+    let mut code = vec![Op::BLOCK, 0x40]; // br 0 -> fallback to original x86 (no writes performed)
+
+    // 1. Validate inputs & global constant addresses upfront.
+    code.extend(reg(abi::ECX));
+    code.extend(local_set(L_POS));
+    code.extend(local_get(L_POS));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(reg(abi::ESP), i64c(20), 0));
+    code.extend(guard_within(local_get(L_POS), i64c(0x18), 0));
+
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_COORD));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(8), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_FLOOR));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(12), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_CTX));
+    code.extend(load(
+        binary(reg(abi::ESP), i32c(16), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_OPT_ALT));
+
+    code.extend(local_get(L_COORD));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(local_get(L_CTX));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(local_get(L_COORD), i64c(8), 0));
+    code.extend(guard_within(local_get(L_CTX), i64c(0x68), 0));
+    code.extend(disjoint(
+        local_get(L_COORD),
+        i32c(8),
+        local_get(L_POS),
+        i32c(0x18),
+    ));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // Guard static globals and lazy-init flags (`0x703e88` and `0x703e98`).
+    code.extend(guard_within(i32c(0x6e54d8), i64c(8), 0));
+    code.extend(guard_within(i32c(0x6f0080), i64c(12), 0));
+    code.extend(guard_within(i32c(0x666578), i64c(4), 0));
+    code.extend(guard_within(i32c(0x667278), i64c(4), 0));
+    code.extend(guard_within(i32c(0x66881c), i64c(4), 0));
+    code.extend(guard_within(i32c(0x668984), i64c(4), 0));
+    code.extend(guard_within(i32c(0x67343c), i64c(4), 0));
+    code.extend(guard_within(i32c(0x703e88), i64c(8), 0));
+    code.extend(guard_within(i32c(0x703e98), i64c(8), 0));
+    code.extend(binary(
+        load(i32c(0x703e88), Op::I32_LOAD8_U, 0),
+        i32c(1),
+        Op::I32_AND,
+    ));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(binary(
+        load(i32c(0x703e98), Op::I32_LOAD8_U, 0),
+        i32c(1),
+        Op::I32_AND,
+    ));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+
+    // 2. Load `cx = [coord+4]`, `cy = [coord]`, compute f32-rounded `L_FX`, `L_FY`, and `L_CHALF`.
+    code.extend(load(
+        binary(local_get(L_COORD), i32c(4), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T1)); // cx
+    code.extend(load(local_get(L_COORD), Op::I32_LOAD, 2));
+    code.extend(local_set(T2)); // cy
+
+    let mut fx_expr = local_get(T1);
+    fx_expr.push(Op::F64_CONVERT_I32_S);
+    code.extend(f64_round_f32(fx_expr));
+    code.extend(local_set(L_FX));
+
+    let mut fy_expr = local_get(T2);
+    fy_expr.push(Op::F64_CONVERT_I32_S);
+    code.extend(f64_round_f32(fy_expr));
+    code.extend(local_set(L_FY));
+
+    code.extend(load_f32_as_f64(i32c(0x666578)));
+    code.extend(local_set(L_CHALF));
+
+    // L_SCRY temporarily holds `flag_3_1_clear = ([draw_ctx + 0x64] & 1) == 0`.
+    code.extend(binary(
+        load(
+            binary(local_get(L_CTX), i32c(0x64), Op::I32_ADD),
+            Op::I32_LOAD,
+            2,
+        ),
+        i32c(1),
+        Op::I32_AND,
+    ));
+    code.push(Op::I32_EQZ);
+    code.extend(local_set(L_SCRY));
+
+    // 3. Compute `L_FZ` (exact f32-rounded f64): 0.0 / opt_alt / `0x478f70` bilinear terrain height.
+    code.extend(local_get(L_SCRY));
+    code.extend([Op::I32_EQZ, Op::IF, 0x40]); // depth +1
+    code.extend(f64c(0.0));
+    code.extend(local_set(L_FZ));
+    code.push(Op::ELSE);
+    code.extend(binary(local_get(L_OPT_ALT), i32c(-1), Op::I32_NE));
+    code.extend([Op::IF, 0x40]); // depth +2
+    let mut opt_f = local_get(L_OPT_ALT);
+    opt_f.push(Op::F64_CONVERT_I32_S);
+    code.extend(f64_round_f32(opt_f));
+    code.extend(local_set(L_FZ));
+    code.push(Op::ELSE); // `0x478f70` terrain_altitude_at_coord (depth +2 -> fallback = br 2)
+    // tx = (i8)(cx >>s 4), ty = (i8)(cy >>s 4); guard tx >= 0 && ty >= 0.
+    code.extend(sign_extend_i8(binary(local_get(T1), i32c(4), Op::I32_SHR_S)));
+    code.extend(local_set(A)); // tx
+    code.extend(sign_extend_i8(binary(local_get(T2), i32c(4), Op::I32_SHR_S)));
+    code.extend(local_set(B)); // ty
+    code.extend(binary(local_get(A), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 2]);
+    code.extend(binary(local_get(B), i32c(0), Op::I32_LT_S));
+    code.extend([Op::BR_IF, 2]);
+
+    // lot_root = [0x6e54dc] -> grid = [lot + 0x14] -> rows = [grid + 0x0c] -> row = [rows + tx*4] -> quad = row + ty*4.
+    code.extend(load(i32c(0x6e54dc), Op::I32_LOAD, 2));
+    code.extend(local_set(T3));
+    code.extend(local_get(T3));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 2]);
+    code.extend(guard_within(local_get(T3), i64c(0x18), 2));
+    code.extend(load(
+        binary(local_get(T3), i32c(0x14), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T3));
+    code.extend(local_get(T3));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 2]);
+    code.extend(guard_within(local_get(T3), i64c(0x10), 2));
+    code.extend(load(
+        binary(local_get(T3), i32c(0x0c), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T3));
+    code.extend(local_get(T3));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 2]);
+    code.extend(guard_within(
+        local_get(T3),
+        binary(
+            extend(binary(local_get(A), i32c(1), Op::I32_ADD)),
+            i64c(2),
+            Op::I64_SHL,
+        ),
+        2,
+    ));
+    code.extend(load(
+        binary(
+            local_get(T3),
+            binary(local_get(A), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T3));
+    code.extend(local_get(T3));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 2]);
+    code.extend(guard_within(
+        local_get(T3),
+        binary(
+            extend(binary(local_get(B), i32c(1), Op::I32_ADD)),
+            i64c(2),
+            Op::I64_SHL,
+        ),
+        2,
+    ));
+    code.extend(binary(
+        local_get(T3),
+        binary(local_get(B), i32c(2), Op::I32_SHL),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T3)); // quad_addr
+
+    // A = fx_i = cx & 0xf, B = fy_i = cy & 0xf.
+    code.extend(binary(local_get(T1), i32c(0xf), Op::I32_AND));
+    code.extend(local_set(A));
+    code.extend(binary(local_get(T2), i32c(0xf), Op::I32_AND));
+    code.extend(local_set(B));
+
+    // RES = b1 = u8[quad + 1]; L_SCALED_Z = c_16th = f64(f32[0x667278]); L_H = f64(b1).
+    code.extend(load(
+        binary(local_get(T3), i32c(1), Op::I32_ADD),
+        Op::I32_LOAD8_U,
+        0,
+    ));
+    code.extend(local_set(RES));
+    code.extend(load_f32_as_f64(i32c(0x667278)));
+    code.extend(local_set(L_SCALED_Z));
+    code.extend(local_get(RES));
+    code.push(Op::F64_CONVERT_I32_S);
+    code.extend(local_set(L_H));
+
+    // fx_i == fy_i
+    code.extend(binary(local_get(A), local_get(B), Op::I32_EQ));
+    code.extend([Op::IF, 0x40]);
+    let mut d31 = binary(
+        load(
+            binary(local_get(T3), i32c(3), Op::I32_ADD),
+            Op::I32_LOAD8_U,
+            0,
+        ),
+        local_get(RES),
+        Op::I32_SUB,
+    );
+    d31.push(Op::F64_CONVERT_I32_S);
+    let mut fx_d = local_get(A);
+    fx_d.push(Op::F64_CONVERT_I32_S);
+    code.extend(f64_round_f32(binary(
+        local_get(L_H),
+        binary(binary(d31, fx_d, Op::F64_MUL), local_get(L_SCALED_Z), Op::F64_MUL),
+        Op::F64_ADD,
+    )));
+    code.extend(local_set(L_FZ));
+    code.push(Op::ELSE);
+    // fx_i > fy_i
+    code.extend(binary(local_get(A), local_get(B), Op::I32_GT_S));
+    code.extend([Op::IF, 0x40]);
+    // FTMP = t1 = f64(b2 - b1) * f64(fx) * c_16th
+    let mut d21 = binary(
+        load(
+            binary(local_get(T3), i32c(2), Op::I32_ADD),
+            Op::I32_LOAD8_U,
+            0,
+        ),
+        local_get(RES),
+        Op::I32_SUB,
+    );
+    d21.push(Op::F64_CONVERT_I32_S);
+    let mut fx_d2 = local_get(A);
+    fx_d2.push(Op::F64_CONVERT_I32_S);
+    code.extend(binary(
+        binary(d21, fx_d2.clone(), Op::F64_MUL),
+        local_get(L_SCALED_Z),
+        Op::F64_MUL,
+    ));
+    code.extend(local_set(FTMP)); // t1
+    // t2 = f64(b3 - b1) * f64(fx) * c_16th
+    let mut d31_2 = binary(
+        load(
+            binary(local_get(T3), i32c(3), Op::I32_ADD),
+            Op::I32_LOAD8_U,
+            0,
+        ),
+        local_get(RES),
+        Op::I32_SUB,
+    );
+    d31_2.push(Op::F64_CONVERT_I32_S);
+    let t2_expr = binary(
+        binary(d31_2, fx_d2.clone(), Op::F64_MUL),
+        local_get(L_SCALED_Z),
+        Op::F64_MUL,
+    );
+    let mut fy_d = local_get(B);
+    fy_d.push(Op::F64_CONVERT_I32_S);
+    let interp = binary(
+        binary(
+            binary(
+                binary(t2_expr, local_get(FTMP), Op::F64_SUB),
+                fy_d,
+                Op::F64_MUL,
+            ),
+            fx_d2,
+            Op::F64_DIV,
+        ),
+        local_get(FTMP),
+        Op::F64_ADD,
+    );
+    code.extend(f64_round_f32(binary(interp, local_get(L_H), Op::F64_ADD)));
+    code.extend(local_set(L_FZ));
+    code.push(Op::ELSE);
+    // fx_i < fy_i
+    let mut d01 = binary(
+        load(local_get(T3), Op::I32_LOAD8_U, 0),
+        local_get(RES),
+        Op::I32_SUB,
+    );
+    d01.push(Op::F64_CONVERT_I32_S);
+    let mut fy_d2 = local_get(B);
+    fy_d2.push(Op::F64_CONVERT_I32_S);
+    code.extend(binary(
+        binary(d01, fy_d2.clone(), Op::F64_MUL),
+        local_get(L_SCALED_Z),
+        Op::F64_MUL,
+    ));
+    code.extend(local_set(FTMP)); // t1
+    let mut d31_3 = binary(
+        load(
+            binary(local_get(T3), i32c(3), Op::I32_ADD),
+            Op::I32_LOAD8_U,
+            0,
+        ),
+        local_get(RES),
+        Op::I32_SUB,
+    );
+    d31_3.push(Op::F64_CONVERT_I32_S);
+    let t2_expr2 = binary(
+        binary(d31_3, fy_d2.clone(), Op::F64_MUL),
+        local_get(L_SCALED_Z),
+        Op::F64_MUL,
+    );
+    let mut fx_d3 = local_get(A);
+    fx_d3.push(Op::F64_CONVERT_I32_S);
+    let interp2 = binary(
+        binary(
+            binary(
+                binary(t2_expr2, local_get(FTMP), Op::F64_SUB),
+                fx_d3,
+                Op::F64_MUL,
+            ),
+            fy_d2,
+            Op::F64_DIV,
+        ),
+        local_get(FTMP),
+        Op::F64_ADD,
+    );
+    code.extend(f64_round_f32(binary(interp2, local_get(L_H), Op::F64_ADD)));
+    code.extend(local_set(L_FZ));
+    code.push(Op::END); // fx > fy
+    code.push(Op::END); // fx == fy
+    code.push(Op::END); // opt_alt != -1
+    code.push(Op::END); // !flag_3_1_clear
+
+    // 4. Compute `L_SUBX`, `L_SUBY`, `L_ZOOM`, and validate `L_FZ` is finite.
+    code.extend(binary(local_get(L_FX), local_get(L_CHALF), Op::F64_ADD));
+    code.extend(local_set(FTMP));
+    code.extend(guard_f64_range(FTMP, -2.0e9, 2.0e9, 0));
+    code.extend(local_get(FTMP));
+    code.push(Op::I32_TRUNC_F64_S);
+    code.extend(local_set(L_SUBX));
+
+    code.extend(binary(local_get(L_FY), local_get(L_CHALF), Op::F64_ADD));
+    code.extend(local_set(FTMP));
+    code.extend(guard_f64_range(FTMP, -2.0e9, 2.0e9, 0));
+    code.extend(local_get(FTMP));
+    code.push(Op::I32_TRUNC_F64_S);
+    code.extend(local_set(L_SUBY));
+
+    code.extend(guard_f64_finite(L_FZ, 0));
+    code.extend(load(
+        binary(local_get(L_CTX), i32c(0x20), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_ZOOM));
+
+    // 5. Compute `(L_NEWSX, L_NEWSY)` depending on `L_SCRY` (`flag_3_1_clear`).
+    code.extend(local_get(L_SCRY));
+    code.extend([Op::IF, 0x40]); // depth +1 (fallback = br 1)
+
+    // 5a. Rotate `(L_SUBX, L_SUBY)` by `world.rot` around `0x400`.
+    code.extend(load(i32c(0x6e54d8), Op::I32_LOAD, 2));
+    code.extend(local_set(T1)); // world
+    code.extend(local_get(T1));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+    code.extend(guard_within(local_get(T1), i64c(0x88), 1));
+    code.extend(load(
+        binary(local_get(T1), i32c(0x84), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T1)); // rot
+    code.extend(binary(local_get(T1), i32c(1), Op::I32_EQ));
+    code.extend([Op::IF, 0x40]);
+    code.extend(local_get(L_SUBX));
+    code.extend(local_set(T2));
+    code.extend(binary(i32c(0x400), local_get(L_SUBY), Op::I32_SUB));
+    code.extend(local_set(L_SUBX));
+    code.extend(local_get(T2));
+    code.extend(local_set(L_SUBY));
+    code.push(Op::ELSE);
+    code.extend(binary(local_get(T1), i32c(2), Op::I32_EQ));
+    code.extend([Op::IF, 0x40]);
+    code.extend(binary(i32c(0x400), local_get(L_SUBX), Op::I32_SUB));
+    code.extend(local_set(L_SUBX));
+    code.extend(binary(i32c(0x400), local_get(L_SUBY), Op::I32_SUB));
+    code.extend(local_set(L_SUBY));
+    code.push(Op::ELSE);
+    code.extend(binary(local_get(T1), i32c(3), Op::I32_EQ));
+    code.extend([Op::IF, 0x40]);
+    code.extend(local_get(L_SUBY));
+    code.extend(local_set(T2));
+    code.extend(binary(i32c(0x400), local_get(L_SUBX), Op::I32_SUB));
+    code.extend(local_set(L_SUBY));
+    code.extend(local_get(T2));
+    code.extend(local_set(L_SUBX));
+    code.push(Op::END);
+    code.push(Op::END);
+    code.push(Op::END);
+
+    // Compute `alt_u8` (`L_ZVAL` temp) = `(i32)(L_FZ + c_half) & 0xff`.
+    code.extend(binary(local_get(L_FZ), local_get(L_CHALF), Op::F64_ADD));
+    code.extend(local_set(FTMP));
+    code.extend(guard_f64_range(FTMP, -2.0e9, 2.0e9, 1));
+    code.extend(local_get(FTMP));
+    code.push(Op::I32_TRUNC_F64_S);
+    code.extend(i32c(0xff));
+    code.push(Op::I32_AND);
+    code.extend(local_set(L_ZVAL)); // alt_u8
+
+    // Guard `viewer = [draw_ctx + 0x18]` and `[viewer[0]] == 0x4a9fd7`.
+    code.extend(load(
+        binary(local_get(L_CTX), i32c(0x18), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_ZOBJ)); // viewer temp
+    code.extend(local_get(L_ZOBJ));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+    code.extend(guard_within(local_get(L_ZOBJ), i64c(0x60), 1));
+    code.extend(load(local_get(L_ZOBJ), Op::I32_LOAD, 2));
+    code.extend(local_set(T1)); // vtbl
+    code.extend(local_get(T1));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+    code.extend(guard_within(local_get(T1), i64c(4), 1));
+    code.extend(binary(
+        load(local_get(T1), Op::I32_LOAD, 2),
+        i32c(0x4a9fd7),
+        Op::I32_NE,
+    ));
+    code.extend([Op::BR_IF, 1]);
+
+    // Inline `iso_subtile_to_screen_compute` with `opt_alt_override = Some(alt_u8)`:
+    // Adjust `(cam_x, cam_y)` into `(A, B)` if `L_ZOOM != cur_zoom`.
+    code.extend(load(i32c(0x6f0080), Op::I32_LOAD, 2));
+    code.extend(local_set(A)); // cam_x
+    code.extend(load(i32c(0x6f0084), Op::I32_LOAD, 2));
+    code.extend(local_set(B)); // cam_y
+    code.extend(load(i32c(0x6f0088), Op::I32_LOAD, 2));
+    code.extend(local_set(T1)); // cur_zoom
+    code.extend(binary(local_get(L_ZOOM), local_get(T1), Op::I32_NE));
+    code.extend([Op::IF, 0x40]); // depth +2 (fallback = br 2)
+    code.extend(binary(local_get(T1), local_get(L_ZOOM), Op::I32_SUB));
+    code.extend(local_set(T2));
+    code.extend(binary(local_get(T2), i32c(0), Op::I32_GT_S));
+    code.extend([Op::IF, 0x40]); // depth +3 (fallback = br 3)
+    code.extend(binary(local_get(T2), i32c(31), Op::I32_GE_S));
+    code.extend([Op::BR_IF, 3]);
+    code.extend(binary(i32c(1), local_get(T2), Op::I32_SHL));
+    code.extend(local_set(T3));
+    code.extend(binary(local_get(A), local_get(T3), Op::I32_DIV_S));
+    code.extend(local_set(A));
+    code.extend(binary(local_get(B), local_get(T3), Op::I32_DIV_S));
+    code.extend(local_set(B));
+    code.push(Op::ELSE);
+    code.extend(binary(
+        i32c(1),
+        binary(i32c(0), local_get(T2), Op::I32_SUB),
+        Op::I32_SHL,
+    ));
+    code.extend(local_set(T3));
+    code.extend(binary(local_get(A), local_get(T3), Op::I32_MUL));
+    code.extend(local_set(A));
+    code.extend(binary(local_get(B), local_get(T3), Op::I32_MUL));
+    code.extend(local_set(B));
+    code.push(Op::END);
+    code.push(Op::END);
+
+    // floor_h = [viewer + (0x4c - zoom) * 4]
+    code.extend(binary(i32c(0x4c), local_get(L_ZOOM), Op::I32_SUB));
+    code.extend(local_set(T1));
+    code.extend(binary(local_get(T1), i32c(0x100), Op::I32_GE_U));
+    code.extend([Op::BR_IF, 1]);
+    code.extend(guard_within(
+        local_get(L_ZOBJ),
+        binary(
+            extend(binary(local_get(T1), i32c(1), Op::I32_ADD)),
+            i64c(2),
+            Op::I64_SHL,
+        ),
+        1,
+    ));
+    code.extend(load(
+        binary(
+            local_get(L_ZOBJ),
+            binary(local_get(T1), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(RES)); // floor_h
+
+    // tx = (i8)(L_SUBX >>s 4), ty = (i8)(L_SUBY >>s 4), z = (i8)L_FLOOR
+    code.extend(sign_extend_i8(binary(
+        local_get(L_SUBX),
+        i32c(4),
+        Op::I32_SHR_S,
+    )));
+    code.extend(local_set(T1)); // tx
+    code.extend(sign_extend_i8(binary(
+        local_get(L_SUBY),
+        i32c(4),
+        Op::I32_SHR_S,
+    )));
+    code.extend(local_set(T2)); // ty
+    code.extend(sign_extend_i8(local_get(L_FLOOR)));
+    code.extend(local_set(T3)); // z
+
+    // pt_x = (i16)((tx - ty) * (8 << zoom) + cam_x)
+    code.extend(sign_extend_i16(binary(
+        binary(
+            binary(local_get(T1), local_get(T2), Op::I32_SUB),
+            binary(i32c(8), local_get(L_ZOOM), Op::I32_SHL),
+            Op::I32_MUL,
+        ),
+        local_get(A),
+        Op::I32_ADD,
+    )));
+    code.extend(local_set(L_NEWSX));
+    // pt_y = (i16)((tx + ty) * (4 << zoom) + cam_y - floor_h * (z - 1) - (alt_u8 << (zoom + 1)))
+    code.extend(sign_extend_i16(binary(
+        binary(
+            binary(
+                binary(
+                    binary(local_get(T1), local_get(T2), Op::I32_ADD),
+                    binary(i32c(4), local_get(L_ZOOM), Op::I32_SHL),
+                    Op::I32_MUL,
+                ),
+                local_get(B),
+                Op::I32_ADD,
+            ),
+            binary(
+                local_get(RES),
+                binary(local_get(T3), i32c(1), Op::I32_SUB),
+                Op::I32_MUL,
+            ),
+            Op::I32_SUB,
+        ),
+        binary(
+            local_get(L_ZVAL),
+            binary(local_get(L_ZOOM), i32c(1), Op::I32_ADD),
+            Op::I32_SHL,
+        ),
+        Op::I32_SUB,
+    )));
+    code.extend(local_set(L_NEWSY));
+
+    // Subtile offset (since `h0 == h1 == h2 == h3 == alt_u8`, altitude differences cancel to 0!).
+    // A = fx = L_SUBX & 0xf, B = fy = L_SUBY & 0xf, RES = shift = zoom + 1, T3 = half_w = [viewer+0x5c].
+    code.extend(binary(local_get(L_SUBX), i32c(0xf), Op::I32_AND));
+    code.extend(local_set(A));
+    code.extend(binary(local_get(L_SUBY), i32c(0xf), Op::I32_AND));
+    code.extend(local_set(B));
+    code.extend(binary(local_get(L_ZOOM), i32c(1), Op::I32_ADD));
+    code.extend(local_set(RES));
+    code.extend(load(
+        binary(local_get(L_ZOBJ), i32c(0x5c), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T3));
+
+    code.extend(binary(local_get(A), local_get(B), Op::I32_EQ));
+    code.extend([Op::IF, 0x40]);
+    // dy = ((4 << shift) * fx) / 16
+    code.extend(sign_extend_i16(binary(
+        local_get(L_NEWSY),
+        binary(
+            binary(
+                binary(i32c(4), local_get(RES), Op::I32_SHL),
+                local_get(A),
+                Op::I32_MUL,
+            ),
+            i32c(16),
+            Op::I32_DIV_S,
+        ),
+        Op::I32_ADD,
+    )));
+    code.extend(local_set(L_NEWSY));
+    code.push(Op::ELSE);
+    code.extend(binary(local_get(A), local_get(B), Op::I32_GT_S));
+    code.extend([Op::IF, 0x40]);
+    // fx > fy (so fx >= 1):
+    // T1 = v1 = ((2 << shift) * fx) / 16
+    code.extend(binary(
+        binary(
+            binary(i32c(2), local_get(RES), Op::I32_SHL),
+            local_get(A),
+            Op::I32_MUL,
+        ),
+        i32c(16),
+        Op::I32_DIV_S,
+    ));
+    code.extend(local_set(T1));
+    // T2 = v2 = ((4 << shift) * fx) / 16
+    code.extend(binary(
+        binary(
+            binary(i32c(4), local_get(RES), Op::I32_SHL),
+            local_get(A),
+            Op::I32_MUL,
+        ),
+        i32c(16),
+        Op::I32_DIV_S,
+    ));
+    code.extend(local_set(T2));
+    // dy = v1 + ((v2 - v1) * fy) / fx
+    code.extend(sign_extend_i16(binary(
+        local_get(L_NEWSY),
+        binary(
+            local_get(T1),
+            binary(
+                binary(
+                    binary(local_get(T2), local_get(T1), Op::I32_SUB),
+                    local_get(B),
+                    Op::I32_MUL,
+                ),
+                local_get(A),
+                Op::I32_DIV_S,
+            ),
+            Op::I32_ADD,
+        ),
+        Op::I32_ADD,
+    )));
+    code.extend(local_set(L_NEWSY));
+    // T1 = sx_part = (half_w * fx) / 16; dx = sx_part - (sx_part * fy) / fx
+    code.extend(binary(
+        binary(local_get(T3), local_get(A), Op::I32_MUL),
+        i32c(16),
+        Op::I32_DIV_S,
+    ));
+    code.extend(local_set(T1));
+    code.extend(sign_extend_i16(binary(
+        local_get(L_NEWSX),
+        binary(
+            local_get(T1),
+            binary(
+                binary(local_get(T1), local_get(B), Op::I32_MUL),
+                local_get(A),
+                Op::I32_DIV_S,
+            ),
+            Op::I32_SUB,
+        ),
+        Op::I32_ADD,
+    )));
+    code.extend(local_set(L_NEWSX));
+    code.push(Op::ELSE);
+    // fx < fy (so fy >= 1):
+    // T1 = v1 = ((2 << shift) * fy) / 16
+    code.extend(binary(
+        binary(
+            binary(i32c(2), local_get(RES), Op::I32_SHL),
+            local_get(B),
+            Op::I32_MUL,
+        ),
+        i32c(16),
+        Op::I32_DIV_S,
+    ));
+    code.extend(local_set(T1));
+    // T2 = v2 = ((4 << shift) * fy) / 16
+    code.extend(binary(
+        binary(
+            binary(i32c(4), local_get(RES), Op::I32_SHL),
+            local_get(B),
+            Op::I32_MUL,
+        ),
+        i32c(16),
+        Op::I32_DIV_S,
+    ));
+    code.extend(local_set(T2));
+    // dy = v1 + ((v2 - v1) * fx) / fy
+    code.extend(sign_extend_i16(binary(
+        local_get(L_NEWSY),
+        binary(
+            local_get(T1),
+            binary(
+                binary(
+                    binary(local_get(T2), local_get(T1), Op::I32_SUB),
+                    local_get(A),
+                    Op::I32_MUL,
+                ),
+                local_get(B),
+                Op::I32_DIV_S,
+            ),
+            Op::I32_ADD,
+        ),
+        Op::I32_ADD,
+    )));
+    code.extend(local_set(L_NEWSY));
+    // T1 = sx_part = (half_w * fy) / (-16); dx = sx_part - (sx_part * fx) / fy
+    code.extend(binary(
+        binary(local_get(T3), local_get(B), Op::I32_MUL),
+        i32c(-16),
+        Op::I32_DIV_S,
+    ));
+    code.extend(local_set(T1));
+    code.extend(sign_extend_i16(binary(
+        local_get(L_NEWSX),
+        binary(
+            local_get(T1),
+            binary(
+                binary(local_get(T1), local_get(A), Op::I32_MUL),
+                local_get(B),
+                Op::I32_DIV_S,
+            ),
+            Op::I32_SUB,
+        ),
+        Op::I32_ADD,
+    )));
+    code.extend(local_set(L_NEWSX));
+    code.push(Op::END); // fx > fy
+    code.push(Op::END); // fx == fy
+
+    code.push(Op::ELSE); // !flag_3_1_clear: relative delta branch
+    code.extend(sign_extend_i8(binary(
+        load(
+            binary(local_get(L_CTX), i32c(0x54), Op::I32_ADD),
+            Op::I32_LOAD,
+            2,
+        ),
+        i32c(4),
+        Op::I32_SHR_S,
+    )));
+    code.extend(local_set(A)); // a_x
+    code.extend(sign_extend_i8(binary(
+        load(
+            binary(local_get(L_CTX), i32c(0x50), Op::I32_ADD),
+            Op::I32_LOAD,
+            2,
+        ),
+        i32c(4),
+        Op::I32_SHR_S,
+    )));
+    code.extend(local_set(B)); // a_y
+    code.extend(sign_extend_i8(binary(
+        local_get(L_SUBX),
+        i32c(4),
+        Op::I32_SHR_S,
+    )));
+    code.extend(local_set(T1)); // b_x
+    code.extend(sign_extend_i8(binary(
+        local_get(L_SUBY),
+        i32c(4),
+        Op::I32_SHR_S,
+    )));
+    code.extend(local_set(T2)); // b_y
+
+    // dx = (b_x - a_x - b_y + a_y) * (8 << zoom)
+    let bx_ax = binary(local_get(T1), local_get(A), Op::I32_SUB);
+    code.extend(binary(
+        load(
+            binary(local_get(L_POS), i32c(0x10), Op::I32_ADD),
+            Op::I32_LOAD,
+            2,
+        ),
+        binary(
+            binary(
+                binary(bx_ax.clone(), local_get(T2), Op::I32_SUB),
+                local_get(B),
+                Op::I32_ADD,
+            ),
+            binary(i32c(8), local_get(L_ZOOM), Op::I32_SHL),
+            Op::I32_MUL,
+        ),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(L_NEWSX));
+    // dy = (b_x - a_x - a_y + b_y) * (4 << zoom)
+    code.extend(binary(
+        load(
+            binary(local_get(L_POS), i32c(0x14), Op::I32_ADD),
+            Op::I32_LOAD,
+            2,
+        ),
+        binary(
+            binary(
+                binary(bx_ax, local_get(B), Op::I32_SUB),
+                local_get(T2),
+                Op::I32_ADD,
+            ),
+            binary(i32c(4), local_get(L_ZOOM), Op::I32_SHL),
+            Op::I32_MUL,
+        ),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(L_NEWSY));
+    code.push(Op::END); // end flag_3_1_clear
+
+    // 6. Clamp `floor == 0 -> 1`.
+    code.extend(local_get(L_FLOOR));
+    code.extend([Op::I32_EQZ, Op::IF, 0x40]);
+    code.extend(i32c(1));
+    code.extend(local_set(L_FLOOR));
+    code.push(Op::END);
+
+    // 7. Compute `L_SCALED_Z` and `base_y` (`T1`).
+    code.extend(f64_round_f32(binary(
+        binary(
+            load_f32_as_f64(i32c(0x703e8c)),
+            local_get(L_FZ),
+            Op::F64_MUL,
+        ),
+        load_f32_as_f64(i32c(0x66881c)),
+        Op::F64_MUL,
+    )));
+    code.extend(local_set(L_SCALED_Z));
+    code.extend(guard_f64_finite(L_SCALED_Z, 0));
+
+    let mut alt_scale_f = binary(
+        i32c(1),
+        binary(local_get(L_ZOOM), i32c(1), Op::I32_ADD),
+        Op::I32_SHL,
+    );
+    alt_scale_f.push(Op::F64_CONVERT_I32_S);
+    code.extend(binary(
+        binary(alt_scale_f, local_get(L_FZ), Op::F64_MUL),
+        local_get(L_CHALF),
+        Op::F64_ADD,
+    ));
+    code.extend(local_set(FTMP));
+    code.extend(guard_f64_range(FTMP, -2.0e9, 2.0e9, 0));
+    code.extend(local_get(FTMP));
+    code.push(Op::I32_TRUNC_F64_S);
+    code.extend(binary(i32c(4), local_get(L_ZOOM), Op::I32_SHL));
+    code.push(Op::I32_SUB);
+    code.extend(local_get(L_NEWSY));
+    code.push(Op::I32_ADD);
+    code.extend(local_set(T1)); // T1 = base_y
+
+    // 8. Inline `iso_project_screen_yz_compute` (`0x4c9e4d`) -> `(L_SCRY, L_ZVAL)`.
+    code.extend(load(
+        binary(local_get(L_CTX), i32c(0x44), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(L_ZOBJ));
+    code.extend(local_get(L_ZOBJ));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(local_get(L_ZOBJ), i64c(0x94), 0));
+    code.extend(load(
+        binary(local_get(L_CTX), i32c(0x2c), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T2)); // rect_owner
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 0]);
+    code.extend(guard_within(local_get(T2), i64c(0x78), 0));
+    code.extend(binary(local_get(L_ZOOM), i32c(3), Op::I32_GT_U));
+    code.extend([Op::BR_IF, 0]);
+
+    // A = edi = 3 - zoom, B = floor_m1 = floor - 1, RES = floor_y_off = [z_obj + edi*4 + 0x6c] * floor_m1.
+    code.extend(binary(i32c(3), local_get(L_ZOOM), Op::I32_SUB));
+    code.extend(local_set(A));
+    code.extend(binary(local_get(L_FLOOR), i32c(1), Op::I32_SUB));
+    code.extend(local_set(B));
+    code.extend(binary(
+        load(
+            binary(
+                binary(local_get(L_ZOBJ), i32c(0x6c), Op::I32_ADD),
+                binary(local_get(A), i32c(2), Op::I32_SHL),
+                Op::I32_ADD,
+            ),
+            Op::I32_LOAD,
+            2,
+        ),
+        local_get(B),
+        Op::I32_MUL,
+    ));
+    code.extend(local_set(RES)); // floor_y_off
+
+    // T1 = esi_y = (4 << zoom) + floor_y_off + base_y.
+    code.extend(binary(
+        binary(
+            binary(i32c(4), local_get(L_ZOOM), Op::I32_SHL),
+            local_get(RES),
+            Op::I32_ADD,
+        ),
+        local_get(T1),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T1));
+
+    // h_step1 = f32(c_third * scaled_z); L_H = f32(c_scale * h_step1); guard L_H finite.
+    let h_step1 = f64_round_f32(binary(
+        load_f32_as_f64(i32c(0x668984)),
+        local_get(L_SCALED_Z),
+        Op::F64_MUL,
+    ));
+    code.extend(f64_round_f32(binary(
+        load_f32_as_f64(i32c(0x703e9c)),
+        h_step1,
+        Op::F64_MUL,
+    )));
+    code.extend(local_set(L_H));
+    code.extend(guard_f64_finite(L_H, 0));
+
+    // T2 = min_y = -[z_obj + edi*4 + 0x1c], T3 = max_y = [z_obj + 0x28].
+    code.extend(binary(
+        i32c(0),
+        load(
+            binary(
+                binary(local_get(L_ZOBJ), i32c(0x1c), Op::I32_ADD),
+                binary(local_get(A), i32c(2), Op::I32_SHL),
+                Op::I32_ADD,
+            ),
+            Op::I32_LOAD,
+            2,
+        ),
+        Op::I32_SUB,
+    ));
+    code.extend(local_set(T2));
+    code.extend(load(
+        binary(local_get(L_ZOBJ), i32c(0x28), Op::I32_ADD),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T3));
+
+    code.extend(binary(
+        binary(local_get(T1), local_get(T2), Op::I32_LT_S),
+        binary(local_get(T1), local_get(T3), Op::I32_GE_S),
+        Op::I32_OR,
+    ));
+    code.extend([Op::IF, 0x40]); // out of range -> (min_y, 0)
+    code.extend(local_get(T2));
+    code.extend(local_set(L_SCRY));
+    code.extend(i32c(0));
+    code.extend(local_set(L_ZVAL));
+    code.push(Op::ELSE); // in range (depth +1 -> fallback = br 1)
+    code.extend(binary(local_get(T1), local_get(RES), Op::I32_SUB));
+    code.extend(local_set(L_SCRY));
+
+    // z_row = esi_y - [0x6f0084]; z_tbl = [z_obj + (7 - zoom)*4]; z_addr = z_tbl + z_row*4.
+    code.extend(load(
+        binary(
+            local_get(L_ZOBJ),
+            binary(
+                binary(i32c(7), local_get(L_ZOOM), Op::I32_SUB),
+                i32c(2),
+                Op::I32_SHL,
+            ),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T2)); // z_tbl
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 1]);
+    code.extend(binary(
+        local_get(T2),
+        binary(
+            binary(local_get(T1), load(i32c(0x6f0084), Op::I32_LOAD, 2), Op::I32_SUB),
+            i32c(2),
+            Op::I32_SHL,
+        ),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T3)); // z_addr
+    code.extend(guard_within(local_get(T3), i64c(4), 1));
+
+    code.extend(binary(
+        load(local_get(T3), Op::I32_LOAD, 2),
+        binary(
+            load(
+                binary(
+                    binary(local_get(L_ZOBJ), i32c(0x84), Op::I32_ADD),
+                    binary(local_get(A), i32c(2), Op::I32_SHL),
+                    Op::I32_ADD,
+                ),
+                Op::I32_LOAD,
+                2,
+            ),
+            local_get(B),
+            Op::I32_MUL,
+        ),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(L_ZVAL));
+
+    // If `abs(scaled_z) > f32[0x67343c]`: apply altitude Z/Y table adjustment.
+    let mut abs_sz = local_get(L_SCALED_Z);
+    abs_sz.push(Op::F64_ABS);
+    code.extend(binary(abs_sz, load_f32_as_f64(i32c(0x67343c)), Op::F64_GT));
+    code.extend([Op::IF, 0x40]); // depth +2 (fallback = br 2)
+    code.extend(local_get(L_H));
+    code.push(Op::F64_FLOOR);
+    code.extend(local_set(FTMP));
+    code.extend(guard_f64_range(FTMP, -1.0e7, 1.0e7, 2));
+    code.extend(local_get(FTMP));
+    code.push(Op::I32_TRUNC_F64_S);
+    code.extend(local_set(T1)); // idx
+
+    code.extend(load(
+        binary(
+            binary(local_get(L_ZOBJ), i32c(0x48), Op::I32_ADD),
+            binary(local_get(A), i32c(2), Op::I32_SHL),
+            Op::I32_ADD,
+        ),
+        Op::I32_LOAD,
+        2,
+    ));
+    code.extend(local_set(T2)); // alt_tbl
+    code.extend(local_get(T2));
+    code.extend([Op::I32_EQZ, Op::BR_IF, 2]);
+    code.extend(binary(
+        local_get(T2),
+        binary(local_get(T1), i32c(1), Op::I32_SHL),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(T2)); // alt_addr
+    code.extend(guard_within(local_get(T2), i64c(4), 2));
+
+    // T3 = v0 = i16[alt_addr], RES = v1 = i16[alt_addr + 2].
+    code.extend(load(local_get(T2), Op::I32_LOAD16_S, 1));
+    code.extend(local_set(T3));
+    code.extend(load(
+        binary(local_get(T2), i32c(2), Op::I32_ADD),
+        Op::I32_LOAD16_S,
+        1,
+    ));
+    code.extend(local_set(RES));
+
+    // dz_f = f64(v1 - v0) * (L_H - f64(idx)) + c_half
+    let mut dv = binary(local_get(RES), local_get(T3), Op::I32_SUB);
+    dv.push(Op::F64_CONVERT_I32_S);
+    let mut idx_f = local_get(T1);
+    idx_f.push(Op::F64_CONVERT_I32_S);
+    code.extend(binary(
+        binary(dv, binary(local_get(L_H), idx_f, Op::F64_SUB), Op::F64_MUL),
+        local_get(L_CHALF),
+        Op::F64_ADD,
+    ));
+    code.extend(local_set(FTMP));
+    code.extend(guard_f64_range(FTMP, -2.0e9, 2.0e9, 2));
+    code.extend(binary(
+        local_get(L_ZVAL),
+        binary(local_get(T3), {
+            let mut tr = local_get(FTMP);
+            tr.push(Op::I32_TRUNC_F64_S);
+            tr
+        }, Op::I32_ADD),
+        Op::I32_ADD,
+    ));
+    code.extend(local_set(L_ZVAL));
+
+    // dy_f = f64(1 << (zoom + 1)) * L_H + c_half
+    let mut sc_f = binary(
+        i32c(1),
+        binary(local_get(L_ZOOM), i32c(1), Op::I32_ADD),
+        Op::I32_SHL,
+    );
+    sc_f.push(Op::F64_CONVERT_I32_S);
+    code.extend(binary(
+        binary(sc_f, local_get(L_H), Op::F64_MUL),
+        local_get(L_CHALF),
+        Op::F64_ADD,
+    ));
+    code.extend(local_set(FTMP));
+    code.extend(guard_f64_range(FTMP, -2.0e9, 2.0e9, 2));
+    code.extend(binary(local_get(L_SCRY), {
+        let mut tr = local_get(FTMP);
+        tr.push(Op::I32_TRUNC_F64_S);
+        tr
+    }, Op::I32_SUB));
+    code.extend(local_set(L_SCRY));
+    code.push(Op::END); // end abs(scaled_z) > eps
+    code.push(Op::END); // end min_y/max_y
+
+    // 9. Commit atomically to `pos_obj[0..0x18]`, `draw_ctx[0x24..0x2c]`, and `thiscall ret 16`.
+    code.extend(store_f64_as_f32(local_get(L_POS), local_get(L_FX)));
+    code.extend(store_f64_as_f32(
+        binary(local_get(L_POS), i32c(4), Op::I32_ADD),
+        local_get(L_FY),
+    ));
+    code.extend(store_f64_as_f32(
+        binary(local_get(L_POS), i32c(8), Op::I32_ADD),
+        local_get(L_FZ),
+    ));
+    code.extend(store(
+        binary(local_get(L_POS), i32c(0x0c), Op::I32_ADD),
+        local_get(L_FLOOR),
+    ));
+    code.extend(store(
+        binary(local_get(L_POS), i32c(0x10), Op::I32_ADD),
+        local_get(L_NEWSX),
+    ));
+    code.extend(store(
+        binary(local_get(L_POS), i32c(0x14), Op::I32_ADD),
+        local_get(L_NEWSY),
+    ));
+    code.extend(store(
+        binary(local_get(L_CTX), i32c(0x24), Op::I32_ADD),
+        local_get(L_SCRY),
+    ));
+    code.extend(store(
+        binary(local_get(L_CTX), i32c(0x28), Op::I32_ADD),
+        local_get(L_ZVAL),
+    ));
+
+    code.extend(set_reg(
+        abi::ACTUAL_RETURN,
+        load(reg(abi::ESP), Op::I32_LOAD, 2),
+    ));
+    code.extend(set_reg(
+        abi::ESP,
+        binary(reg(abi::ESP), i32c(20), Op::I32_ADD),
+    ));
+    code.extend([Op::RETURN, Op::END]);
+    code
+}

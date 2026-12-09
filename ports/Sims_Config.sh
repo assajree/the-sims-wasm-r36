@@ -158,7 +158,7 @@ LEGACY_SNAP_FILE="$SIMS_DIR/saves/warmboot_v1.snap"
 # ------------------------------------------------------------------------------
 # 3. Configuration State (sims.cfg & controls.cfg)
 # ------------------------------------------------------------------------------
-SIMS_LANG="USEnglish"
+SIMS_LANG="Thai"
 SIMS_FILTER="linear"
 SIMS_AUDIO_RATE="44100"
 SIMS_CURSOR_SCALE="1.0"
@@ -174,6 +174,7 @@ SIMS_PAN_SPEED="320"
 SIMS_PAN_INVERT="1"
 SIMS_GPU_SMOOTH_PAN="0"
 SIMS_PAN_LOD="auto"
+SIMS_ISO_CULL="1"
 
 CTRL_PRESET="R36H_Default"
 BTN_X="build_mode"
@@ -214,6 +215,7 @@ SIMS_PAN_SPEED="${SIMS_PAN_SPEED}"
 SIMS_PAN_INVERT="${SIMS_PAN_INVERT}"
 SIMS_GPU_SMOOTH_PAN="${SIMS_GPU_SMOOTH_PAN}"
 SIMS_PAN_LOD="${SIMS_PAN_LOD}"
+SIMS_ISO_CULL="${SIMS_ISO_CULL}"
 EOF
 }
 
@@ -597,7 +599,7 @@ menu_maintenance() {
                 show_msg "Reset Complete" "  Controls reset to R36H Default."
                 ;;
             2)
-                SIMS_LANG="USEnglish"
+                SIMS_LANG="Thai"
                 SIMS_FILTER="linear"
                 SIMS_AUDIO_RATE="44100"
                 SIMS_CURSOR_SCALE="1.0"
@@ -613,6 +615,7 @@ menu_maintenance() {
                 SIMS_PAN_INVERT="1"
                 SIMS_GPU_SMOOTH_PAN="0"
                 SIMS_PAN_LOD="auto"
+                SIMS_ISO_CULL="1"
                 save_sims_cfg
                 show_msg "Reset Complete" "  sims.cfg reset to defaults."
                 ;;

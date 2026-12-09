@@ -18,6 +18,11 @@ use wasmtime::{Global, Instance, StoreContextMut, Table, Val};
 pub const API_BASE: u32 = 0x0080_0000;
 pub const IDX_CACHE_ADDR: u32 = 0x00a2_0000;
 pub const IDX_CACHE_SIZE: u32 = 2048 * 8;
+pub const HOST_FLAGS_ADDR: u32 = 0x00a2_4000;
+pub const HOST_FLAGS_SIZE: u32 = 4096;
+pub const HOST_FLAG_PAN_LOD_OFFSET: u32 = 0x00;
+pub const HOST_FLAG_ISO_CULL_DISABLED_OFFSET: u32 = 0x04;
+pub const HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET: u32 = 0x08;
 pub const ALLOCATION_START: u32 = 0x0100_0000;
 pub const ADDRESS_LIMIT: u64 = 0x8000_0000;
 pub const MAIN_TEB: u32 = 0x1f00_0000;
@@ -142,6 +147,11 @@ pub fn map_guest_memory<M: sims_runtime::GuestMemory>(
         process
             .adopt(IDX_CACHE_ADDR, IDX_CACHE_SIZE, true)
             .map_err(|e| anyhow::anyhow!("adopt(idxCache): {e}"))?;
+    }
+    if IDX_CACHE_ADDR.saturating_add(IDX_CACHE_SIZE) <= HOST_FLAGS_ADDR {
+        process
+            .adopt(HOST_FLAGS_ADDR, HOST_FLAGS_SIZE, true)
+            .map_err(|e| anyhow::anyhow!("adopt(hostFlags): {e}"))?;
     }
 
     for image in &plan.images {

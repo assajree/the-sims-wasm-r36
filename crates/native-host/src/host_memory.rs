@@ -4,7 +4,7 @@
 
 use sims_runtime::{Error as RtError, GuestMemory, Result as RtResult};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use wasmtime::{LinearMemory, Memory, MemoryCreator, MemoryKind, MemoryRequest, StoreContextMut};
 
@@ -164,6 +164,40 @@ impl SharedGuestMemory {
             std::ptr::copy_nonoverlapping(buf.as_ptr(), self.base.as_ptr().add(start), 4);
         }
         Ok(())
+    }
+
+    /// Atomic aligned `u32` store into committed guest memory (used for shared `HOST_FLAGS_ADDR`).
+    #[inline]
+    pub fn store_atomic_u32(&self, address: u32, value: u32, order: Ordering) -> bool {
+        if (address & 3) != 0 || self.check_range(address, 4).is_err() {
+            return false;
+        }
+        let ptr = unsafe { self.base.as_ptr().add(address as usize) as *mut u32 };
+        let atom = unsafe { AtomicU32::from_ptr(ptr) };
+        atom.store(value.to_le(), order);
+        true
+    }
+
+    /// Atomic aligned `u32` load from committed guest memory (used for shared `HOST_FLAGS_ADDR`).
+    #[inline]
+    pub fn load_atomic_u32(&self, address: u32, order: Ordering) -> Option<u32> {
+        if (address & 3) != 0 || self.check_range(address, 4).is_err() {
+            return None;
+        }
+        let ptr = unsafe { self.base.as_ptr().add(address as usize) as *mut u32 };
+        let atom = unsafe { AtomicU32::from_ptr(ptr) };
+        Some(u32::from_le(atom.load(order)))
+    }
+
+    /// Atomic aligned `u32` swap in committed guest memory (used to drain inline Wasm counters).
+    #[inline]
+    pub fn swap_atomic_u32(&self, address: u32, value: u32, order: Ordering) -> Option<u32> {
+        if (address & 3) != 0 || self.check_range(address, 4).is_err() {
+            return None;
+        }
+        let ptr = unsafe { self.base.as_ptr().add(address as usize) as *mut u32 };
+        let atom = unsafe { AtomicU32::from_ptr(ptr) };
+        Some(u32::from_le(atom.swap(value.to_le(), order)))
     }
 
     /// Direct slice write helper for mapping PE image spans during boot.

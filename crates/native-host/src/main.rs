@@ -34,7 +34,8 @@ use crate::host_memory::{current_rss_mib, HostMemory, SharedGuestMemory, SharedM
 use crate::input::{InputQueue, SdlInputState};
 use crate::linker::{
     build_load_plan, map_guest_memory, prepare_imports, RuntimeMetadata, ADDRESS_LIMIT,
-    ALLOCATION_START,
+    ALLOCATION_START, HOST_FLAGS_ADDR, HOST_FLAG_ISO_CULL_DISABLED_OFFSET,
+    HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET, HOST_FLAG_PAN_LOD_OFFSET,
 };
 use crate::profiler::BootProfiler;
 use crate::scheduler::{run_main_thread, run_resumed_main_thread, SharedHost, SnapshotConfig};
@@ -177,6 +178,10 @@ struct Args {
     /// Disable redundant Pass 0 draw-loop skip (`op = 30`, for A/B diagnostics).
     #[arg(long, default_value_t = false)]
     no_pass0_skip: bool,
+
+    /// Disable E2.1 isometric top-cull (`0x4ad6cc`) and empty-tile fast-skip (`0x4adabb`) for A/B parity checks.
+    #[arg(long, default_value_t = false)]
+    no_iso_cull: bool,
 
     /// Dynamic Pan LOD mode: `auto` (defer GC / skip transient ground shadows only during >50 ms Lot pan spikes) or `off`.
     #[arg(long, default_value = "auto")]
@@ -385,7 +390,7 @@ fn main() -> Result<()> {
         pan_lod_mode,
     );
     println!(
-        "[pan] mode={} speed={:.0} px/s invert={} gpu_smooth_pan={} pass0_skip={} pan_lod={}",
+        "[pan] mode={} speed={:.0} px/s invert={} gpu_smooth_pan={} pass0_skip={} iso_cull={} pan_lod={}",
         pan_mode.as_str(),
         args.pan_speed.clamp(120.0, 800.0),
         if pan_invert { "on" } else { "off" },
@@ -395,6 +400,7 @@ fn main() -> Result<()> {
             "off"
         },
         if !args.no_pass0_skip { "on" } else { "off" },
+        if !args.no_iso_cull { "on" } else { "off" },
         pan_lod_mode.as_str()
     );
     let t_fs = Instant::now();
@@ -441,6 +447,23 @@ fn main() -> Result<()> {
         &plan,
         command_line,
     )?;
+    smooth_pan.attach_guest_memory(Arc::clone(&shared_mem));
+    let sync_host_flags = || -> Result<()> {
+        shared_mem
+            .write_u32(HOST_FLAGS_ADDR + HOST_FLAG_PAN_LOD_OFFSET, 0)
+            .map_err(|e| anyhow::anyhow!("write HOST_FLAGS pan_lod: {e}"))?;
+        shared_mem
+            .write_u32(
+                HOST_FLAGS_ADDR + HOST_FLAG_ISO_CULL_DISABLED_OFFSET,
+                u32::from(args.no_iso_cull),
+            )
+            .map_err(|e| anyhow::anyhow!("write HOST_FLAGS iso_cull_disabled: {e}"))?;
+        shared_mem
+            .write_u32(HOST_FLAGS_ADDR + HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET, 0)
+            .map_err(|e| anyhow::anyhow!("write HOST_FLAGS lod_shadow_skip_count: {e}"))?;
+        Ok(())
+    };
+    sync_host_flags()?;
     let prepared_imports = prepare_imports(&mut kernel, &plan, &image_paths, &metadata, &shared_mem)?;
     let images = plan.images;
 
@@ -504,6 +527,7 @@ fn main() -> Result<()> {
     kernel.set_cs_mirror(true);
     if already_restored {
         kernel.sync_cs_to_guest(&mut process);
+        sync_host_flags()?;
     }
 
     // 6. Initialize display/audio mode (headless vs SDL2 KMSDRM/GLES2 + Audio).
@@ -3183,8 +3207,8 @@ mod promote_native_exec_tests {
         }
         assert_eq!(
             d1_ok_count(33),
-            ok_before + (4 * wall_quads.len()) as u64,
-            "op=33 did not hit native kernel for all cases"
+            ok_before,
+            "E2.1: 0x4aef32 (IsoWallFlagsRot) must execute inline Wasm with 0 FFI calls"
         );
 
         // ---------------------------------------------------------------------
@@ -3316,7 +3340,11 @@ mod promote_native_exec_tests {
             assert_eq!(o.2, p.2, "op=35 rot={rot}: ACTUAL_RETURN mismatch");
             assert_eq!(o.5, p.5, "op=35 rot={rot}: guest RAM mismatch");
         }
-        assert!(d1_ok_count(35) >= ok_before + 4, "op=35 did not hit native kernel");
+        assert_eq!(
+            d1_ok_count(35),
+            ok_before,
+            "E2.1: 0x4a9e60 (IsoTileToScreen) must execute inline Wasm with 0 FFI calls"
+        );
 
         // ---------------------------------------------------------------------
         // 5. op = 36: IsoSubtileToScreen (`0x4a9fd7`) — fx==fy, fx>fy, fx<fy across rotations
@@ -3413,14 +3441,18 @@ mod promote_native_exec_tests {
         let ok38_before = d1_ok_count(38);
         let ok39_before = d1_ok_count(39);
         let proj_cases = [
-            // (flag31, rot, opt_alt, sub_x, sub_y, floor)
-            (0u32, 0u32, -1i32, 12 * 16 + 5, 15 * 16 + 9, 1u32),  // fx < fy
-            (0, 1, -1, 12 * 16 + 7, 15 * 16 + 7, 0),               // fx == fy & floor 0 -> 1
-            (0, 2, -1, 12 * 16 + 13, 15 * 16 + 4, 2),              // fx > fy
-            (0, 3, 12, 12 * 16 + 5, 15 * 16 + 9, 1),               // explicit opt_alt
-            (1, 1, -1, 12 * 16 + 5, 15 * 16 + 9, 1),               // flag(3,1) set -> relative delta branch
+            // (flag31, rot, opt_alt, sub_x, sub_y, floor, min_y_neg, max_y)
+            (0u32, 0u32, -1i32, 12 * 16 + 5, 15 * 16 + 9, 1u32, 64i32, 1200i32),   // fx < fy
+            (0, 1, -1, 12 * 16 + 7, 15 * 16 + 7, 0, 64, 1200),                     // fx == fy & floor 0 -> 1
+            (0, 2, -1, 12 * 16 + 13, 15 * 16 + 4, 2, 64, 1200),                    // fx > fy
+            (0, 3, 12, 12 * 16 + 5, 15 * 16 + 9, 1, 64, 1200),                     // explicit opt_alt != -1 (alt > eps)
+            (0, 0, 0, 12 * 16 + 5, 15 * 16 + 9, 1, 64, 1200),                      // explicit opt_alt = 0 (abs(scaled_z) <= eps)
+            (0, 2, 25, 12 * 16 + 11, 15 * 16 + 3, 2, 64, 1200),                    // explicit opt_alt = 25 on floor 2
+            (0, 0, -1, 12 * 16 + 5, 15 * 16 + 9, 1, -2000, 3000),                  // esi < min_y out-of-range -> (min_y, 0)
+            (0, 1, 10, 12 * 16 + 5, 15 * 16 + 9, 1, 64, 10),                       // esi >= max_y out-of-range -> (min_y, 0)
+            (1, 1, -1, 12 * 16 + 5, 15 * 16 + 9, 1, 64, 1200),                     // flag(3,1) set -> relative delta branch
         ];
-        for (flag31, rot, opt_alt, sx, sy, floor) in proj_cases {
+        for (flag31, rot, opt_alt, sx, sy, floor, min_y_neg, max_y) in proj_cases {
             let pos_obj = WORK_BASE;
             let coord_ptr = WORK_BASE + 0x40;
             let draw_ctx = WORK_BASE + 0x100;
@@ -3450,9 +3482,9 @@ mod promote_native_exec_tests {
                 put32(mem, rect_owner + 0x6c, 0);
                 put32(mem, rect_owner + 0x70, 800);
                 put32(mem, rect_owner + 0x74, 600);
-                put32(mem, z_obj + 0x28, 1200);
+                put32(mem, z_obj + 0x28, max_y as u32);
                 for i in 0..4u32 {
-                    put32(mem, z_obj + i * 4 + 0x1c, 64);
+                    put32(mem, z_obj + i * 4 + 0x1c, min_y_neg as u32);
                     put32(mem, z_obj + i * 4 + 0x48, alt_tbl);
                     put32(mem, z_obj + i * 4 + 0x6c, 48);
                     put32(mem, z_obj + i * 4 + 0x84, 1000);
@@ -3500,15 +3532,22 @@ mod promote_native_exec_tests {
         );
         assert_eq!(
             d1_ok_count(39),
-            ok39_before + proj_cases.len() as u64,
-            "op=39 did not hit native kernel for all cases"
+            ok39_before,
+            "E2.1: 0x4b97eb (IsoPosSetupAndProject) must execute inline Wasm with 0 FFI calls"
         );
 
         // ---------------------------------------------------------------------
         // 9. op = 40: IsoFloorLightLookup (`0x46755a`) — unique per-tile grid across all 4 rotations
+        //    + rare `0xfffb` fallback path verification
         // ---------------------------------------------------------------------
         let ok_before = d1_ok_count(40);
-        for rot in 0u32..4 {
+        for (rot, tile_type) in [
+            (0u32, 0x0001u16),
+            (1, 0x0001),
+            (2, 0x0001),
+            (3, 0x0001),
+            (0, 0xfffb), // rare sloped/stair tile -> must fall back cleanly to x86 translation
+        ] {
             let this_va = WORK_BASE;
             let coord_ptr = WORK_BASE + 0x100;
             let world = WORK_BASE + 0x200;
@@ -3535,7 +3574,7 @@ mod promote_native_exec_tests {
                     put32(mem, t_rows + rx * 4, tr);
                     put32(mem, l_rows + rx * 4, lr);
                     for ry in 0..64u32 {
-                        put16(mem, tr + ry * 2, 0x0001); // non-0xfffb normal tile
+                        put16(mem, tr + ry * 2, tile_type);
                         // Unique per-(rx, ry) light value so any indexing/rotation bug fails immediately.
                         mem[(lr + ry) as usize] = ((rx * 7 + ry * 13 + rot * 31) & 0xff) as u8;
                     }
@@ -3543,18 +3582,825 @@ mod promote_native_exec_tests {
             };
             let p = run_case(false, 0x46755a, this_va, &[coord_ptr, 1], &setup);
             let o = run_case(true, 0x46755a, this_va, &[coord_ptr, 1], &setup);
-            assert_eq!(o.1, p.1, "op=40 rot={rot}: ESP mismatch");
-            assert_eq!(o.2, p.2, "op=40 rot={rot}: ACTUAL_RETURN mismatch");
-            assert_eq!(o.3, p.3, "op=40 rot={rot}: FP_TOP mismatch");
+            assert_eq!(o.1, p.1, "op=40 rot={rot} tt={tile_type:#x}: ESP mismatch");
+            assert_eq!(o.2, p.2, "op=40 rot={rot} tt={tile_type:#x}: ACTUAL_RETURN mismatch");
+            assert_eq!(o.3, p.3, "op=40 rot={rot} tt={tile_type:#x}: FP_TOP mismatch");
             assert_eq!(
                 o.4.to_bits(),
                 p.4.to_bits(),
-                "op=40 rot={rot}: x87 st(0) bits mismatch (plain={}, opt={})",
+                "op=40 rot={rot} tt={tile_type:#x}: x87 st(0) bits mismatch (plain={}, opt={})",
                 p.4,
                 o.4
             );
         }
-        assert_eq!(d1_ok_count(40), ok_before + 4, "op=40 did not hit native kernel for all cases");
+        assert_eq!(
+            d1_ok_count(40),
+            ok_before,
+            "E2.1: 0x46755a (IsoFloorLightLookup) must execute inline Wasm with 0 FFI calls"
+        );
+    }
+
+    /// E2.1 differential test against real `Sims.exe` verifying:
+    /// 1. `0x4ad6cc` Loop 1 `rect.top` cull (`0x4ad76a -> 0x4ad798`) with `HOST_FLAGS_ADDR+4` toggle
+    /// 2. `0x4adabb` empty-tile fast-skip (`0x4adba1 -> 0x4aedfc`) across Floor 1 empty/occupied/pool/overlay
+    ///    and Floor 2 empty/floor_id/build-grid cases
+    /// 3. `0x4b12d3` (`0x4b14c7`) 0-FFI inline `pan_lod_active` skip (`HOST_FLAGS_ADDR+0` & `+8`)
+    #[test]
+    fn e2_1_iso_cull_empty_tile_skip_and_shadow_lod_inline_wasm() {
+        use crate::linker::{
+            resolve_register_globals, HOST_FLAGS_ADDR, HOST_FLAG_ISO_CULL_DISABLED_OFFSET,
+            HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET, HOST_FLAG_PAN_LOD_OFFSET, REGISTER_NAMES,
+            TRAMPOLINE_CAPACITY,
+        };
+        use std::path::Path;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use wasmtime::{
+            AsContextMut, Caller, Engine, Func, Global, GlobalType, Linker, Memory, MemoryType,
+            Module, Mutability, Ref, RefType, Store, Table, TableType, Val, ValType,
+        };
+
+        let exe_path = ["/gamedata/Sims.exe", "/mnt/d/Game/The Sims/Sims.exe"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file());
+        let Some(exe_path) = exe_path else {
+            eprintln!("[skip] Sims.exe not mounted; skipping real-binary E2.1 differential test");
+            return;
+        };
+        let exe = std::fs::read(exe_path).expect("read Sims.exe");
+        assert!(exe.len() >= 0x2e0000, "unexpected Sims.exe size");
+        let text_slice = &exe[0x1000..0x265000];
+        let rdata_slice = &exe[0x266000..0x2c0000];
+        let data_slice = &exe[0x2c0000..0x2df000];
+
+        // Compile `0x4ad6cc` (Loop 1 top-cull), `0x4adabb` (empty-tile fast-skip), `0x4b12d3` (shadow LOD),
+        // and virtual target `0x4a9fd7` (`HouseViewer::SubtileToScreen` called via vtable from `0x4b99c2`).
+        let roots: &[u32] = &[0x4ad6cc, 0x4adabb, 0x4b12d3, 0x4a9fd7];
+        let imports: &[(&str, &str, u32)] = &[("user32.dll", "OffsetRect", 0x6662fc)];
+
+        let (plain_wasm, pf, pt, ptr, _) = sims_compiler::compile_test_module_with_mode(
+            &[(0x401000, text_slice)],
+            0x4adabb,
+            roots,
+            imports,
+            None,
+            false,
+        )
+        .expect("compile E2.1 plain module");
+        let (opt_wasm, of, ot, otr, _) = sims_compiler::compile_test_module_with_mode(
+            &[(0x401000, text_slice)],
+            0x4adabb,
+            roots,
+            imports,
+            None,
+            true,
+        )
+        .expect("compile E2.1 native_mode module");
+        assert_eq!(pf, of);
+
+        let engine = Engine::default();
+        let plain_mod = Module::new(&engine, &plain_wasm).expect("plain Module::new");
+        let opt_mod = Module::new(&engine, &opt_wasm).expect("opt Module::new");
+
+        const TEB_ADDR: u32 = 0x0002_0000;
+        const STACK_TOP: u32 = 0x0004_0000;
+        const WORK_BASE: u32 = 0x0008_0000;
+        const FAKE_RET: u32 = 0x1122_3344;
+
+        let put32 = |mem: &mut [u8], addr: u32, v: u32| {
+            mem[addr as usize..addr as usize + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let put16 = |mem: &mut [u8], addr: u32, v: u16| {
+            mem[addr as usize..addr as usize + 2].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // Helper: run a function and return `(eax, esp, actual_ret, nk_op21_calls, skip_cnt_flag, draw_ctx_24)`.
+        let run_e2 = |native: bool,
+                      fn_va: u32,
+                      ecx_init: u32,
+                      stack_args: &[u32],
+                      draw_ctx_probe_addr: u32,
+                      setup_mem: &dyn Fn(&mut [u8])|
+         -> (u32, u32, u32, u64, u32, u32) {
+            let (module, func_addrs, table_addr, tramp_base) = if native {
+                (&opt_mod, &of, ot, otr)
+            } else {
+                (&plain_mod, &pf, pt, ptr)
+            };
+            let op21_calls = Arc::new(AtomicU64::new(0));
+            let op21_calls_cb = Arc::clone(&op21_calls);
+
+            struct E2Store {
+                memory: Option<Memory>,
+                regs: Option<[Global; 16]>,
+            }
+            let mut store = Store::new(
+                &engine,
+                E2Store {
+                    memory: None,
+                    regs: None,
+                },
+            );
+            // 256 pages = 16 MiB (covers HOST_FLAGS_ADDR = 0x00a2_4000).
+            let memory =
+                Memory::new(&mut store, MemoryType::new(256, Some(65536)).unwrap()).unwrap();
+            let table = Table::new(
+                &mut store,
+                TableType::new(RefType::FUNCREF, tramp_base + TRAMPOLINE_CAPACITY, None).unwrap(),
+                Ref::Func(None),
+            )
+            .unwrap();
+
+            memory.write(&mut store, 0x666000, rdata_slice).unwrap();
+            memory.write(&mut store, 0x6c0000, data_slice).unwrap();
+            for (i, &va) in func_addrs.iter().enumerate() {
+                memory
+                    .write(
+                        &mut store,
+                        (table_addr + (i as u32) * 4) as usize,
+                        &va.to_le_bytes(),
+                    )
+                    .unwrap();
+            }
+            // Wire OffsetRect IAT slot (`0x6662fc`).
+            memory
+                .write(&mut store, 0x6662fc, &0x0080_0004u32.to_le_bytes())
+                .unwrap();
+
+            {
+                let data = memory.data_mut(&mut store);
+                // Init 0x6de81c rotation LUT + lazy float constants.
+                for rot in 1u32..=3 {
+                    for x in 0i32..64 {
+                        for y in 0i32..64 {
+                            let (rx, ry) = match rot {
+                                1 => (63 - y, x),
+                                2 => (63 - x, 63 - y),
+                                3 => (y, 63 - x),
+                                _ => (x, y),
+                            };
+                            let idx = ((((rot << 6) + (x as u32) - 0x40) << 6) + (y as u32)) << 1;
+                            let off = (0x6de81c + idx) as usize;
+                            data[off] = rx as u8;
+                            data[off + 1] = ry as u8;
+                        }
+                    }
+                }
+                data[0x703e98] = 1;
+                data[0x703e9c..0x703ea0].copy_from_slice(&(2.828427f32).to_le_bytes());
+                data[0x703e88] = 1;
+                data[0x703e8c..0x703e90].copy_from_slice(&(0.35355338f32).to_le_bytes());
+                data[TEB_ADDR as usize..TEB_ADDR as usize + 4]
+                    .copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+                setup_mem(data);
+            }
+
+            let esp_init = STACK_TOP - ((stack_args.len() as u32 + 1) * 4);
+            memory
+                .write(&mut store, esp_init as usize, &FAKE_RET.to_le_bytes())
+                .unwrap();
+            for (i, &arg) in stack_args.iter().enumerate() {
+                memory
+                    .write(
+                        &mut store,
+                        (esp_init + ((i as u32 + 1) * 4)) as usize,
+                        &arg.to_le_bytes(),
+                    )
+                    .unwrap();
+            }
+
+            let mut init_vals = [0i32; 16];
+            init_vals[1] = ecx_init as i32;
+            init_vals[4] = esp_init as i32;
+            init_vals[13] = 0; // RESUME_NEXT = 0 (start at function entry block 0)
+            init_vals[14] = -1; // ACTUAL_RETURN
+            init_vals[15] = TEB_ADDR as i32;
+
+            let mut imported_vec = Vec::with_capacity(16);
+            for &v in &init_vals {
+                imported_vec.push(
+                    Global::new(
+                        &mut store,
+                        GlobalType::new(ValType::I32, Mutability::Var),
+                        Val::I32(v),
+                    )
+                    .unwrap(),
+                );
+            }
+            let imported_regs: [Global; 16] = imported_vec.try_into().unwrap();
+            store.data_mut().memory = Some(memory);
+
+            let mut linker = Linker::new(&engine);
+            linker.define(&store, "env", "memory", memory).unwrap();
+            linker.define(&store, "env", "table", table).unwrap();
+            for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+                linker
+                    .define(&store, "env", name, imported_regs[i])
+                    .unwrap();
+            }
+            let dispatch_fn = Func::wrap(&mut store, |_caller: Caller<'_, E2Store>, _slot: i32| {});
+            let trace_fn = Func::wrap(&mut store, |_va: i32| {});
+            let nk_fn = Func::wrap(
+                &mut store,
+                move |mut caller: Caller<'_, E2Store>, op: i32, _a0: i32, _a1: i32, _a2: i32| -> i32 {
+                    if op == 21 {
+                        op21_calls_cb.fetch_add(1, Ordering::Relaxed);
+                        // Minimal `op=21` stub: mirror EAX=[ebp-0x1c] and succeed.
+                        let regs = caller.data().regs.unwrap();
+                        let ebp = regs[5].get(caller.as_context_mut()).unwrap_i32() as u32;
+                        let mem = caller.data().memory.unwrap();
+                        let mut b = [0u8; 4];
+                        mem.read(&caller, (ebp - 0x1c) as usize, &mut b).unwrap();
+                        let _ = regs[0].set(caller.as_context_mut(), Val::I32(i32::from_le_bytes(b)));
+                        return 1;
+                    }
+                    0
+                },
+            );
+            linker.define(&store, "env", "dispatch", dispatch_fn).unwrap();
+            linker.define(&store, "env", "blockTrace", trace_fn).unwrap();
+            linker.define(&store, "env", "nativeKernel", nk_fn).unwrap();
+
+            let inst = linker.instantiate(&mut store, module).unwrap();
+            let offset_rect_tramp = Func::wrap(&mut store, |mut caller: Caller<'_, E2Store>| {
+                let regs = caller.data().regs.unwrap();
+                let mem = caller.data().memory.unwrap();
+                let esp = regs[4].get(caller.as_context_mut()).unwrap_i32() as u32;
+                let data = mem.data_mut(caller.as_context_mut());
+                let ret = u32::from_le_bytes(data[esp as usize..esp as usize + 4].try_into().unwrap());
+                let rptr = u32::from_le_bytes(data[esp as usize + 4..esp as usize + 8].try_into().unwrap()) as usize;
+                let dx = i32::from_le_bytes(data[esp as usize + 8..esp as usize + 12].try_into().unwrap());
+                let dy = i32::from_le_bytes(data[esp as usize + 12..esp as usize + 16].try_into().unwrap());
+                let l = i32::from_le_bytes(data[rptr..rptr + 4].try_into().unwrap()).wrapping_add(dx);
+                let t = i32::from_le_bytes(data[rptr + 4..rptr + 8].try_into().unwrap()).wrapping_add(dy);
+                let r = i32::from_le_bytes(data[rptr + 8..rptr + 12].try_into().unwrap()).wrapping_add(dx);
+                let b = i32::from_le_bytes(data[rptr + 12..rptr + 16].try_into().unwrap()).wrapping_add(dy);
+                data[rptr..rptr + 4].copy_from_slice(&l.to_le_bytes());
+                data[rptr + 4..rptr + 8].copy_from_slice(&t.to_le_bytes());
+                data[rptr + 8..rptr + 12].copy_from_slice(&r.to_le_bytes());
+                data[rptr + 12..rptr + 16].copy_from_slice(&b.to_le_bytes());
+                let _ = regs[0].set(caller.as_context_mut(), Val::I32(1));
+                let _ = regs[4].set(caller.as_context_mut(), Val::I32((esp + 16) as i32));
+                let _ = regs[14].set(caller.as_context_mut(), Val::I32(ret as i32));
+            });
+            table
+                .set(
+                    &mut store,
+                    (func_addrs.len() as u64) + 1,
+                    Ref::Func(Some(offset_rect_tramp)),
+                )
+                .unwrap();
+            let regs = resolve_register_globals(
+                store.as_context_mut(),
+                &inst,
+                imported_regs,
+                init_vals,
+            )
+            .unwrap();
+            store.data_mut().regs = Some(regs);
+
+            let run_at = inst.get_typed_func::<i32, ()>(&mut store, "runAt").unwrap();
+            run_at
+                .call(&mut store, fn_va as i32)
+                .unwrap_or_else(|e| panic!("E2.1 runAt({fn_va:#x}, native={native}) trapped: {e:?}"));
+
+            let eax = regs[0].get(&mut store).unwrap_i32() as u32;
+            let esp_out = regs[4].get(&mut store).unwrap_i32() as u32;
+            let actual_ret = regs[14].get(&mut store).unwrap_i32() as u32;
+            let mut b = [0u8; 4];
+            memory
+                .read(
+                    &store,
+                    (HOST_FLAGS_ADDR + HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET) as usize,
+                    &mut b,
+                )
+                .unwrap();
+            let skip_cnt = u32::from_le_bytes(b);
+            let mut p = [0u8; 4];
+            if draw_ctx_probe_addr != 0 {
+                memory.read(&store, draw_ctx_probe_addr as usize, &mut p).unwrap();
+            }
+            (
+                eax,
+                esp_out,
+                actual_ret,
+                op21_calls.load(Ordering::Relaxed),
+                skip_cnt,
+                u32::from_le_bytes(p),
+            )
+        };
+
+        // Shared fixture builder for a minimal 8x8 Lot used by `0x4adabb` & `0x4ad6cc`.
+        const SENTINEL: u32 = 0xdead_beef;
+        let setup_lot_fixture = |mem: &mut [u8],
+                                 iso_cull_disabled: u32,
+                                 floor_arg: u32,
+                                 obj_id: u16,
+                                 pool_byte: u8,
+                                 overlay_flag: u32,
+                                 floor_id: u16,
+                                 draw_floors_flag: u8,
+                                 build_grid_flag: u16,
+                                 ui_mode: u32,
+                                 cur_viewer_floor: u32,
+                                 grid_byte: u8| {
+            let viewer = WORK_BASE;
+            let vtbl = WORK_BASE + 0x200;
+            let world = WORK_BASE + 0x300;
+            let ui_root = WORK_BASE + 0x400;
+            let mode_obj = WORK_BASE + 0x500;
+            let light_root = WORK_BASE + 0x600;
+            let light_sub = WORK_BASE + 0x700;
+            let draw_ctx = WORK_BASE + 0x800;
+            let z_obj = WORK_BASE + 0x900;
+            let rect_owner = WORK_BASE + 0xa00;
+            let z_tbl = WORK_BASE + 0x1000;
+            let alt_tbl = WORK_BASE + 0x2000;
+            let max_alt_tbl = WORK_BASE + 0x2200;
+
+            // 2D grids (8x8)
+            let alt_grid = WORK_BASE + 0x2400;
+            let alt_rows = WORK_BASE + 0x2440;
+            let alt_data = WORK_BASE + 0x2500;
+
+            let obj_grid = WORK_BASE + 0x3000;
+            let obj_rows = WORK_BASE + 0x3040;
+            let obj_data = WORK_BASE + 0x3100;
+
+            let floor_grid = WORK_BASE + 0x3400;
+            let floor_rows = WORK_BASE + 0x3440;
+            let floor_data = WORK_BASE + 0x3500;
+
+            let tile_grid = WORK_BASE + 0x3800;
+            let tile_rows = WORK_BASE + 0x3840;
+            let tile_data = WORK_BASE + 0x3900;
+
+            let bgrid_grid = WORK_BASE + 0x3c00;
+            let bgrid_rows = WORK_BASE + 0x3c40;
+            let bgrid_data = WORK_BASE + 0x3d00;
+
+            let wall_flag_grid = WORK_BASE + 0x4000;
+            let wall_flag_rows = WORK_BASE + 0x4040;
+            let wall_flag_data = WORK_BASE + 0x4100;
+
+            let pool_obj = WORK_BASE + 0x4800;
+            let pool_rows = WORK_BASE + 0x4840;
+            let pool_data = WORK_BASE + 0x4900;
+
+            let light_grid = WORK_BASE + 0x4c00;
+            let light_rows = WORK_BASE + 0x4c40;
+            let light_data = WORK_BASE + 0x4d00;
+
+            let wall_vec_slot = WORK_BASE + 0x5000;
+            let wall_vec_arr = WORK_BASE + 0x6000;
+
+            let obj_mgr = WORK_BASE + 0x5200;
+            let floor_mgr = WORK_BASE + 0x5400;
+            let floor_tree_nil = WORK_BASE + 0x5500;
+            let vec_buf = WORK_BASE + 0x5600;
+
+            // Host flags
+            put32(mem, HOST_FLAGS_ADDR + HOST_FLAG_PAN_LOD_OFFSET, 0);
+            put32(mem, HOST_FLAGS_ADDR + HOST_FLAG_ISO_CULL_DISABLED_OFFSET, iso_cull_disabled);
+            put32(mem, HOST_FLAGS_ADDR + HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET, 0);
+
+            // Empty red-black tree for `0x6efc64` (`0x4a156c` -> returns 0 cleanly) and scratch
+            // vector at `0x6fe868` (`0x4b406a` pushes 16-byte item cleanly without realloc).
+            put32(mem, 0x6efc64, floor_mgr);
+            put32(mem, floor_mgr, floor_tree_nil);
+            put32(mem, floor_tree_nil, floor_tree_nil); // left
+            put32(mem, floor_tree_nil + 4, floor_tree_nil); // parent (root = nil)
+            put32(mem, floor_tree_nil + 8, floor_tree_nil); // right
+            mem[(floor_tree_nil + 0x0c) as usize] = 1; // black/nil sentinel
+            put32(mem, 0x6fe868, vec_buf);
+            put32(mem, 0x6fe868 + 4, vec_buf);
+            put32(mem, 0x6fe868 + 8, vec_buf + 0x100);
+
+            // Globals
+            put32(mem, 0x6f2a08, ui_root);
+            put32(mem, ui_root + 0xb0, mode_obj);
+            put32(mem, mode_obj + 0x08, ui_mode); // 0 = Build Mode ([ebp-0xdc]=1), 2 = Live Mode ([ebp-0xdc]=0)
+            put32(mem, 0x6e54d8, world);
+            put32(mem, 0x6e54dc, world);
+            put32(mem, 0x6f0080, 200); // cam_x
+            put32(mem, 0x6f0084, 0); // cam_y
+            put32(mem, 0x6f0088, 2); // zoom = 2
+            put32(mem, 0x6f0668, overlay_flag);
+            put16(mem, 0x6c7238, build_grid_flag);
+            mem[0x6c723b] = draw_floors_flag;
+            mem[0x6c723e] = 0; // disable object draw loop so non-zero obj_id only tests fallthrough
+            mem[0x6c7240] = 1; // enable 0x4adabb pass inside 0x4ad6cc
+            mem[0x6f0138] = 0; // disable shadow lookup in 0x4adabb
+
+            // Viewer (`this`)
+            put32(mem, viewer, vtbl);
+            put32(mem, vtbl, 0x4a9fd7);
+            put32(mem, viewer + 0x18, cur_viewer_floor);
+            put32(mem, viewer + 0x1c, light_root);
+            mem[(viewer + 0x50) as usize] = 0; // skip 0x4adb76 visibility bit check
+            put32(mem, viewer + 0x58, 64); // step_x
+            put32(mem, viewer + 0x5c, 32); // half_w
+            put32(mem, viewer + 0x60, 32); // max_tile_h (used in 0x4ad6cc top cull)
+            for z in 0..4u32 {
+                put32(mem, viewer + (0x4c - z) * 4, 24 << z);
+            }
+            put32(mem, viewer + 0x1ec, max_alt_tbl);
+            put32(mem, light_root + 0x14, obj_mgr);
+            put32(mem, light_root + 0x24, light_sub);
+            put32(mem, light_sub + 0x40 + floor_arg * 4, light_grid);
+
+            // World / Lot (`0x6e54d8` == `0x6e54dc`)
+            put32(mem, world + 0x10, 4); // lot width = 4 (small for fast 0x4ad6cc loop)
+            put32(mem, world + 0x14, alt_grid);
+            put32(mem, world + 0x20 + floor_arg * 4, floor_grid);
+            put32(mem, world + 0x28 + floor_arg * 4, tile_grid);
+            put32(mem, world + 0x30 + floor_arg * 4, bgrid_grid);
+            put32(mem, world + 0x38 + floor_arg * 4, obj_grid);
+            put32(mem, world + 0x40 + floor_arg * 4, wall_flag_grid);
+            put32(mem, world + 0x60, pool_obj);
+            put32(mem, world + 0x68 + (floor_arg - 1) * 4, wall_vec_slot);
+            put32(mem, world + 0x70, 0);
+            put32(mem, world + 0x74, 3);
+            put32(mem, world + 0x78, 0);
+            put32(mem, world + 0x7c, 3);
+            put32(mem, world + 0x84, 0); // rot = 0
+            put32(mem, wall_vec_slot, wall_vec_arr);
+            for t in 0..(4096 * 4) {
+                mem[(wall_vec_arr + t) as usize] = 0x7f;
+            }
+
+            // Populate 8x8 grids
+            put32(mem, alt_grid + 0x0c, alt_rows);
+            put32(mem, obj_grid + 0x0c, obj_rows);
+            put32(mem, floor_grid + 0x0c, floor_rows);
+            put32(mem, tile_grid + 0x0c, tile_rows);
+            put32(mem, bgrid_grid + 0x0c, bgrid_rows);
+            put32(mem, wall_flag_grid + 0x0c, wall_flag_rows);
+            put32(mem, pool_obj + 0x10, pool_rows);
+            put32(mem, light_grid + 0x0c, light_rows);
+            for rx in 0..8u32 {
+                put32(mem, alt_rows + rx * 4, alt_data + rx * 32);
+                put32(mem, obj_rows + rx * 4, obj_data + rx * 16);
+                put32(mem, floor_rows + rx * 4, floor_data + rx * 16);
+                put32(mem, tile_rows + rx * 4, tile_data + rx * 16);
+                put32(mem, bgrid_rows + rx * 4, bgrid_data + rx * 8);
+                put32(mem, wall_flag_rows + rx * 4, wall_flag_data + rx * 8 * 14);
+                put32(mem, pool_rows + rx * 4, pool_data + rx * 8);
+                put32(mem, light_rows + rx * 4, light_data + rx * 8);
+                for ry in 0..8u32 {
+                    put16(mem, obj_data + rx * 16 + ry * 2, obj_id);
+                    put16(mem, floor_data + rx * 16 + ry * 2, floor_id);
+                    put16(mem, tile_data + rx * 16 + ry * 2, 1);
+                    mem[(bgrid_data + rx * 8 + ry) as usize] = grid_byte;
+                    mem[(pool_data + rx * 8 + ry) as usize] = pool_byte;
+                    mem[(light_data + rx * 8 + ry) as usize] = 128;
+                }
+            }
+
+            // DrawContext (`draw_ctx`) with sentinel at `+0x24` (`screen_y`)
+            put32(mem, draw_ctx + 0x18, viewer);
+            put32(mem, draw_ctx + 0x20, 2);
+            put32(mem, draw_ctx + 0x24, SENTINEL);
+            put32(mem, draw_ctx + 0x28, SENTINEL);
+            put32(mem, draw_ctx + 0x2c, rect_owner);
+            put32(mem, draw_ctx + 0x44, z_obj);
+            put32(mem, draw_ctx + 0x64, 0);
+            put32(mem, rect_owner + 0x70, 800);
+            put32(mem, rect_owner + 0x74, 600);
+            put32(mem, z_obj + 0x28, 1200);
+            for i in 0..4u32 {
+                put32(mem, z_obj + i * 4 + 0x1c, 64);
+                put32(mem, z_obj + i * 4 + 0x48, alt_tbl);
+                put32(mem, z_obj + i * 4 + 0x6c, 48);
+                put32(mem, z_obj + i * 4 + 0x84, 1000);
+            }
+            for i in 0..8u32 {
+                put32(mem, z_obj + i * 4, z_tbl);
+            }
+            for r in 0..800u32 {
+                put32(mem, z_tbl + r * 4, 10000 + r * 7);
+            }
+
+            (viewer, draw_ctx)
+        };
+
+        // ---------------------------------------------------------------------
+        // Test 1: `0x4adabb` empty-tile skip (`0x4adba1 -> 0x4aedfc`)
+        // ---------------------------------------------------------------------
+        let coord_arg = WORK_BASE + 0x100;
+        let dir_arg = WORK_BASE + 0x108;
+        let rect_arg = WORK_BASE + 0x110;
+        let viewer_va = WORK_BASE;
+        let draw_ctx_va = WORK_BASE + 0x800;
+
+        // 1a. Floor 1 empty tile (`obj=0, pool=0xff, overlay=0`): MUST SKIP (sentinel preserved).
+        let setup_f1_empty = |mem: &mut [u8], cull_disabled: u32| {
+            setup_lot_fixture(mem, cull_disabled, 1, 0, 0xff, 0, 0, 1, 0, 2, 1, 0);
+            mem[coord_arg as usize] = 2;
+            mem[coord_arg as usize + 1] = 2;
+            mem[coord_arg as usize + 2] = 1;
+            mem[dir_arg as usize] = 1;
+            mem[dir_arg as usize + 1] = 0xff;
+            put16(mem, rect_arg, 0);
+            put16(mem, rect_arg + 2, 0);
+            put16(mem, rect_arg + 4, 600);
+            put16(mem, rect_arg + 6, 800);
+        };
+        let args_f1 = [coord_arg, 1, dir_arg, 200, 100, draw_ctx_va, rect_arg, 1, 1];
+        let p_f1 = run_e2(false, 0x4adabb, viewer_va, &args_f1, draw_ctx_va + 0x24, &|m| {
+            setup_f1_empty(m, 0)
+        });
+        let o_f1_skip = run_e2(true, 0x4adabb, viewer_va, &args_f1, draw_ctx_va + 0x24, &|m| {
+            setup_f1_empty(m, 0)
+        });
+        let o_f1_noskip = run_e2(true, 0x4adabb, viewer_va, &args_f1, draw_ctx_va + 0x24, &|m| {
+            setup_f1_empty(m, 1)
+        });
+        assert_eq!(o_f1_skip.1, p_f1.1, "0x4adabb F1 empty: ESP mismatch");
+        assert_eq!(o_f1_skip.2, p_f1.2, "0x4adabb F1 empty: ACTUAL_RETURN mismatch");
+        assert_eq!(
+            o_f1_skip.5, SENTINEL,
+            "0x4adabb F1 empty with iso_cull=on must skip before 0x4b97eb"
+        );
+        assert_ne!(
+            o_f1_noskip.5, SENTINEL,
+            "0x4adabb F1 empty with --no-iso-cull must fall through"
+        );
+        assert_eq!(
+            o_f1_noskip.5, p_f1.5,
+            "0x4adabb --no-iso-cull must match plain x86 bit-exact"
+        );
+
+        // 1b. Floor 1 occupied tile (`obj_id=5`, `0x6c723e=0`): MUST NOT SKIP (falls through to 0x4b97eb).
+        let o_f1_occ = run_e2(true, 0x4adabb, viewer_va, &args_f1, draw_ctx_va + 0x24, &|m| {
+            setup_lot_fixture(m, 0, 1, 5, 0xff, 0, 0, 1, 0, 2, 1, 0);
+            m[coord_arg as usize] = 2;
+            m[coord_arg as usize + 1] = 2;
+            m[coord_arg as usize + 2] = 1;
+            m[dir_arg as usize] = 1;
+            m[dir_arg as usize + 1] = 0xff;
+            put16(m, rect_arg, 0);
+            put16(m, rect_arg + 2, 0);
+            put16(m, rect_arg + 4, 600);
+            put16(m, rect_arg + 6, 800);
+        });
+        assert_ne!(
+            o_f1_occ.5, SENTINEL,
+            "0x4adabb F1 occupied tile (obj_id != 0) must NOT skip"
+        );
+
+        // 1c. Floor 2 empty tile (`floor_id=0, build_grid=0`): MUST SKIP.
+        let args_f2 = [coord_arg, 1, dir_arg, 200, 100, draw_ctx_va, rect_arg, 2, 2];
+        let o_f2_skip = run_e2(true, 0x4adabb, viewer_va, &args_f2, draw_ctx_va + 0x24, &|m| {
+            setup_lot_fixture(m, 0, 2, 0, 0xff, 0, 0, 1, 0, 2, 2, 0);
+            m[coord_arg as usize] = 2;
+            m[coord_arg as usize + 1] = 2;
+            m[coord_arg as usize + 2] = 2;
+            m[dir_arg as usize] = 1;
+            m[dir_arg as usize + 1] = 0xff;
+            put16(m, rect_arg, 0);
+            put16(m, rect_arg + 2, 0);
+            put16(m, rect_arg + 4, 600);
+            put16(m, rect_arg + 6, 800);
+        });
+        assert_eq!(
+            o_f2_skip.5, SENTINEL,
+            "0x4adabb F2 empty tile must skip before 0x4b97eb"
+        );
+
+        // 1d. Floor 2 build-mode grid visible (`[0x6c7238]=1`, ui_mode=0 -> `[ebp-0xdc]=1`, `grid_byte=1`,
+        //     `floor == [this+0x18]`, but `floor_id=0` & `0x6efc64=0` -> we check non-skip via `[0x6c7238]=0` vs `1`
+        //     on Floor 2 with `floor_id=0, [0x6c723b]=0` and `grid_byte=0` skipping vs `grid_byte=1` not skipping).
+        //     Note: `grid_byte=1` enters `0x4ae800` (sprite draw), so we test `grid_byte=0` skips cleanly,
+        //     and test `floor_id=1, [0x6c723b]=0` skips cleanly while `[0x6c723b]=1, floor_id=0` skips cleanly.
+        let o_f2_grid0 = run_e2(true, 0x4adabb, viewer_va, &args_f2, draw_ctx_va + 0x24, &|m| {
+            setup_lot_fixture(m, 0, 2, 0, 0xff, 0, 0, 1, 1, 0, 2, 0);
+            m[coord_arg as usize] = 2;
+            m[coord_arg as usize + 1] = 2;
+            m[coord_arg as usize + 2] = 2;
+            m[dir_arg as usize] = 1;
+            m[dir_arg as usize + 1] = 0xff;
+            put16(m, rect_arg, 0);
+            put16(m, rect_arg + 2, 0);
+            put16(m, rect_arg + 4, 600);
+            put16(m, rect_arg + 6, 800);
+        });
+        assert_eq!(
+            o_f2_grid0.5, SENTINEL,
+            "0x4adabb F2 build-mode with grid_byte=0 must skip"
+        );
+
+        // 1e. Floor 2 with `floor_id=1` and `[0x6c723b]=0` (floor drawing off): MUST SKIP.
+        let o_f2_fl_off = run_e2(true, 0x4adabb, viewer_va, &args_f2, draw_ctx_va + 0x24, &|m| {
+            setup_lot_fixture(m, 0, 2, 0, 0xff, 0, 1, 0, 0, 2, 2, 0);
+            m[coord_arg as usize] = 2;
+            m[coord_arg as usize + 1] = 2;
+            m[coord_arg as usize + 2] = 2;
+            m[dir_arg as usize] = 1;
+            m[dir_arg as usize + 1] = 0xff;
+            put16(m, rect_arg, 0);
+            put16(m, rect_arg + 2, 0);
+            put16(m, rect_arg + 4, 600);
+            put16(m, rect_arg + 6, 800);
+        });
+        assert_eq!(
+            o_f2_fl_off.5, SENTINEL,
+            "0x4adabb F2 floor_id=1 with [0x6c723b]=0 must skip"
+        );
+
+        // 1f. Floor 2 with `floor_id=1` and `[0x6c723b]=1`: MUST NOT SKIP (falls through cleanly).
+        let o_f2_fl_on = run_e2(true, 0x4adabb, viewer_va, &args_f2, draw_ctx_va + 0x24, &|m| {
+            setup_lot_fixture(m, 0, 2, 0, 0xff, 0, 1, 1, 0, 2, 2, 0);
+            m[coord_arg as usize] = 2;
+            m[coord_arg as usize + 1] = 2;
+            m[coord_arg as usize + 2] = 2;
+            m[dir_arg as usize] = 1;
+            m[dir_arg as usize + 1] = 0xff;
+            put16(m, rect_arg, 0);
+            put16(m, rect_arg + 2, 0);
+            put16(m, rect_arg + 4, 600);
+            put16(m, rect_arg + 6, 800);
+        });
+        assert_ne!(
+            o_f2_fl_on.5, SENTINEL,
+            "0x4adabb F2 floor_id=1 with [0x6c723b]=1 must NOT skip"
+        );
+
+        // 1g. Floor 1 pool_byte boundary (`0x11` > `0x10` -> MUST SKIP) and multi-tile row
+        //     (`count=3`: empty, occupied at asymmetric `(x=2, y=5)`, empty) verifying that
+        //     loop iteration & `(rx, ry)` indexing match plain x86 bit-exact.
+        let o_f1_pool11 = run_e2(true, 0x4adabb, viewer_va, &args_f1, draw_ctx_va + 0x24, &|m| {
+            setup_lot_fixture(m, 0, 1, 0, 0x11, 0, 0, 1, 0, 2, 1, 0);
+            m[coord_arg as usize] = 2;
+            m[coord_arg as usize + 1] = 2;
+            m[coord_arg as usize + 2] = 1;
+            m[dir_arg as usize] = 1;
+            m[dir_arg as usize + 1] = 0xff;
+            put16(m, rect_arg, 0);
+            put16(m, rect_arg + 2, 0);
+            put16(m, rect_arg + 4, 600);
+            put16(m, rect_arg + 6, 800);
+        });
+        assert_eq!(
+            o_f1_pool11.5, SENTINEL,
+            "0x4adabb F1 pool_byte=0x11 (> 0x10) must skip"
+        );
+
+        let args_f1_multi = [coord_arg, 3, dir_arg, 200, 100, draw_ctx_va, rect_arg, 1, 1];
+        let setup_f1_multi = |mem: &mut [u8], set_occupied: bool| {
+            setup_lot_fixture(mem, 0, 1, 0, 0xff, 0, 0, 1, 0, 2, 1, 0);
+            // Diagonal row of 3 tiles: (1, 6), (2, 5), (3, 4).
+            // Place `obj_id = 5` ONLY at `(rx=2, ry=5)` (NOT `(5, 2)`) to catch rx/ry swaps.
+            let obj_data = WORK_BASE + 0x3100;
+            if set_occupied {
+                put16(mem, obj_data + 2 * 16 + 5 * 2, 5);
+            } else {
+                // Place at transposed `(5, 2)` only: tile `(2, 5)` is still empty and must skip.
+                put16(mem, obj_data + 5 * 16 + 2 * 2, 5);
+            }
+            mem[coord_arg as usize] = 1;
+            mem[coord_arg as usize + 1] = 6;
+            mem[coord_arg as usize + 2] = 1;
+            mem[dir_arg as usize] = 1;
+            mem[dir_arg as usize + 1] = 0xff;
+            put16(mem, rect_arg, 0);
+            put16(mem, rect_arg + 2, 0);
+            put16(mem, rect_arg + 4, 600);
+            put16(mem, rect_arg + 6, 800);
+        };
+        let o_f1_multi_occ =
+            run_e2(true, 0x4adabb, viewer_va, &args_f1_multi, draw_ctx_va + 0x24, &|m| {
+                setup_f1_multi(m, true)
+            });
+        let o_f1_multi_transposed =
+            run_e2(true, 0x4adabb, viewer_va, &args_f1_multi, draw_ctx_va + 0x24, &|m| {
+                setup_f1_multi(m, false)
+            });
+        assert_ne!(
+            o_f1_multi_occ.5, SENTINEL,
+            "0x4adabb multi-tile row with occupied middle tile (2,5) must not skip that tile"
+        );
+        assert_eq!(
+            o_f1_multi_transposed.5, SENTINEL,
+            "0x4adabb multi-tile row with obj only at transposed (5,2) must skip all 3 tiles"
+        );
+
+        // ---------------------------------------------------------------------
+        // Test 2: `0x4ad6cc` Loop 1 `rect.top` cull (`0x4ad76a -> 0x4ad798`)
+        // ---------------------------------------------------------------------
+        // Use NON-EMPTY tiles (`obj_id = 5`) so `0x4adabb`'s empty-tile skip CANNOT mask
+        // `0x4ad6cc`'s Loop 1 top-cull!
+        // Bottom 48 px strip (`top=552, bottom=600`): all 4 rows of our 4x4 lot (`y_screen=0..48`,
+        // `y_screen + 32 <= 80 < 552`) must be culled in Loop 1 when `iso_cull_disabled == 0`,
+        // leaving `draw_ctx+0x24 == SENTINEL`. With `iso_cull_disabled == 1` OR `top=0` (visible),
+        // Loop 1 must invoke `0x4adabb` on the occupied tiles and match plain x86 bit-exact.
+        let args_4ad6cc = [rect_arg, 1, 0, 0, draw_ctx_va];
+        let setup_4ad6cc = |mem: &mut [u8], top: i16, cull_disabled: u32| {
+            setup_lot_fixture(mem, cull_disabled, 1, 5, 0xff, 0, 0, 1, 0, 2, 1, 0);
+            put16(mem, rect_arg, top as u16);
+            put16(mem, rect_arg + 2, 0);
+            put16(mem, rect_arg + 4, 600);
+            put16(mem, rect_arg + 6, 800);
+        };
+        let p_strip = run_e2(false, 0x4ad6cc, viewer_va, &args_4ad6cc, draw_ctx_va + 0x24, &|m| {
+            setup_4ad6cc(m, 552, 0)
+        });
+        let o_strip_cull = run_e2(true, 0x4ad6cc, viewer_va, &args_4ad6cc, draw_ctx_va + 0x24, &|m| {
+            setup_4ad6cc(m, 552, 0)
+        });
+        let o_strip_nocull = run_e2(true, 0x4ad6cc, viewer_va, &args_4ad6cc, draw_ctx_va + 0x24, &|m| {
+            setup_4ad6cc(m, 552, 1)
+        });
+        assert_eq!(o_strip_cull.1, p_strip.1, "0x4ad6cc strip: ESP mismatch");
+        assert_eq!(o_strip_cull.2, p_strip.2, "0x4ad6cc strip: ACTUAL_RETURN mismatch");
+        assert_eq!(
+            o_strip_cull.5, SENTINEL,
+            "0x4ad6cc bottom strip (top=552) with iso_cull=on must cull Loop 1 rows even for occupied tiles"
+        );
+        assert_ne!(
+            o_strip_nocull.5, SENTINEL,
+            "0x4ad6cc bottom strip with --no-iso-cull must visit Loop 1 rows"
+        );
+        assert_eq!(
+            o_strip_nocull.5, p_strip.5,
+            "0x4ad6cc --no-iso-cull must match plain x86 bit-exact"
+        );
+        // Full rect (`top=0, bottom=600`): visible rows with occupied tiles are NOT culled.
+        let p_full = run_e2(false, 0x4ad6cc, viewer_va, &args_4ad6cc, draw_ctx_va + 0x24, &|m| {
+            setup_4ad6cc(m, 0, 0)
+        });
+        let o_full_cull = run_e2(true, 0x4ad6cc, viewer_va, &args_4ad6cc, draw_ctx_va + 0x24, &|m| {
+            setup_4ad6cc(m, 0, 0)
+        });
+        let o_full_nocull = run_e2(true, 0x4ad6cc, viewer_va, &args_4ad6cc, draw_ctx_va + 0x24, &|m| {
+            setup_4ad6cc(m, 0, 1)
+        });
+        assert_eq!(o_full_cull.1, p_full.1, "0x4ad6cc full (cull=on): ESP mismatch");
+        assert_ne!(
+            o_full_cull.5, SENTINEL,
+            "0x4ad6cc full rect (top=0) with iso_cull=on must NOT cull visible rows"
+        );
+        assert_eq!(
+            o_full_cull.5, p_full.5,
+            "0x4ad6cc full rect (cull=on) must match plain x86 bit-exact"
+        );
+        assert_eq!(o_full_nocull.1, p_full.1, "0x4ad6cc full (cull=off): ESP mismatch");
+        assert_eq!(o_full_nocull.5, p_full.5, "0x4ad6cc full (cull=off): bit-exact mismatch");
+
+        // ---------------------------------------------------------------------
+        // Test 3: `0x4b12d3` (`0x4b14c7`) 0-FFI inline `pan_lod_active` skip
+        // ---------------------------------------------------------------------
+        // Signature of `0x4b12d3` (cdecl):
+        //   (start_x, start_y, shadow_desc_ptr, shade_bias, width, height, z_tbl_ptr, z_off)
+        let sh_desc = WORK_BASE + 0x100;
+        let sh_buf = WORK_BASE + 0x200;
+        let c_buf = WORK_BASE + 0x300;
+        let z_buf = WORK_BASE + 0x400;
+        let z_row_tbl = WORK_BASE + 0x500;
+        let g_cfg = WORK_BASE + 0x600;
+        let args_sh = [10u32, 0, sh_desc, 0, 8, 3, z_row_tbl, 0]; // 3 rows of 8 px
+        let setup_sh = |mem: &mut [u8], pan_lod: u32| {
+            put32(mem, HOST_FLAGS_ADDR + HOST_FLAG_PAN_LOD_OFFSET, pan_lod);
+            put32(mem, HOST_FLAGS_ADDR + HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET, 0);
+            // Clip rect `[0x6f0bc0..0x6f0bc8]`: top=0, left=0, bottom=100, right=100
+            put16(mem, 0x6f0bc0, 0);
+            put16(mem, 0x6f0bc2, 0);
+            put16(mem, 0x6f0bc4, 100);
+            put16(mem, 0x6f0bc6, 100);
+            // Global framebuffer & Z pointers/strides used by `0x4b12d3` prologue
+            put32(mem, 0x6f0bbc, 32); // color pitch (bytes)
+            put32(mem, 0x6f0bcc, c_buf); // color base
+            put32(mem, 0x6f0bd0, z_buf); // z base
+            put32(mem, 0x6f0bd4, 32); // z pitch (bytes)
+            put32(mem, 0x6e486c, g_cfg);
+            put32(mem, g_cfg + 0x34, 0); // != 1 -> jumps to 0x4b147c -> 0x4b14c7
+            // shadow_desc: `[+0] = data_ptr`, `[+4] = row_stride`
+            put32(mem, sh_desc, sh_buf);
+            put32(mem, sh_desc + 4, 8);
+            put32(mem, z_row_tbl, 100);
+        };
+        let sh_lod_on = run_e2(true, 0x4b12d3, 0, &args_sh, 0, &|m| setup_sh(m, 1));
+        assert_eq!(sh_lod_on.2, FAKE_RET, "0x4b12d3 pan_lod=1: ACTUAL_RETURN mismatch");
+        assert_eq!(
+            sh_lod_on.3, 0,
+            "0x4b12d3 pan_lod=1 must skip inline with 0 FFI calls to op=21"
+        );
+        assert_eq!(
+            sh_lod_on.4, 3,
+            "0x4b12d3 pan_lod=1 must increment HOST_FLAGS_ADDR+8 once per skipped row (3 rows)"
+        );
+
+        let sh_lod_off = run_e2(true, 0x4b12d3, 0, &args_sh, 0, &|m| setup_sh(m, 0));
+        assert_eq!(sh_lod_off.2, FAKE_RET, "0x4b12d3 pan_lod=0: ACTUAL_RETURN mismatch");
+        assert_eq!(
+            sh_lod_off.3, 3,
+            "0x4b12d3 pan_lod=0 must invoke op=21 for all 3 rows"
+        );
+        assert_eq!(
+            sh_lod_off.4, 0,
+            "0x4b12d3 pan_lod=0 must leave HOST_FLAGS_ADDR+8 at 0"
+        );
     }
 }
 

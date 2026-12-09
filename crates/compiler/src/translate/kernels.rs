@@ -65,6 +65,7 @@ pub(super) enum Kernel {
     IsoProjectToDrawCtx,
     IsoPosSetupAndProject,
     IsoFloorLightLookup,
+    IsoFloorTileSkip,
 }
 
 mod compositor;
@@ -161,7 +162,8 @@ impl Kernel {
             | Self::Aabb8CornerProject
             | Self::IsoProjectToDrawCtx
             | Self::IsoPosSetupAndProject
-            | Self::IsoFloorLightLookup => None,
+            | Self::IsoFloorLightLookup
+            | Self::IsoFloorTileSkip => None,
         }
     }
 
@@ -373,9 +375,13 @@ impl Kernel {
                 _ => None,
             },
             Self::IsoShadowSpan => match address {
-                // Hook pre-loop setup block `0x4b14c7` (once per row, after `jle 0x4b1555`) instead
-                // of loop header `0x4b14de` so fallback never crosses Wasm->Host per pixel.
-                0x4b14c7 => Some(emit_block_jump_call(21, *context.id.get(&0x4b1555)?)),
+                // Hook pre-loop setup block `0x4b14c7` (once per row, after `jle 0x4b1555`) with
+                // a 0-FFI inline `HOST_FLAGS_ADDR + 0` (`pan_lod_active`) pre-check before calling `op=21`.
+                0x4b14c7 => Some(fast_leaf::emit_iso_shadow_span_with_lod_precheck(
+                    *context.id.get(&0x4b1555)?,
+                    depth,
+                    nk_import,
+                )),
                 _ => None,
             },
             Self::EaXaDecodeMono => match address {
@@ -412,6 +418,10 @@ impl Kernel {
                 _ => None,
             },
             Self::IsoBoundsSearch => match address {
+                0x4ad76a => Some(fast_leaf::emit_iso_bounds_top_cull(
+                    *context.id.get(&0x4ad798)?,
+                    depth,
+                )),
                 0x4ad80f => Some(fast_leaf::emit_iso_bounds_search(
                     *context.id.get(&0x4ad851)?,
                     depth,
@@ -470,7 +480,7 @@ impl Kernel {
                 _ => None,
             },
             Self::IsoWallFlagsRot => match address {
-                0x4aef32 => Some(emit_whole_func_call(33)),
+                0x4aef32 => Some(fast_leaf::emit_iso_wall_flags_rot_native()),
                 _ => None,
             },
             Self::IsoProjectScreenYZ => match address {
@@ -478,7 +488,7 @@ impl Kernel {
                 _ => None,
             },
             Self::IsoTileToScreen => match address {
-                0x4a9e60 => Some(emit_whole_func_call(35)),
+                0x4a9e60 => Some(fast_leaf::emit_iso_tile_to_screen_native()),
                 _ => None,
             },
             Self::IsoSubtileToScreen => match address {
@@ -497,11 +507,18 @@ impl Kernel {
                 _ => None,
             },
             Self::IsoPosSetupAndProject => match address {
-                0x4b97eb => Some(emit_whole_func_call(39)),
+                0x4b97eb => Some(fast_leaf::emit_iso_pos_setup_and_project_native()),
                 _ => None,
             },
             Self::IsoFloorLightLookup => match address {
-                0x46755a => Some(emit_whole_func_call(40)),
+                0x46755a => Some(fast_leaf::emit_iso_floor_light_lookup_native()),
+                _ => None,
+            },
+            Self::IsoFloorTileSkip => match address {
+                0x4adba1 => Some(fast_leaf::emit_iso_floor_tile_skip(
+                    *context.id.get(&0x4aedfc)?,
+                    depth,
+                )),
                 _ => None,
             },
             _ => None,
@@ -571,6 +588,7 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x4b99c2 => (423, 0x28e814bd858bab7fu64, Kernel::IsoProjectToDrawCtx),
         0x4b97eb => (88, 0x85433a65eb47df71u64, Kernel::IsoPosSetupAndProject),
         0x46755a => (526, 0xdf9626d6e74c200au64, Kernel::IsoFloorLightLookup),
+        0x4adabb => (5000, 0xac54a8f6923c115au64, Kernel::IsoFloorTileSkip),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;

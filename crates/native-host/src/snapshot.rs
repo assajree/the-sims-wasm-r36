@@ -10,7 +10,7 @@
 
 use crate::cursor::CursorSnapshot;
 use crate::host_memory::{HostMemory, SharedGuestMemory};
-use crate::linker::{IDX_CACHE_ADDR, IDX_CACHE_SIZE};
+use crate::linker::{HOST_FLAGS_ADDR, HOST_FLAGS_SIZE, IDX_CACHE_ADDR, IDX_CACHE_SIZE};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sims_runtime::kernel::{Kernel, KernelSnapshot};
@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::Instant;
 
 const SNAP_MAGIC: &[u8; 12] = b"SIMS1SNAP01\0";
-const SNAP_VERSION: u32 = 4;
+const SNAP_VERSION: u32 = 5;
 const PAGE_SIZE: usize = 4096;
 
 /// Compute CRC32 of a file (used to bind warm snapshots to exact `sims_guest.blocks.bin` builds).
@@ -377,11 +377,17 @@ pub fn try_load_warm_snapshot(
         restored_bytes += len;
     }
 
-    // Clear the volatile L1D `$idxOf` cache after RAM restore so it always starts clean.
+    // Clear volatile host-reserved pages (`$idxOf` cache + `HOST_FLAGS_ADDR`) so restored
+    // sessions never inherit stale pan-LOD/cull/counter state across runs.
     let cache_start = IDX_CACHE_ADDR as usize;
     let cache_end = cache_start + IDX_CACHE_SIZE as usize;
     if cache_end <= committed {
         mem_slice[cache_start..cache_end].fill(0);
+    }
+    let flags_start = HOST_FLAGS_ADDR as usize;
+    let flags_end = flags_start + HOST_FLAGS_SIZE as usize;
+    if flags_end <= committed {
+        mem_slice[flags_start..flags_end].fill(0);
     }
 
     process.restore_snapshot(proc_snap);
@@ -423,10 +429,13 @@ mod tests {
 
         let shared_mem = SharedGuestMemory::new(32 * 1024 * 1024).unwrap();
         shared_mem.ensure_bytes(16 * 1024 * 1024).unwrap();
-        // Dirty both regular guest memory and the volatile L1D idx cache.
+        // Dirty regular guest memory, volatile L1D idx cache, and shared host flags page.
         shared_mem.write_u32(0x0040_1000, 0xdead_beef).unwrap();
         shared_mem.write_u32(IDX_CACHE_ADDR, 0x0040_1000).unwrap();
         shared_mem.write_u32(IDX_CACHE_ADDR + 4, 42).unwrap();
+        shared_mem.write_u32(HOST_FLAGS_ADDR, 1).unwrap();
+        shared_mem.write_u32(HOST_FLAGS_ADDR + 4, 1).unwrap();
+        shared_mem.write_u32(HOST_FLAGS_ADDR + 8, 99).unwrap();
 
         let mut process = Process::new(
             HostMemory::new(Arc::clone(&shared_mem)),
@@ -435,6 +444,7 @@ mod tests {
         )
         .unwrap();
         process.adopt(IDX_CACHE_ADDR, IDX_CACHE_SIZE, true).unwrap();
+        process.adopt(HOST_FLAGS_ADDR, HOST_FLAGS_SIZE, true).unwrap();
         let mut kernel = Kernel::default();
         let cursor = CursorSnapshot {
             path_handles: Vec::new(),
@@ -501,6 +511,9 @@ mod tests {
         assert_eq!(mem2.read_u32(0x0040_1000).unwrap(), 0xdead_beef);
         assert_eq!(mem2.read_u32(IDX_CACHE_ADDR).unwrap(), 0);
         assert_eq!(mem2.read_u32(IDX_CACHE_ADDR + 4).unwrap(), 0);
+        assert_eq!(mem2.read_u32(HOST_FLAGS_ADDR).unwrap(), 0);
+        assert_eq!(mem2.read_u32(HOST_FLAGS_ADDR + 4).unwrap(), 0);
+        assert_eq!(mem2.read_u32(HOST_FLAGS_ADDR + 8).unwrap(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

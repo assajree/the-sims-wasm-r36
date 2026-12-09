@@ -107,6 +107,56 @@ static KERNEL_PROFILING: AtomicBool = AtomicBool::new(false);
 static KERNEL_CALLS: [AtomicU64; MAX_KERNEL_OP] = [const { AtomicU64::new(0) }; MAX_KERNEL_OP];
 static KERNEL_NS: [AtomicU64; MAX_KERNEL_OP] = [const { AtomicU64::new(0) }; MAX_KERNEL_OP];
 
+/// Profile-only (`--profile-boot`) return-VA histogram for `Spr2DecodeRow` (`op = 32`).
+/// Zero overhead when `KERNEL_PROFILING` is false; used to verify E2.2 caller distribution.
+const SPR2_CALLER_SLOTS: usize = 32;
+static SPR2_CALLER_VA: [AtomicU32; SPR2_CALLER_SLOTS] =
+    [const { AtomicU32::new(0) }; SPR2_CALLER_SLOTS];
+static SPR2_CALLER_CNT: [AtomicU64; SPR2_CALLER_SLOTS] =
+    [const { AtomicU64::new(0) }; SPR2_CALLER_SLOTS];
+static SPR2_CALLER_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn record_spr2_caller_va_in(
+    slots_va: &[AtomicU32],
+    slots_cnt: &[AtomicU64],
+    overflow: &AtomicU64,
+    ret_addr: u32,
+) {
+    if ret_addr == 0 {
+        return;
+    }
+    let len = slots_va.len().min(slots_cnt.len());
+    for i in 0..len {
+        let cur = slots_va[i].load(Ordering::Relaxed);
+        if cur == ret_addr {
+            slots_cnt[i].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if cur == 0
+            && match slots_va[i].compare_exchange(0, ret_addr, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => true,
+                Err(actual) => actual == ret_addr,
+            }
+        {
+            slots_cnt[i].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    overflow.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn record_spr2_caller_va(ret_addr: u32) {
+    record_spr2_caller_va_in(
+        &SPR2_CALLER_VA,
+        &SPR2_CALLER_CNT,
+        &SPR2_CALLER_OVERFLOW,
+        ret_addr,
+    );
+}
+
 /// Enable/disable per-kernel wall-time profiling (strictly gated behind `--profile-boot`).
 pub fn set_kernel_profiling(enabled: bool) {
     KERNEL_PROFILING.store(enabled, Ordering::Relaxed);
@@ -336,6 +386,40 @@ pub fn dump_kernel_stats(elapsed_ms: f64, frames: u64) {
                     us_per_call,
                     kernel_op_name(op),
                     op
+                );
+            }
+        }
+        let mut spr2_callers: Vec<(u32, u64)> = (0..SPR2_CALLER_SLOTS)
+            .filter_map(|i| {
+                let va = SPR2_CALLER_VA[i].load(Ordering::Relaxed);
+                let cnt = SPR2_CALLER_CNT[i].load(Ordering::Relaxed);
+                (va != 0 && cnt > 0).then_some((va, cnt))
+            })
+            .collect();
+        let spr2_overflow = SPR2_CALLER_OVERFLOW.load(Ordering::Relaxed);
+        if !spr2_callers.is_empty() || spr2_overflow > 0 {
+            spr2_callers.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let total_c: u64 = spr2_callers.iter().map(|(_, c)| *c).sum::<u64>() + spr2_overflow;
+            let denom = total_c.max(1) as f64;
+            let f_div = frames.max(1) as f64;
+            println!(
+                "[profile] Spr2DecodeRow (op=32) caller return-VA histogram ({} calls):",
+                total_c
+            );
+            for (va, cnt) in &spr2_callers {
+                println!(
+                    "  ret=0x{:08x} | {:9} calls ({:5.1}% | {:6.1} /f)",
+                    va,
+                    cnt,
+                    (*cnt as f64) * 100.0 / denom,
+                    (*cnt as f64) / f_div
+                );
+            }
+            if spr2_overflow > 0 {
+                println!(
+                    "  ret=<overflow> | {:9} calls ({:5.1}%)",
+                    spr2_overflow,
+                    (spr2_overflow as f64) * 100.0 / denom
                 );
             }
         }
@@ -4637,6 +4721,7 @@ fn house_viewer_smooth_pan(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     let esp = get_reg(&regs, caller, ESP);
     let mem = caller.data().memory();
     let smooth_pan = caller.data().smooth_pan();
+    smooth_pan.drain_inline_lod_shadow_skips();
 
     let (cam_x, cam_y, pending_dx, pending_dy, zoom, rotation, hud_top_y, g_scrolling, can_scroll) = {
         let data = mem.data(caller.as_context_mut());
@@ -5162,6 +5247,9 @@ fn spr2_decode_row<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
             read_u32_le(base, esp + 8),
         )
     };
+    if KERNEL_PROFILING.load(Ordering::Relaxed) {
+        record_spr2_caller_va(ret_addr);
+    }
     if let Some(al) = unsafe { spr2_decode_row_inner(base, mem_len, this, dst_init, out_start_ptr) }
     {
         SPR2_DECODE_OK.fetch_add(1, Ordering::Relaxed);
@@ -7244,5 +7332,55 @@ mod tests {
         put_u32(&mut mem, GLOBAL_COLOR_PTR as usize, 0);
         put_u32(&mut mem, GLOBAL_Z_PTR as usize, 0x400000);
         assert_eq!(pass0_draw_skip_check(&mem, ebp), None);
+    }
+
+    #[test]
+    fn spr2_caller_va_histogram_tracks_counts_ignores_zero_and_handles_overflow() {
+        let slots_va: [AtomicU32; SPR2_CALLER_SLOTS] =
+            [const { AtomicU32::new(0) }; SPR2_CALLER_SLOTS];
+        let slots_cnt: [AtomicU64; SPR2_CALLER_SLOTS] =
+            [const { AtomicU64::new(0) }; SPR2_CALLER_SLOTS];
+        let overflow = AtomicU64::new(0);
+
+        // Zero return address must be ignored without consuming a slot or overflow.
+        record_spr2_caller_va_in(&slots_va, &slots_cnt, &overflow, 0);
+        assert_eq!(slots_va[0].load(Ordering::Relaxed), 0);
+        assert_eq!(slots_cnt[0].load(Ordering::Relaxed), 0);
+        assert_eq!(overflow.load(Ordering::Relaxed), 0);
+
+        // Repeated calls from the same caller VA coalesce into one slot.
+        for _ in 0..5 {
+            record_spr2_caller_va_in(&slots_va, &slots_cnt, &overflow, 0x004c_a790);
+        }
+        for _ in 0..3 {
+            record_spr2_caller_va_in(&slots_va, &slots_cnt, &overflow, 0x004c_a8f1);
+        }
+        assert_eq!(slots_va[0].load(Ordering::Relaxed), 0x004c_a790);
+        assert_eq!(slots_cnt[0].load(Ordering::Relaxed), 5);
+        assert_eq!(slots_va[1].load(Ordering::Relaxed), 0x004c_a8f1);
+        assert_eq!(slots_cnt[1].load(Ordering::Relaxed), 3);
+        assert_eq!(slots_va[2].load(Ordering::Relaxed), 0);
+
+        // Fill the remaining 30 slots (total 32 distinct VAs).
+        for idx in 2..SPR2_CALLER_SLOTS {
+            let va = 0x0049_0000 + (idx as u32) * 0x10;
+            record_spr2_caller_va_in(&slots_va, &slots_cnt, &overflow, va);
+            record_spr2_caller_va_in(&slots_va, &slots_cnt, &overflow, va);
+        }
+        assert_eq!(overflow.load(Ordering::Relaxed), 0);
+        for idx in 2..SPR2_CALLER_SLOTS {
+            assert_eq!(
+                slots_va[idx].load(Ordering::Relaxed),
+                0x0049_0000 + (idx as u32) * 0x10
+            );
+            assert_eq!(slots_cnt[idx].load(Ordering::Relaxed), 2);
+        }
+
+        // Distinct VAs beyond 32 spill into `overflow`, while existing VAs still hit their slot.
+        record_spr2_caller_va_in(&slots_va, &slots_cnt, &overflow, 0x004f_0001);
+        record_spr2_caller_va_in(&slots_va, &slots_cnt, &overflow, 0x004f_0002);
+        record_spr2_caller_va_in(&slots_va, &slots_cnt, &overflow, 0x004c_a790);
+        assert_eq!(overflow.load(Ordering::Relaxed), 2);
+        assert_eq!(slots_cnt[0].load(Ordering::Relaxed), 6);
     }
 }

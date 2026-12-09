@@ -14,8 +14,12 @@
 //!    the bottom HUD (`y = hud_top_y..600`) motionless, snapping back to `(0, 0)` immediately
 //!    on stick release, zoom/rotation/camera-jump, or leaving the Lot.
 
+use crate::host_memory::SharedGuestMemory;
+use crate::linker::{
+    HOST_FLAGS_ADDR, HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET, HOST_FLAG_PAN_LOD_OFFSET,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Dynamic Pan LOD enter threshold: engage when Lot pan frame time exceeds `50 ms` (`< 20 FPS`).
@@ -227,6 +231,9 @@ pub struct SmoothPanState {
     /// Accumulated intentional FPS-cap sleep (microseconds) since the last `HouseViewer::Draw`
     /// tick, subtracted from `frame_ms` so 20/30 FPS pacing never falsely triggers Dynamic Pan LOD.
     pacing_sleep_us: AtomicU64,
+    /// Optional shared guest RAM handle so `pan_lod_active` is mirrored into `HOST_FLAGS_ADDR + 0`
+    /// for 0-FFI inline Wasm shadow-LOD skips (`0x4b14c7`) and inline skip counts at `+8` are drained.
+    guest_mem: OnceLock<Arc<SharedGuestMemory>>,
 }
 
 impl SmoothPanState {
@@ -286,7 +293,43 @@ impl SmoothPanState {
             lod_gc_defers: AtomicU64::new(0),
             lod_invalidates: AtomicU64::new(0),
             pacing_sleep_us: AtomicU64::new(0),
+            guest_mem: OnceLock::new(),
         })
+    }
+
+    /// Attach guest linear memory so `pan_lod_active` mirrors into `HOST_FLAGS_ADDR + 0`
+    /// and inline shadow-skip counts at `HOST_FLAGS_ADDR + 8` are drained cleanly.
+    pub fn attach_guest_memory(&self, mem: Arc<SharedGuestMemory>) {
+        let _ = self.guest_mem.set(mem);
+        self.sync_guest_pan_lod_flag(self.lod_active_fast.load(Ordering::Acquire));
+    }
+
+    #[inline]
+    fn sync_guest_pan_lod_flag(&self, active: bool) {
+        if let Some(mem) = self.guest_mem.get() {
+            mem.store_atomic_u32(
+                HOST_FLAGS_ADDR + HOST_FLAG_PAN_LOD_OFFSET,
+                u32::from(active),
+                Ordering::Release,
+            );
+        }
+    }
+
+    /// Drain inline Wasm shadow-LOD skip count (`HOST_FLAGS_ADDR + 8`, written only by `tid=1`
+    /// inside `0x4b14c7`) into host counters and `lod_shadow_skipped`. Call on `tid=1` (`op=31`).
+    pub fn drain_inline_lod_shadow_skips(&self) {
+        if let Some(mem) = self.guest_mem.get() {
+            if let Some(delta) = mem.swap_atomic_u32(
+                HOST_FLAGS_ADDR + HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET,
+                0,
+                Ordering::AcqRel,
+            ) {
+                if delta > 0 {
+                    self.lod_shadow_skipped.store(true, Ordering::Release);
+                    self.lod_shadow_skips.fetch_add(u64::from(delta), Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     /// Record intentional guest FPS-cap pacing sleep so Dynamic Pan LOD evaluates real render time.
@@ -317,12 +360,27 @@ impl SmoothPanState {
         self.lod_gc_defers.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Read undrained inline Wasm shadow-LOD skip count from `HOST_FLAGS_ADDR + 8`.
+    #[inline]
+    fn pending_inline_lod_shadow_skips(&self) -> u32 {
+        self.guest_mem
+            .get()
+            .and_then(|mem| {
+                mem.load_atomic_u32(
+                    HOST_FLAGS_ADDR + HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET,
+                    Ordering::Acquire,
+                )
+            })
+            .unwrap_or(0)
+    }
+
     /// Snapshot Dynamic Pan LOD counters for `--profile-boot`.
     pub fn lod_stats(&self) -> PanLodStats {
         PanLodStats {
             activations: self.lod_activations.load(Ordering::Relaxed),
             deactivations: self.lod_deactivations.load(Ordering::Relaxed),
-            shadow_skips: self.lod_shadow_skips.load(Ordering::Relaxed),
+            shadow_skips: self.lod_shadow_skips.load(Ordering::Relaxed)
+                + u64::from(self.pending_inline_lod_shadow_skips()),
             gc_defers: self.lod_gc_defers.load(Ordering::Relaxed),
             invalidates: self.lod_invalidates.load(Ordering::Relaxed),
         }
@@ -332,11 +390,13 @@ impl SmoothPanState {
         if st.lod_active {
             st.lod_active = false;
             self.lod_active_fast.store(false, Ordering::Release);
+            self.sync_guest_pan_lod_flag(false);
             self.lod_deactivations.fetch_add(1, Ordering::Relaxed);
         }
         st.lod_slow_streak = 0;
         st.lod_fast_streak = 0;
-        if self.lod_shadow_skipped.swap(false, Ordering::AcqRel) {
+        let inline_skipped = self.pending_inline_lod_shadow_skips() > 0;
+        if self.lod_shadow_skipped.swap(false, Ordering::AcqRel) || inline_skipped {
             st.lod_needs_invalidate = true;
         }
     }
@@ -612,6 +672,7 @@ impl SmoothPanState {
                         {
                             st.lod_active = true;
                             self.lod_active_fast.store(true, Ordering::Release);
+                            self.sync_guest_pan_lod_flag(true);
                             self.lod_activations.fetch_add(1, Ordering::Relaxed);
                         }
                     } else {
@@ -1324,5 +1385,70 @@ mod tests {
             );
         }
         assert_eq!(paced.lod_stats().activations, 0);
+    }
+
+    #[test]
+    fn host_flags_mirrors_pan_lod_and_drains_inline_shadow_skips() {
+        let mem = SharedGuestMemory::new(32 * 1024 * 1024).unwrap();
+        mem.ensure_bytes(16 * 1024 * 1024).unwrap();
+        let pan = SmoothPanState::new_with_lod(PanMode::Classic, 320.0, false, PanLodMode::Auto);
+        pan.attach_guest_memory(Arc::clone(&mem));
+        assert_eq!(
+            mem.read_u32(HOST_FLAGS_ADDR + HOST_FLAG_PAN_LOD_OFFSET).unwrap(),
+            0
+        );
+
+        let t0 = Instant::now();
+        let _ = pan.guest_house_viewer_tick_at(1000, 500, 0, 0, 2, 0, HUD_TOP_LIVE, true, t0);
+        // Severe pan frame >= 85 ms activates LOD and mirrors `1` into `HOST_FLAGS_ADDR + 0`.
+        let _ = pan.guest_house_viewer_tick_at(
+            1016,
+            500,
+            0,
+            0,
+            2,
+            0,
+            HUD_TOP_LIVE,
+            true,
+            t0 + Duration::from_millis(95),
+        );
+        assert!(pan.is_pan_lod_active());
+        assert_eq!(
+            mem.read_u32(HOST_FLAGS_ADDR + HOST_FLAG_PAN_LOD_OFFSET).unwrap(),
+            1
+        );
+
+        // Simulate inline Wasm `0x4b14c7` skipping 17 shadow rows into `HOST_FLAGS_ADDR + 8`.
+        mem.write_u32(HOST_FLAGS_ADDR + HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET, 17)
+            .unwrap();
+        // `lod_stats()` reflects undrained inline skips without double-counting after drain.
+        assert_eq!(pan.lod_stats().shadow_skips, 17);
+        pan.drain_inline_lod_shadow_skips();
+        assert_eq!(
+            mem.read_u32(HOST_FLAGS_ADDR + HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET)
+                .unwrap(),
+            0
+        );
+        assert_eq!(pan.lod_stats().shadow_skips, 17);
+
+        // Stopping scroll deactivates LOD, mirrors `0` into `HOST_FLAGS_ADDR + 0`, and forces redraw.
+        let act = pan.guest_house_viewer_tick_at(
+            1016,
+            500,
+            0,
+            0,
+            2,
+            0,
+            HUD_TOP_LIVE,
+            false,
+            t0 + Duration::from_millis(120),
+        );
+        assert!(!pan.is_pan_lod_active());
+        assert_eq!(
+            mem.read_u32(HOST_FLAGS_ADDR + HOST_FLAG_PAN_LOD_OFFSET).unwrap(),
+            0
+        );
+        assert_eq!(act, GuestPanAction::ForceInvalidate);
+        assert_eq!(pan.lod_stats().invalidates, 1);
     }
 }

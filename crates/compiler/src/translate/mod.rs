@@ -70,6 +70,15 @@ pub mod abi {
     pub const IDX_CACHE_ADDR: u32 = 0x00a2_0000;
     pub const IDX_CACHE_SLOTS: u32 = 2048;
     pub const IDX_CACHE_MASK: u32 = IDX_CACHE_SLOTS - 1;
+    /// Shared host-to-guest flags page (`4 KiB`) right after `IDX_CACHE_ADDR` (`0x00a2_0000..0x00a2_4000`)
+    /// so inline Wasm kernels can read live host flags with 0 FFI (`i32.load`).
+    /// - `+0x00` (`u32`): `pan_lod_active` (`0` = off, `1` = Dynamic Pan LOD active)
+    /// - `+0x04` (`u32`): `iso_cull_disabled` (`0` = E2.1 iso cull/skip active, `1` = disabled via `--no-iso-cull`)
+    /// - `+0x08` (`u32`): `lod_shadow_skip_count` (incremented by inline Wasm `0x4b14c7`, drained by `op=31`)
+    pub const HOST_FLAGS_ADDR: u32 = 0x00a2_4000;
+    pub const HOST_FLAG_PAN_LOD_OFFSET: u32 = 0x00;
+    pub const HOST_FLAG_ISO_CULL_DISABLED_OFFSET: u32 = 0x04;
+    pub const HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET: u32 = 0x08;
     pub const COMMAND_LINE_ADDR: u32 = 0x00d0_0000;
 
     /// Magic tag written at `[CRITICAL_SECTION + 12]` when host `cs_mirror` is active,
