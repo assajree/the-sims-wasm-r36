@@ -101,8 +101,22 @@ static POS_PROJ_OK: AtomicU64 = AtomicU64::new(0);
 static POS_PROJ_FB: AtomicU64 = AtomicU64::new(0);
 static FLOOR_LIGHT_OK: AtomicU64 = AtomicU64::new(0);
 static FLOOR_LIGHT_FB: AtomicU64 = AtomicU64::new(0);
+static ZMASK_WHOLE_OK: AtomicU64 = AtomicU64::new(0);
+static ZMASK_WHOLE_FB: AtomicU64 = AtomicU64::new(0);
+static ZMASK_WHOLE_FB_MASK: AtomicU32 = AtomicU32::new(0);
+static MASKED_WHOLE_OK: AtomicU64 = AtomicU64::new(0);
+static MASKED_WHOLE_FB: AtomicU64 = AtomicU64::new(0);
+static MASKED_WHOLE_FB_MASK: AtomicU32 = AtomicU32::new(0);
+static FLOOR_UNCLIP_OK: AtomicU64 = AtomicU64::new(0);
+static FLOOR_UNCLIP_FB: AtomicU64 = AtomicU64::new(0);
+static FLOOR_UNCLIP_FB_MASK: AtomicU32 = AtomicU32::new(0);
+static FLOOR_CLIP_OK: AtomicU64 = AtomicU64::new(0);
+static FLOOR_CLIP_FB: AtomicU64 = AtomicU64::new(0);
+static FLOOR_CLIP_FB_MASK: AtomicU32 = AtomicU32::new(0);
+static BLEND_LUT_OK: AtomicU64 = AtomicU64::new(0);
+static BLEND_LUT_FB: AtomicU64 = AtomicU64::new(0);
 
-const MAX_KERNEL_OP: usize = 48;
+const MAX_KERNEL_OP: usize = 56;
 static KERNEL_PROFILING: AtomicBool = AtomicBool::new(false);
 static KERNEL_CALLS: [AtomicU64; MAX_KERNEL_OP] = [const { AtomicU64::new(0) }; MAX_KERNEL_OP];
 static KERNEL_NS: [AtomicU64; MAX_KERNEL_OP] = [const { AtomicU64::new(0) }; MAX_KERNEL_OP];
@@ -209,6 +223,11 @@ fn kernel_op_name(op: usize) -> &'static str {
         38 => "IsoProjectToDrawCtx",
         39 => "IsoPosSetupAndProject",
         40 => "IsoFloorLightLookup",
+        41 => "IsoZMaskDrawWhole",
+        42 => "IsoMaskedDrawWhole",
+        43 => "IsoFloorTileUnclipped",
+        44 => "IsoFloorTileClipped",
+        45 => "AlphaBlendLutInit",
         _ => "Unknown",
     }
 }
@@ -284,6 +303,20 @@ pub fn dump_kernel_stats(elapsed_ms: f64, frames: u64) {
     let ppr_fb = POS_PROJ_FB.load(Ordering::Relaxed);
     let fl_ok = FLOOR_LIGHT_OK.load(Ordering::Relaxed);
     let fl_fb = FLOOR_LIGHT_FB.load(Ordering::Relaxed);
+    let zmw_ok = ZMASK_WHOLE_OK.load(Ordering::Relaxed);
+    let zmw_fb = ZMASK_WHOLE_FB.load(Ordering::Relaxed);
+    let zmw_mask = ZMASK_WHOLE_FB_MASK.load(Ordering::Relaxed);
+    let mkw_ok = MASKED_WHOLE_OK.load(Ordering::Relaxed);
+    let mkw_fb = MASKED_WHOLE_FB.load(Ordering::Relaxed);
+    let mkw_mask = MASKED_WHOLE_FB_MASK.load(Ordering::Relaxed);
+    let fu_ok = FLOOR_UNCLIP_OK.load(Ordering::Relaxed);
+    let fu_fb = FLOOR_UNCLIP_FB.load(Ordering::Relaxed);
+    let fu_mask = FLOOR_UNCLIP_FB_MASK.load(Ordering::Relaxed);
+    let fc_ok = FLOOR_CLIP_OK.load(Ordering::Relaxed);
+    let fc_fb = FLOOR_CLIP_FB.load(Ordering::Relaxed);
+    let fc_mask = FLOOR_CLIP_FB_MASK.load(Ordering::Relaxed);
+    let bl_ok = BLEND_LUT_OK.load(Ordering::Relaxed);
+    let bl_fb = BLEND_LUT_FB.load(Ordering::Relaxed);
     if rle_ok > 0
         || !rle_fb.is_empty()
         || mp3_ok > 0
@@ -319,6 +352,16 @@ pub fn dump_kernel_stats(elapsed_ms: f64, frames: u64) {
         || pctx_ok > 0
         || ppr_ok > 0
         || fl_ok > 0
+        || zmw_ok > 0
+        || zmw_fb > 0
+        || mkw_ok > 0
+        || mkw_fb > 0
+        || fu_ok > 0
+        || fu_fb > 0
+        || fc_ok > 0
+        || fc_fb > 0
+        || bl_ok > 0
+        || bl_fb > 0
     {
         println!("\n--- Native Kernel Diagnostics ---");
         println!("  RLE8 (op=8): ok={rle_ok}, fallbacks={rle_fb:?}");
@@ -348,6 +391,11 @@ pub fn dump_kernel_stats(elapsed_ms: f64, frames: u64) {
         println!("  IsoProjectToDrawCtx (op=38): ok={pctx_ok}, fallback={pctx_fb}");
         println!("  IsoPosSetupAndProject (op=39): ok={ppr_ok}, fallback={ppr_fb}");
         println!("  IsoFloorLightLookup (op=40): ok={fl_ok}, fallback={fl_fb}");
+        println!("  IsoZMaskDrawWhole (op=41): ok={zmw_ok}, fallback={zmw_fb}, mask=0x{zmw_mask:x}");
+        println!("  IsoMaskedDrawWhole (op=42): ok={mkw_ok}, fallback={mkw_fb}, mask=0x{mkw_mask:x}");
+        println!("  IsoFloorTileUnclipped (op=43): ok={fu_ok}, fallback={fu_fb}, mask=0x{fu_mask:x}");
+        println!("  IsoFloorTileClipped (op=44): ok={fc_ok}, fallback={fc_fb}, mask=0x{fc_mask:x}");
+        println!("  AlphaBlendLutInit (op=45): ok={bl_ok}, fallback={bl_fb}");
     }
 
     if KERNEL_PROFILING.load(Ordering::Relaxed) {
@@ -585,6 +633,11 @@ fn dispatch_native_kernel(
         38 => iso_project_to_draw_ctx(caller),
         39 => iso_pos_setup_and_project(caller),
         40 => iso_floor_light_lookup(caller),
+        41 => iso_z_mask_draw_whole(caller),
+        42 => iso_masked_draw_whole(caller),
+        43 => iso_floor_tile_whole(caller, false),
+        44 => iso_floor_tile_whole(caller, true),
+        45 => alpha_blend_lut_init(caller),
         _ => 0,
     }
 }
@@ -5190,7 +5243,7 @@ unsafe fn spr2_decode_row_inner(
     Some(has_pixels)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 pub(crate) fn dispatch_phase_d_kernel_for_test<T: KernelStore>(
     caller: &mut Caller<'_, T>,
     op: i32,
@@ -5205,11 +5258,16 @@ pub(crate) fn dispatch_phase_d_kernel_for_test<T: KernelStore>(
         38 => iso_project_to_draw_ctx(caller),
         39 => iso_pos_setup_and_project(caller),
         40 => iso_floor_light_lookup(caller),
+        41 => iso_z_mask_draw_whole(caller),
+        42 => iso_masked_draw_whole(caller),
+        43 => iso_floor_tile_whole(caller, false),
+        44 => iso_floor_tile_whole(caller, true),
+        45 => alpha_blend_lut_init(caller),
         _ => 0,
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 pub(crate) fn d1_ok_count(op: i32) -> u64 {
     match op {
         32 => SPR2_DECODE_OK.load(Ordering::Relaxed),
@@ -5221,6 +5279,23 @@ pub(crate) fn d1_ok_count(op: i32) -> u64 {
         38 => PROJ_CTX_OK.load(Ordering::Relaxed),
         39 => POS_PROJ_OK.load(Ordering::Relaxed),
         40 => FLOOR_LIGHT_OK.load(Ordering::Relaxed),
+        41 => ZMASK_WHOLE_OK.load(Ordering::Relaxed),
+        42 => MASKED_WHOLE_OK.load(Ordering::Relaxed),
+        43 => FLOOR_UNCLIP_OK.load(Ordering::Relaxed),
+        44 => FLOOR_CLIP_OK.load(Ordering::Relaxed),
+        45 => BLEND_LUT_OK.load(Ordering::Relaxed),
+        _ => 0,
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+pub(crate) fn e2_fb_count(op: i32) -> u64 {
+    match op {
+        41 => ZMASK_WHOLE_FB.load(Ordering::Relaxed),
+        42 => MASKED_WHOLE_FB.load(Ordering::Relaxed),
+        43 => FLOOR_UNCLIP_FB.load(Ordering::Relaxed),
+        44 => FLOOR_CLIP_FB.load(Ordering::Relaxed),
+        45 => BLEND_LUT_FB.load(Ordering::Relaxed),
         _ => 0,
     }
 }
@@ -6491,6 +6566,2369 @@ fn iso_floor_light_lookup<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
     }
 }
 
+// ============================================================================
+// M3.15 E2.2 + E2.3 + Cold-Boot LUT Init Kernels (op = 41..=45)
+// ============================================================================
+
+const SPR2_VTABLE_VA: u32 = 0x668958;
+const SPR2_DRY_MAX_CMDS: usize = 65536;
+
+type ByteRange = Option<(u64, u64)>;
+
+#[inline(always)]
+fn merge_range(acc: &mut ByteRange, addr: u32, len: u32) {
+    if len == 0 {
+        return;
+    }
+    let s = u64::from(addr);
+    let e = s + u64::from(len);
+    match acc {
+        Some((lo, hi)) => {
+            if s < *lo {
+                *lo = s;
+            }
+            if e > *hi {
+                *hi = e;
+            }
+        }
+        None => *acc = Some((s, e)),
+    }
+}
+
+#[inline(always)]
+fn ranges_disjoint(a: ByteRange, b: ByteRange) -> bool {
+    match (a, b) {
+        (Some((a0, a1)), Some((b0, b1))) => a1 <= b0 || b1 <= a0,
+        _ => true,
+    }
+}
+
+#[inline(always)]
+fn range_disjoint_fixed(a: ByteRange, b_addr: u32, b_len: u32) -> bool {
+    if b_len == 0 {
+        return true;
+    }
+    ranges_disjoint(a, Some((u64::from(b_addr), u64::from(b_addr) + u64::from(b_len))))
+}
+
+#[derive(Clone, Copy)]
+struct Spr2State {
+    src: u32,
+    rem: i32,
+    eof: u8,
+}
+
+impl Spr2State {
+    #[inline(always)]
+    unsafe fn load(base: *const u8, this: u32) -> Self {
+        Self {
+            src: read_u32_le(base, this.wrapping_add(0x08)),
+            rem: read_u32_le(base, this.wrapping_add(0x0c)) as i32,
+            eof: *base.add(this.wrapping_add(0x14) as usize),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store(self, base: *mut u8, this: u32) {
+        write_u32_le(base, this.wrapping_add(0x08), self.src);
+        write_u32_le(base, this.wrapping_add(0x0c), self.rem as u32);
+        *base.add(this.wrapping_add(0x14) as usize) = self.eof;
+    }
+}
+
+/// Zero-mutation dry-scan matching `0x4ba71b` (`Spr2RowSkip`, vtable[+0x0c]).
+#[inline]
+unsafe fn spr2_skip_dry(
+    base: *const u8,
+    mem_len: usize,
+    state: &mut Spr2State,
+    mut rows: i32,
+    src_range: &mut ByteRange,
+    cmds: &mut usize,
+) -> bool {
+    if rows < 0 || state.eof > 1 || state.rem < 0 {
+        return false;
+    }
+    if rows == 0 || state.eof == 1 {
+        return true;
+    }
+    if state.rem >= rows {
+        state.rem -= rows;
+        if state.rem == 0 {
+            let Some(next) = state.src.checked_add(2) else {
+                return false;
+            };
+            state.src = next;
+        }
+        return true;
+    }
+    if state.rem != 0 {
+        rows -= state.rem;
+        state.rem = 0;
+        let Some(next) = state.src.checked_add(2) else {
+            return false;
+        };
+        state.src = next;
+    }
+    let mut edi = rows;
+    while edi > 0 {
+        if *cmds >= SPR2_DRY_MAX_CMDS || !within(state.src, 2, mem_len) {
+            return false;
+        }
+        *cmds += 1;
+        merge_range(src_range, state.src, 2);
+        let cmd = *base.add(state.src as usize);
+        let count = u32::from(*base.add(state.src as usize + 1));
+        let Some(after_hdr) = state.src.checked_add(2) else {
+            return false;
+        };
+        state.src = after_hdr;
+        match cmd {
+            4 => {
+                let mut step = count;
+                if step == 2 {
+                    if !within(state.src, 2, mem_len) {
+                        return false;
+                    }
+                    merge_range(src_range, state.src, 2);
+                    if *base.add(state.src as usize) == 5 && *base.add(state.src as usize + 1) == 0xff {
+                        if !within(state.src, 4, mem_len) {
+                            return false;
+                        }
+                        merge_range(src_range, state.src, 4);
+                        step = (u32::from(*base.add(state.src as usize + 2)) << 8)
+                            | u32::from(*base.add(state.src as usize + 3));
+                    }
+                }
+                let Some(next) = state.src.checked_add(step).and_then(|v| v.checked_sub(2)) else {
+                    return false;
+                };
+                state.src = next;
+                edi -= 1;
+            }
+            5 => {
+                state.eof = 1;
+                return true;
+            }
+            9 => {
+                if count == 0 {
+                    edi -= 2;
+                } else if count <= (edi as u32) {
+                    edi -= count as i32;
+                } else {
+                    let Some(back) = state.src.checked_sub(2) else {
+                        return false;
+                    };
+                    state.src = back;
+                    state.rem = (count as i32) - edi;
+                    return true;
+                }
+            }
+            _ => {
+                edi -= 1;
+            }
+        }
+    }
+    true
+}
+
+/// Validated execution matching `0x4ba71b` (`Spr2RowSkip`, vtable[+0x0c]).
+#[inline]
+unsafe fn spr2_skip_exec(base: *const u8, state: &mut Spr2State, mut rows: i32) {
+    if rows == 0 || state.eof == 1 {
+        return;
+    }
+    if state.rem >= rows {
+        state.rem -= rows;
+        if state.rem == 0 {
+            state.src = state.src.wrapping_add(2);
+        }
+        return;
+    }
+    if state.rem != 0 {
+        rows -= state.rem;
+        state.rem = 0;
+        state.src = state.src.wrapping_add(2);
+    }
+    let mut edi = rows;
+    while edi > 0 {
+        let cmd = *base.add(state.src as usize);
+        let count = u32::from(*base.add(state.src as usize + 1));
+        state.src = state.src.wrapping_add(2);
+        match cmd {
+            4 => {
+                let mut step = count;
+                if step == 2
+                    && *base.add(state.src as usize) == 5
+                    && *base.add(state.src as usize + 1) == 0xff
+                {
+                    step = (u32::from(*base.add(state.src as usize + 2)) << 8)
+                        | u32::from(*base.add(state.src as usize + 3));
+                }
+                state.src = state.src.wrapping_add(step).wrapping_sub(2);
+                edi -= 1;
+            }
+            5 => {
+                state.eof = 1;
+                return;
+            }
+            9 => {
+                if count == 0 {
+                    edi -= 2;
+                } else if count <= (edi as u32) {
+                    edi -= count as i32;
+                } else {
+                    state.src = state.src.wrapping_sub(2);
+                    state.rem = (count as i32) - edi;
+                    return;
+                }
+            }
+            _ => {
+                edi -= 1;
+            }
+        }
+    }
+}
+
+/// Zero-mutation dry-scan matching `0x4ba5c5` (`elem_size = 1`) and `0x4ba7cf` (`elem_size = 2`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn spr2_decode_row_dry(
+    base: *const u8,
+    mem_len: usize,
+    state: &mut Spr2State,
+    dst_init: u32,
+    elem_size: u32,
+    src_range: &mut ByteRange,
+    write_range: &mut ByteRange,
+    cmds: &mut usize,
+) -> Option<u8> {
+    if state.eof != 0 {
+        return Some(0);
+    }
+    let mut src = state.src;
+    let mut dst = dst_init;
+    let mut seen_row = false;
+    let mut has_pixels = 0u8;
+
+    loop {
+        if *cmds >= SPR2_DRY_MAX_CMDS || !within(src, 2, mem_len) {
+            return None;
+        }
+        *cmds += 1;
+        merge_range(src_range, src, 2);
+        let cmd = *base.add(src as usize);
+        let count = u32::from(*base.add(src as usize + 1));
+        src = src.checked_add(2)?;
+        match cmd {
+            1 => {
+                dst = dst.checked_add(count.checked_mul(elem_size)?)?;
+            }
+            2 => {
+                if !within(src, 2, mem_len) {
+                    return None;
+                }
+                merge_range(src_range, src, 2);
+                src = src.checked_add(2)?;
+                if count > 0 {
+                    let bytes = count.checked_mul(elem_size)?;
+                    if !within(dst, bytes, mem_len) {
+                        return None;
+                    }
+                    merge_range(write_range, dst, bytes);
+                    dst = dst.checked_add(bytes)?;
+                }
+                has_pixels = 1;
+            }
+            3 => {
+                if count > 0 {
+                    if !within(src, count, mem_len) {
+                        return None;
+                    }
+                    merge_range(src_range, src, count);
+                    let bytes = count.checked_mul(elem_size)?;
+                    if !within(dst, bytes, mem_len) {
+                        return None;
+                    }
+                    merge_range(write_range, dst, bytes);
+                    dst = dst.checked_add(bytes)?;
+                }
+                src = src.checked_add(count)?.checked_add(1)? & !1u32;
+                has_pixels = 1;
+            }
+            4 => {
+                if seen_row {
+                    src = src.checked_sub(2)?;
+                    break;
+                }
+                if count == 2 {
+                    if !within(src, 2, mem_len) {
+                        return None;
+                    }
+                    merge_range(src_range, src, 2);
+                    if *base.add(src as usize) == 5 && *base.add(src as usize + 1) == 0xff {
+                        src = src.checked_add(4)?;
+                    }
+                }
+                seen_row = true;
+            }
+            5 => {
+                state.eof = 1;
+                break;
+            }
+            9 => {
+                let mut rem = state.rem;
+                if rem == 0 {
+                    if seen_row {
+                        src = src.checked_sub(2)?;
+                        state.rem = count as i32;
+                        break;
+                    }
+                    rem = count as i32;
+                }
+                rem = rem.wrapping_sub(1);
+                if rem < 0 {
+                    rem = 0;
+                }
+                state.rem = rem;
+                if rem != 0 {
+                    src = src.checked_sub(2)?;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    state.src = src;
+    Some(has_pixels)
+}
+
+/// Validated execution matching `0x4ba5c5` (`Spr2DecodeRow`, 8-bit).
+#[inline]
+unsafe fn spr2_decode_row_exec_8(base: *mut u8, state: &mut Spr2State, dst_init: u32) -> u8 {
+    if state.eof != 0 {
+        return 0;
+    }
+    let mut src = state.src;
+    let mut dst = dst_init;
+    let mut seen_row = false;
+    let mut has_pixels = 0u8;
+
+    loop {
+        let cmd = *base.add(src as usize);
+        let count = u32::from(*base.add(src as usize + 1));
+        src = src.wrapping_add(2);
+        match cmd {
+            1 => {
+                dst = dst.wrapping_add(count);
+            }
+            2 => {
+                let fill = *base.add(src as usize);
+                src = src.wrapping_add(2);
+                if count > 0 {
+                    std::ptr::write_bytes(base.add(dst as usize), fill, count as usize);
+                    dst = dst.wrapping_add(count);
+                }
+                has_pixels = 1;
+            }
+            3 => {
+                if count > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        base.add(src as usize),
+                        base.add(dst as usize),
+                        count as usize,
+                    );
+                    dst = dst.wrapping_add(count);
+                }
+                src = src.wrapping_add(count).wrapping_add(1) & !1u32;
+                has_pixels = 1;
+            }
+            4 => {
+                if seen_row {
+                    src = src.wrapping_sub(2);
+                    break;
+                }
+                if count == 2
+                    && *base.add(src as usize) == 5
+                    && *base.add(src as usize + 1) == 0xff
+                {
+                    src = src.wrapping_add(4);
+                }
+                seen_row = true;
+            }
+            5 => {
+                state.eof = 1;
+                break;
+            }
+            9 => {
+                let mut rem = state.rem;
+                if rem == 0 {
+                    if seen_row {
+                        src = src.wrapping_sub(2);
+                        state.rem = count as i32;
+                        break;
+                    }
+                    rem = count as i32;
+                }
+                rem = rem.wrapping_sub(1);
+                if rem < 0 {
+                    rem = 0;
+                }
+                state.rem = rem;
+                if rem != 0 {
+                    src = src.wrapping_sub(2);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    state.src = src;
+    has_pixels
+}
+
+/// Validated execution matching `0x4ba7cf` (`Spr2DecodePalRow`, 8->16bpp via `[this+0x10]`).
+#[inline]
+unsafe fn spr2_decode_row_exec_pal16(
+    base: *mut u8,
+    state: &mut Spr2State,
+    dst_init: u32,
+    pal_base: u32,
+) -> u8 {
+    if state.eof != 0 {
+        return 0;
+    }
+    let pal_ptr = base.add(pal_base as usize);
+    let mut src = state.src;
+    let mut dst = dst_init;
+    let mut seen_row = false;
+    let mut has_pixels = 0u8;
+
+    loop {
+        let cmd = *base.add(src as usize);
+        let count = u32::from(*base.add(src as usize + 1));
+        src = src.wrapping_add(2);
+        match cmd {
+            1 => {
+                dst = dst.wrapping_add(count << 1);
+            }
+            2 => {
+                let idx = usize::from(*base.add(src as usize));
+                src = src.wrapping_add(2);
+                if count > 0 {
+                    let b0 = *pal_ptr.add(idx * 2);
+                    let b1 = *pal_ptr.add(idx * 2 + 1);
+                    let mut dp = base.add(dst as usize);
+                    for _ in 0..count {
+                        *dp = b0;
+                        *dp.add(1) = b1;
+                        dp = dp.add(2);
+                    }
+                    dst = dst.wrapping_add(count << 1);
+                }
+                has_pixels = 1;
+            }
+            3 => {
+                if count > 0 {
+                    let sp = base.add(src as usize);
+                    let mut dp = base.add(dst as usize);
+                    for i in 0..(count as usize) {
+                        let idx = usize::from(*sp.add(i));
+                        let pp = pal_ptr.add(idx * 2);
+                        *dp = *pp;
+                        *dp.add(1) = *pp.add(1);
+                        dp = dp.add(2);
+                    }
+                    dst = dst.wrapping_add(count << 1);
+                }
+                src = src.wrapping_add(count).wrapping_add(1) & !1u32;
+                has_pixels = 1;
+            }
+            4 => {
+                if seen_row {
+                    src = src.wrapping_sub(2);
+                    break;
+                }
+                if count == 2
+                    && *base.add(src as usize) == 5
+                    && *base.add(src as usize + 1) == 0xff
+                {
+                    src = src.wrapping_add(4);
+                }
+                seen_row = true;
+            }
+            5 => {
+                state.eof = 1;
+                break;
+            }
+            9 => {
+                let mut rem = state.rem;
+                if rem == 0 {
+                    if seen_row {
+                        src = src.wrapping_sub(2);
+                        state.rem = count as i32;
+                        break;
+                    }
+                    rem = count as i32;
+                }
+                rem = rem.wrapping_sub(1);
+                if rem < 0 {
+                    rem = 0;
+                }
+                state.rem = rem;
+                if rem != 0 {
+                    src = src.wrapping_sub(2);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    state.src = src;
+    has_pixels
+}
+
+/// Pre-validated inner span for `op = 41` (`0x4c4aee`) with ARM64 NEON 16-pixel `0xff` skip.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn iso_z_mask_span_unchecked(
+    base: *mut u8,
+    mask_base: u32,
+    dst_z_base: u32,
+    src_z_base: u32,
+    dst_c_base: u32,
+    src_c_base: u32,
+    count: u32,
+    z_bias: i32,
+) {
+    let mask_ptr = base.add(mask_base as usize);
+    let mut i = 0u32;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld1q_u8, vminvq_u8};
+        while i + 16 <= count {
+            let mv = vld1q_u8(mask_ptr.add(i as usize));
+            if vminvq_u8(mv) == 0xff {
+                i += 16;
+                continue;
+            }
+            let end = i + 16;
+            while i < end {
+                let mp = mask_ptr.add(i as usize);
+                if *mp != 0xff {
+                    *mp = 0xff;
+                    let off2 = i * 2;
+                    let sz = read_u16_le(base, src_z_base + off2) as i32;
+                    let dz = read_u16_le(base, dst_z_base + off2) as i32;
+                    let z_test = sz.wrapping_add(z_bias);
+                    if z_test <= dz + 1 {
+                        write_u16_le(base, dst_z_base + off2, z_test as u32);
+                        let px = read_u16_le(base, src_c_base + off2);
+                        write_u16_le(base, dst_c_base + off2, px);
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    while i < count {
+        let mp = mask_ptr.add(i as usize);
+        if *mp != 0xff {
+            *mp = 0xff;
+            let off2 = i * 2;
+            let sz = read_u16_le(base, src_z_base + off2) as i32;
+            let dz = read_u16_le(base, dst_z_base + off2) as i32;
+            let z_test = sz.wrapping_add(z_bias);
+            if z_test <= dz + 1 {
+                write_u16_le(base, dst_z_base + off2, z_test as u32);
+                let px = read_u16_le(base, src_c_base + off2);
+                write_u16_le(base, dst_c_base + off2, px);
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Pre-validated inner span for `op = 42` (`0x49ee29`) with ARM64 NEON 16-pixel `0xff` skip.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn iso_masked_span_unchecked(
+    base: *mut u8,
+    mask_row: u32,
+    src_row: u32,
+    pal_base: u32,
+    dst_z_row: u32,
+    dst_c_row: u32,
+    start_x: u32,
+    count: u32,
+    z_bias: i32,
+    z_ptrs: &[u32; 8],
+    z_offs: &[i32; 8],
+) {
+    let lut = base.add(0x668440);
+    let mask_ptr = base.add(mask_row.wrapping_add(start_x) as usize);
+    let src_ptr = base.add(src_row.wrapping_add(start_x) as usize);
+    let pal_ptr = base.add(pal_base as usize);
+    let mut i = 0u32;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld1q_u8, vminvq_u8};
+        while i + 16 <= count {
+            let mv = vld1q_u8(mask_ptr.add(i as usize));
+            if vminvq_u8(mv) == 0xff {
+                i += 16;
+                continue;
+            }
+            let end = i + 16;
+            while i < end {
+                let mp = mask_ptr.add(i as usize);
+                let m = *mp;
+                if m != 0xff {
+                    *mp = 0xff;
+                    let k = usize::from(*lut.add(usize::from(m)));
+                    let x2 = start_x.wrapping_add(i).wrapping_shl(1);
+                    let z_new = (read_u16_le(base, z_ptrs[k].wrapping_add(x2)) as i32)
+                        .wrapping_add(z_offs[k])
+                        .wrapping_add(z_bias);
+                    let z_dst_addr = dst_z_row.wrapping_add(x2);
+                    let z_cur = (read_u16_le(base, z_dst_addr) as i32).wrapping_add(1);
+                    if z_new <= z_cur {
+                        write_u16_le(base, z_dst_addr, z_new as u32);
+                        let idx = usize::from(*src_ptr.add(i as usize));
+                        let pp = pal_ptr.add(idx * 2);
+                        let cp = base.add(dst_c_row.wrapping_add(x2) as usize);
+                        *cp = *pp;
+                        *cp.add(1) = *pp.add(1);
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    while i < count {
+        let mp = mask_ptr.add(i as usize);
+        let m = *mp;
+        if m != 0xff {
+            *mp = 0xff;
+            let k = usize::from(*lut.add(usize::from(m)));
+            let x2 = start_x.wrapping_add(i).wrapping_shl(1);
+            let z_new = (read_u16_le(base, z_ptrs[k].wrapping_add(x2)) as i32)
+                .wrapping_add(z_offs[k])
+                .wrapping_add(z_bias);
+            let z_dst_addr = dst_z_row.wrapping_add(x2);
+            let z_cur = (read_u16_le(base, z_dst_addr) as i32).wrapping_add(1);
+            if z_new <= z_cur {
+                write_u16_le(base, z_dst_addr, z_new as u32);
+                let idx = usize::from(*src_ptr.add(i as usize));
+                let pp = pal_ptr.add(idx * 2);
+                let cp = base.add(dst_c_row.wrapping_add(x2) as usize);
+                *cp = *pp;
+                *cp.add(1) = *pp.add(1);
+            }
+        }
+        i += 1;
+    }
+}
+
+/// `op = 41`: Whole-function lift for `0x4c4aee` (368 B, `__cdecl`, `ret`).
+/// Collapses `71.3%` of all `Spr2DecodeRow (op=32)` calls + `Spr2DecodePalRow` + `Spr2RowSkip`
+/// + `IsoZMaskSpan (op=20)` + `0x49a73d` into a single atomic native sprite call with ARM64 NEON.
+fn iso_z_mask_draw_whole<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    const MASK_BUF: u32 = 0x6c76a8;
+    const COLOR_BUF: u32 = 0x6f0a98;
+    let fb = |bit: u32| -> i32 {
+        ZMASK_WHOLE_FB.fetch_add(1, Ordering::Relaxed);
+        ZMASK_WHOLE_FB_MASK.fetch_or(1u32 << bit, Ordering::Relaxed);
+        0
+    };
+
+    let regs = caller.data().k_regs();
+    let esp = get_reg(&regs, caller, ESP);
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(esp, 0x3c, mem_len) {
+        return fb(0);
+    }
+    let base = data.as_mut_ptr();
+    let (
+        ret_addr,
+        y_init,
+        width,
+        height,
+        color_spr,
+        mask_spr,
+        dst_color_in,
+        dst_color_stride_px,
+        dst_z_in,
+        dst_z_stride_px,
+        clip_rect,
+        src_z_row,
+        draw_ctx,
+        z_offset,
+    ) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp + 0x08) as i32,
+            read_u32_le(base, esp + 0x0c) as i32,
+            read_u32_le(base, esp + 0x10) as i32,
+            read_u32_le(base, esp + 0x14),
+            read_u32_le(base, esp + 0x18),
+            read_u32_le(base, esp + 0x1c),
+            read_u32_le(base, esp + 0x20) as i32,
+            read_u32_le(base, esp + 0x24),
+            read_u32_le(base, esp + 0x28) as i32,
+            read_u32_le(base, esp + 0x2c),
+            read_u32_le(base, esp + 0x30),
+            read_u32_le(base, esp + 0x34),
+            read_u32_le(base, esp + 0x38) as i32,
+        )
+    };
+
+    if clip_rect == 0
+        || draw_ctx == 0
+        || mask_spr == 0
+        || color_spr == 0
+        || !within(clip_rect, 0x10, mem_len)
+        || !within(draw_ctx, 0x48, mem_len)
+        || !within(mask_spr, 0x18, mem_len)
+        || !within(color_spr, 0x18, mem_len)
+        || !disjoint(mask_spr, 0x18, color_spr, 0x18)
+        || !disjoint(clip_rect, 0x10, mask_spr, 0x18)
+        || !disjoint(clip_rect, 0x10, color_spr, 0x18)
+    {
+        return fb(1);
+    }
+
+    let (mask_vt, color_vt, pal_base, clip_left, clip_top, clip_right, clip_bottom, z_table_obj) =
+        unsafe {
+            (
+                read_u32_le(base, mask_spr),
+                read_u32_le(base, color_spr),
+                read_u32_le(base, color_spr + 0x10),
+                read_u32_le(base, clip_rect) as i32,
+                read_u32_le(base, clip_rect + 4) as i32,
+                read_u32_le(base, clip_rect + 8) as i32,
+                read_u32_le(base, clip_rect + 12) as i32,
+                read_u32_le(base, draw_ctx + 0x44),
+            )
+        };
+
+    // Strict vtable guard: both decompressors must be `0x668958` (`0x4ba7cf`/`0x4ba5c5`/`0x4ba71b`).
+    if mask_vt != SPR2_VTABLE_VA || color_vt != SPR2_VTABLE_VA {
+        return fb(2);
+    }
+
+    let x_end = width.wrapping_sub(clip_right);
+    let y_end = height.wrapping_sub(clip_bottom);
+    let y_cur_init = clip_top.wrapping_add(y_init);
+
+    let (m_init, c_init) = unsafe { (Spr2State::load(base, mask_spr), Spr2State::load(base, color_spr)) };
+    let mut m_dry = m_init;
+    let mut c_dry = c_init;
+    let mut src_range: ByteRange = None;
+    let mut cmds = 0usize;
+
+    if clip_top > 0
+        && (!unsafe { spr2_skip_dry(base, mem_len, &mut m_dry, clip_top, &mut src_range, &mut cmds) }
+            || !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, clip_top, &mut src_range, &mut cmds) })
+    {
+        return fb(3);
+    }
+
+    if clip_top >= y_end {
+        // Early-exit: only the optional `clip_top > 0` skips run.
+        if clip_top > 0 {
+            if !range_disjoint_fixed(src_range, mask_spr, 0x18)
+                || !range_disjoint_fixed(src_range, color_spr, 0x18)
+            {
+                return fb(4);
+            }
+            unsafe {
+                m_dry.store(base, mask_spr);
+                c_dry.store(base, color_spr);
+            }
+        }
+        ZMASK_WHOLE_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+        return 1;
+    }
+
+    let rows = y_end.wrapping_sub(clip_top);
+    if rows <= 0
+        || rows > 2048
+        || clip_left < 0
+        || clip_right < 0
+        || x_end < 0
+        || clip_left > 0x0010_0000
+        || clip_right > 0x0010_0000
+    {
+        return fb(5);
+    }
+    let Some(c_stride_b) = dst_color_stride_px.checked_mul(2) else {
+        return fb(5);
+    };
+    let Some(z_stride_b) = dst_z_stride_px.checked_mul(2) else {
+        return fb(5);
+    };
+    let (dst_color_0, dst_z_0) = if clip_top > 0 {
+        let Some(c_off) = clip_top.checked_mul(dst_color_stride_px).and_then(|v| v.checked_mul(2)) else {
+            return fb(5);
+        };
+        let Some(z_off) = clip_top.checked_mul(dst_z_stride_px).and_then(|v| v.checked_mul(2)) else {
+            return fb(5);
+        };
+        (
+            dst_color_in.wrapping_add(c_off as u32),
+            dst_z_in.wrapping_add(z_off as u32),
+        )
+    } else {
+        (dst_color_in, dst_z_in)
+    };
+
+    if z_table_obj == 0 || !within(z_table_obj, 0x14, mem_len) || !within(pal_base, 512, mem_len) {
+        return fb(6);
+    }
+    let (zoom, ctx_y_off, ctx_z_add) = unsafe {
+        (
+            read_u32_le(base, draw_ctx + 0x20) as i32,
+            read_u32_le(base, draw_ctx + 0x24) as i32,
+            read_u32_le(base, draw_ctx + 0x28) as i32,
+        )
+    };
+    if !(0..=3).contains(&zoom) {
+        return fb(7);
+    }
+    let row_tbl = unsafe { read_u32_le(base, z_table_obj + ((3 - zoom) as u32) * 4 + 4) };
+    let base_z_idx = ctx_y_off.wrapping_add(8i32 << (zoom as u32));
+    let total_z_add = ctx_z_add.wrapping_add(z_offset);
+
+    // Pass 1: zero-mutation full-sprite dry-scan.
+    let mut mask_w_range: ByteRange = None;
+    let mut color_w_range: ByteRange = None;
+    let mut z_tbl_range: ByteRange = None;
+    let mut first_active_row: Option<u32> = None;
+    let mut last_active_row: u32 = 0;
+
+    let has_span = clip_left < x_end;
+    let span_count = if has_span { (x_end - clip_left) as u32 } else { 0 };
+    if span_count > 4096 {
+        return fb(8);
+    }
+
+    for r in 0..(rows as u32) {
+        let Some(al) = (unsafe {
+            spr2_decode_row_dry(
+                base,
+                mem_len,
+                &mut m_dry,
+                MASK_BUF,
+                1,
+                &mut src_range,
+                &mut mask_w_range,
+                &mut cmds,
+            )
+        }) else {
+            return fb(9);
+        };
+        if al != 1 {
+            if !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, 1, &mut src_range, &mut cmds) } {
+                return fb(10);
+            }
+        } else {
+            if unsafe {
+                spr2_decode_row_dry(
+                    base,
+                    mem_len,
+                    &mut c_dry,
+                    COLOR_BUF,
+                    2,
+                    &mut src_range,
+                    &mut color_w_range,
+                    &mut cmds,
+                )
+            }
+            .is_none()
+            {
+                return fb(11);
+            }
+            let z_idx = base_z_idx.wrapping_sub(y_cur_init.wrapping_add(r as i32));
+            let z_slot = row_tbl.wrapping_add((z_idx as u32).wrapping_mul(2));
+            if !within(z_slot, 2, mem_len) {
+                return fb(12);
+            }
+            merge_range(&mut z_tbl_range, z_slot, 2);
+            if first_active_row.is_none() {
+                first_active_row = Some(r);
+            }
+            last_active_row = r;
+        }
+    }
+
+    let mut dst_c_range: ByteRange = None;
+    let mut dst_z_range: ByteRange = None;
+    let mut src_z_range: ByteRange = None;
+    if let Some(r0) = first_active_row {
+        if clip_left > 0 {
+            if !within(MASK_BUF, clip_left as u32, mem_len) {
+                return fb(13);
+            }
+            merge_range(&mut mask_w_range, MASK_BUF, clip_left as u32);
+        }
+        if clip_right > 0 {
+            let tail_addr = MASK_BUF.wrapping_add(x_end as u32);
+            if !within(tail_addr, clip_right as u32, mem_len) {
+                return fb(13);
+            }
+            merge_range(&mut mask_w_range, tail_addr, clip_right as u32);
+        }
+        if has_span {
+            let x0 = clip_left as u32;
+            let bytes2 = span_count * 2;
+            let mask_span = MASK_BUF.wrapping_add(x0);
+            let color_span = COLOR_BUF.wrapping_add(x0 * 2);
+            let src_z_span = src_z_row.wrapping_add(x0 * 2);
+            if !within(mask_span, span_count, mem_len)
+                || !within(color_span, bytes2, mem_len)
+                || !within(src_z_span, bytes2, mem_len)
+            {
+                return fb(14);
+            }
+            merge_range(&mut mask_w_range, mask_span, span_count);
+            merge_range(&mut src_z_range, src_z_span, bytes2);
+
+            let active_h = last_active_row - r0 + 1;
+            let c_row0 = dst_color_0
+                .wrapping_add((r0 as i32).wrapping_mul(c_stride_b) as u32)
+                .wrapping_add(x0 * 2);
+            let z_row0 = dst_z_0
+                .wrapping_add((r0 as i32).wrapping_mul(z_stride_b) as u32)
+                .wrapping_add(x0 * 2);
+            let Some((dc_lo, dc_len)) = plane_bounds(c_row0, c_stride_b, bytes2, active_h, mem_len) else {
+                return fb(15);
+            };
+            let Some((dz_lo, dz_len)) = plane_bounds(z_row0, z_stride_b, bytes2, active_h, mem_len) else {
+                return fb(15);
+            };
+            merge_range(&mut dst_c_range, dc_lo, dc_len);
+            merge_range(&mut dst_z_range, dz_lo, dz_len);
+        }
+    }
+
+    // Verify all written regions are pairwise disjoint and disjoint from all read-only regions.
+    let writes = [
+        Some((u64::from(mask_spr), u64::from(mask_spr) + 0x18)),
+        Some((u64::from(color_spr), u64::from(color_spr) + 0x18)),
+        mask_w_range,
+        color_w_range,
+        dst_c_range,
+        dst_z_range,
+    ];
+    let reads = [
+        src_range,
+        z_tbl_range,
+        src_z_range,
+        Some((u64::from(pal_base), u64::from(pal_base) + 512)),
+        Some((u64::from(clip_rect), u64::from(clip_rect) + 0x10)),
+        Some((u64::from(draw_ctx), u64::from(draw_ctx) + 0x48)),
+        Some((u64::from(z_table_obj), u64::from(z_table_obj) + 0x14)),
+    ];
+    for i in 0..writes.len() {
+        for j in (i + 1)..writes.len() {
+            if !ranges_disjoint(writes[i], writes[j]) {
+                return fb(16);
+            }
+        }
+        for &rd in &reads {
+            if !ranges_disjoint(writes[i], rd) {
+                return fb(17);
+            }
+        }
+    }
+    // Also ensure `COLOR_BUF` span read does not alias dst/mask/spr.
+    if has_span && first_active_row.is_some() {
+        let cb_r = Some((
+            u64::from(COLOR_BUF.wrapping_add((clip_left as u32) * 2)),
+            u64::from(COLOR_BUF.wrapping_add((clip_left as u32) * 2)) + u64::from(span_count * 2),
+        ));
+        if !ranges_disjoint(cb_r, dst_c_range)
+            || !ranges_disjoint(cb_r, dst_z_range)
+            || !ranges_disjoint(cb_r, mask_w_range)
+            || !range_disjoint_fixed(cb_r, mask_spr, 0x18)
+            || !range_disjoint_fixed(cb_r, color_spr, 0x18)
+        {
+            return fb(18);
+        }
+    }
+
+    // Pass 2: execute validated sprite rows atomically.
+    unsafe {
+        let mut m_st = m_init;
+        let mut c_st = c_init;
+        if clip_top > 0 {
+            spr2_skip_exec(base, &mut m_st, clip_top);
+            spr2_skip_exec(base, &mut c_st, clip_top);
+        }
+        let mut dst_c = dst_color_0;
+        let mut dst_z = dst_z_0;
+        let mut y_cur = y_cur_init;
+        let x0 = clip_left as u32;
+        let x0_2 = x0 << 1;
+
+        for _ in 0..(rows as u32) {
+            let al = spr2_decode_row_exec_8(base, &mut m_st, MASK_BUF);
+            if al != 1 {
+                spr2_skip_exec(base, &mut c_st, 1);
+            } else {
+                let _ = spr2_decode_row_exec_pal16(base, &mut c_st, COLOR_BUF, pal_base);
+                let z_idx = base_z_idx.wrapping_sub(y_cur);
+                let z_val = read_u16_le(base, row_tbl.wrapping_add((z_idx as u32) << 1)) as i16 as i32;
+                let z_bias = z_val.wrapping_add(total_z_add);
+                if has_span {
+                    iso_z_mask_span_unchecked(
+                        base,
+                        MASK_BUF.wrapping_add(x0),
+                        dst_z.wrapping_add(x0_2),
+                        src_z_row.wrapping_add(x0_2),
+                        dst_c.wrapping_add(x0_2),
+                        COLOR_BUF.wrapping_add(x0_2),
+                        span_count,
+                        z_bias,
+                    );
+                }
+                if clip_left > 0 {
+                    std::ptr::write_bytes(base.add(MASK_BUF as usize), 0xff, clip_left as usize);
+                }
+                if clip_right > 0 {
+                    std::ptr::write_bytes(
+                        base.add(MASK_BUF.wrapping_add(x_end as u32) as usize),
+                        0xff,
+                        clip_right as usize,
+                    );
+                }
+            }
+            y_cur = y_cur.wrapping_add(1);
+            dst_c = dst_c.wrapping_add(c_stride_b as u32);
+            dst_z = dst_z.wrapping_add(z_stride_b as u32);
+        }
+
+        m_st.store(base, mask_spr);
+        c_st.store(base, color_spr);
+    }
+
+    ZMASK_WHOLE_OK.fetch_add(1, Ordering::Relaxed);
+    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+    set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+    1
+}
+
+/// `op = 42`: Whole-function lift for `0x49ee29` (492 B, `__cdecl`, `ret`).
+/// Collapses `28.7%` of all `Spr2DecodeRow (op=32)` calls (both `0x49ef21` mask and `0x49ef3a` color)
+/// + `Spr2RowSkip` + `IsoMaskedSpan (op=15)` + `0x49a73d` into a single native call with ARM64 NEON.
+fn iso_masked_draw_whole<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    const MASK_BUF: u32 = 0x6c6664;
+    const COLOR_BUF: u32 = 0x6ede70;
+    const MASK_LUT: u32 = 0x668440;
+    const ZERO_Z_ROW: u32 = 0x668540;
+    let fb = |bit: u32| -> i32 {
+        MASKED_WHOLE_FB.fetch_add(1, Ordering::Relaxed);
+        MASKED_WHOLE_FB_MASK.fetch_or(1u32 << bit, Ordering::Relaxed);
+        0
+    };
+
+    let regs = caller.data().k_regs();
+    let esp = get_reg(&regs, caller, ESP);
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(esp, 0x3c, mem_len) || !within(MASK_LUT, 256, mem_len) {
+        return fb(0);
+    }
+    let base = data.as_mut_ptr();
+    let (
+        ret_addr,
+        y_init,
+        width,
+        height,
+        color_spr,
+        palette,
+        mask_spr,
+        dst_color_in,
+        dst_color_stride_px,
+        dst_z_in,
+        dst_z_stride_px,
+        clip_rect,
+        src_z_row,
+        draw_ctx,
+    ) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp + 0x08) as i32,
+            read_u32_le(base, esp + 0x0c) as i32,
+            read_u32_le(base, esp + 0x10) as i32,
+            read_u32_le(base, esp + 0x14),
+            read_u32_le(base, esp + 0x18),
+            read_u32_le(base, esp + 0x1c),
+            read_u32_le(base, esp + 0x20),
+            read_u32_le(base, esp + 0x24) as i32,
+            read_u32_le(base, esp + 0x28),
+            read_u32_le(base, esp + 0x2c) as i32,
+            read_u32_le(base, esp + 0x30),
+            read_u32_le(base, esp + 0x34),
+            read_u32_le(base, esp + 0x38),
+        )
+    };
+
+    if clip_rect == 0
+        || draw_ctx == 0
+        || mask_spr == 0
+        || color_spr == 0
+        || !within(clip_rect, 0x10, mem_len)
+        || !within(draw_ctx, 0x48, mem_len)
+        || !within(mask_spr, 0x18, mem_len)
+        || !within(color_spr, 0x18, mem_len)
+        || !disjoint(mask_spr, 0x18, color_spr, 0x18)
+        || !disjoint(clip_rect, 0x10, mask_spr, 0x18)
+        || !disjoint(clip_rect, 0x10, color_spr, 0x18)
+    {
+        return fb(1);
+    }
+
+    let (mask_vt, color_vt, clip_left, clip_top, clip_right, clip_bottom, z_table_obj, zoom) =
+        unsafe {
+            (
+                read_u32_le(base, mask_spr),
+                read_u32_le(base, color_spr),
+                read_u32_le(base, clip_rect) as i32,
+                read_u32_le(base, clip_rect + 4) as i32,
+                read_u32_le(base, clip_rect + 8) as i32,
+                read_u32_le(base, clip_rect + 12) as i32,
+                read_u32_le(base, draw_ctx + 0x44),
+                read_u32_le(base, draw_ctx + 0x20) as i32,
+            )
+        };
+
+    if mask_vt != SPR2_VTABLE_VA || color_vt != SPR2_VTABLE_VA {
+        return fb(2);
+    }
+    if !(0..=3).contains(&zoom) || z_table_obj == 0 || !within(z_table_obj, 0x4c, mem_len) {
+        return fb(3);
+    }
+
+    let x_end = width.wrapping_sub(clip_right);
+    let y_end = height.wrapping_sub(clip_bottom);
+    let y_cur_init = y_init.wrapping_add(clip_top);
+
+    let (m_init, c_init) = unsafe { (Spr2State::load(base, mask_spr), Spr2State::load(base, color_spr)) };
+    let mut m_dry = m_init;
+    let mut c_dry = c_init;
+    let mut src_range: ByteRange = None;
+    let mut cmds = 0usize;
+
+    if clip_top > 0
+        && (!unsafe { spr2_skip_dry(base, mem_len, &mut m_dry, clip_top, &mut src_range, &mut cmds) }
+            || !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, clip_top, &mut src_range, &mut cmds) })
+    {
+        return fb(4);
+    }
+
+    if clip_top >= y_end {
+        if clip_top > 0 {
+            if !range_disjoint_fixed(src_range, mask_spr, 0x18)
+                || !range_disjoint_fixed(src_range, color_spr, 0x18)
+            {
+                return fb(5);
+            }
+            unsafe {
+                m_dry.store(base, mask_spr);
+                c_dry.store(base, color_spr);
+            }
+        }
+        MASKED_WHOLE_OK.fetch_add(1, Ordering::Relaxed);
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+        return 1;
+    }
+
+    let rows = y_end.wrapping_sub(clip_top);
+    if rows <= 0
+        || rows > 2048
+        || clip_left < 0
+        || clip_right < 0
+        || x_end < 0
+        || clip_left > 0x0010_0000
+        || clip_right > 0x0010_0000
+    {
+        return fb(6);
+    }
+    if !within(palette, 512, mem_len) {
+        return fb(7);
+    }
+    let Some(c_stride_b) = dst_color_stride_px.checked_mul(2) else {
+        return fb(6);
+    };
+    let Some(z_stride_b) = dst_z_stride_px.checked_mul(2) else {
+        return fb(6);
+    };
+    let (dst_color_0, dst_z_0) = if clip_top > 0 {
+        let Some(c_off) = clip_top.checked_mul(dst_color_stride_px).and_then(|v| v.checked_mul(2)) else {
+            return fb(6);
+        };
+        let Some(z_off) = clip_top.checked_mul(dst_z_stride_px).and_then(|v| v.checked_mul(2)) else {
+            return fb(6);
+        };
+        (
+            dst_color_in.wrapping_add(c_off as u32),
+            dst_z_in.wrapping_add(z_off as u32),
+        )
+    } else {
+        (dst_color_in, dst_z_in)
+    };
+
+    // Build the 8-entry z_ptrs and z_offs tables exactly as in `0x49ee88..0x49eeff`.
+    let edx_shift = 8u32 << (zoom as u32);
+    let z_ptrs: [u32; 8] = [
+        src_z_row.wrapping_sub(edx_shift.wrapping_mul(2)),
+        src_z_row.wrapping_sub(edx_shift.wrapping_mul(2).wrapping_add(2)),
+        src_z_row,
+        src_z_row,
+        ZERO_Z_ROW,
+        ZERO_Z_ROW,
+        ZERO_Z_ROW,
+        ZERO_Z_ROW,
+    ];
+    let z_step = unsafe { read_u32_le(base, z_table_obj + ((0x12 - zoom) as u32) * 4) as i32 };
+    let half_z_step = z_step / 2;
+    let z_offs: [i32; 8] = [
+        z_step,
+        z_step,
+        0,
+        0,
+        half_z_step,
+        z_step,
+        half_z_step,
+        z_step,
+    ];
+
+    let (row_tbl, ctx_y_off, ctx_z_add) = unsafe {
+        (
+            read_u32_le(base, z_table_obj + ((3 - zoom) as u32) * 4 + 4),
+            read_u32_le(base, draw_ctx + 0x24) as i32,
+            read_u32_le(base, draw_ctx + 0x28) as i32,
+        )
+    };
+    let base_z_idx = ctx_y_off.wrapping_add(8i32 << (zoom as u32));
+
+    // Verify mask LUT [0..255] entries are all < 8.
+    unsafe {
+        let lut = base.add(MASK_LUT as usize);
+        for i in 0..255usize {
+            if *lut.add(i) >= 8 {
+                return fb(8);
+            }
+        }
+    }
+
+    // Pass 1: zero-mutation full-sprite dry-scan.
+    let mut mask_w_range: ByteRange = None;
+    let mut color_w_range: ByteRange = None;
+    let mut z_tbl_range: ByteRange = None;
+    let mut first_active_row: Option<u32> = None;
+    let mut last_active_row: u32 = 0;
+
+    let has_span = clip_left < x_end;
+    let span_count = if has_span { (x_end - clip_left) as u32 } else { 0 };
+    if span_count > 4096 {
+        return fb(9);
+    }
+
+    for r in 0..(rows as u32) {
+        let Some(al) = (unsafe {
+            spr2_decode_row_dry(
+                base,
+                mem_len,
+                &mut m_dry,
+                MASK_BUF,
+                1,
+                &mut src_range,
+                &mut mask_w_range,
+                &mut cmds,
+            )
+        }) else {
+            return fb(10);
+        };
+        if al != 1 {
+            if !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, 1, &mut src_range, &mut cmds) } {
+                return fb(11);
+            }
+        } else {
+            if unsafe {
+                spr2_decode_row_dry(
+                    base,
+                    mem_len,
+                    &mut c_dry,
+                    COLOR_BUF,
+                    1,
+                    &mut src_range,
+                    &mut color_w_range,
+                    &mut cmds,
+                )
+            }
+            .is_none()
+            {
+                return fb(12);
+            }
+            let z_idx = base_z_idx.wrapping_sub(y_cur_init.wrapping_add(r as i32));
+            let z_slot = row_tbl.wrapping_add((z_idx as u32).wrapping_mul(2));
+            if !within(z_slot, 2, mem_len) {
+                return fb(13);
+            }
+            merge_range(&mut z_tbl_range, z_slot, 2);
+            if first_active_row.is_none() {
+                first_active_row = Some(r);
+            }
+            last_active_row = r;
+        }
+    }
+
+    let mut dst_c_range: ByteRange = None;
+    let mut dst_z_range: ByteRange = None;
+    let mut z_ptr_ranges: [ByteRange; 8] = [None; 8];
+    if let Some(r0) = first_active_row {
+        if clip_left > 0 {
+            if !within(MASK_BUF, clip_left as u32, mem_len) {
+                return fb(14);
+            }
+            merge_range(&mut mask_w_range, MASK_BUF, clip_left as u32);
+        }
+        if clip_right > 0 {
+            let tail_addr = MASK_BUF.wrapping_add(x_end as u32);
+            if !within(tail_addr, clip_right as u32, mem_len) {
+                return fb(14);
+            }
+            merge_range(&mut mask_w_range, tail_addr, clip_right as u32);
+        }
+        if has_span {
+            let x0 = clip_left as u32;
+            let bytes2 = span_count * 2;
+            let mask_span = MASK_BUF.wrapping_add(x0);
+            let color_span = COLOR_BUF.wrapping_add(x0);
+            if !within(mask_span, span_count, mem_len) || !within(color_span, span_count, mem_len) {
+                return fb(15);
+            }
+            merge_range(&mut mask_w_range, mask_span, span_count);
+            for k in 0..8usize {
+                let zp = z_ptrs[k].wrapping_add(x0 * 2);
+                if !within(zp, bytes2, mem_len) {
+                    return fb(16);
+                }
+                merge_range(&mut z_ptr_ranges[k], zp, bytes2);
+            }
+            let active_h = last_active_row - r0 + 1;
+            let c_row0 = dst_color_0
+                .wrapping_add((r0 as i32).wrapping_mul(c_stride_b) as u32)
+                .wrapping_add(x0 * 2);
+            let z_row0 = dst_z_0
+                .wrapping_add((r0 as i32).wrapping_mul(z_stride_b) as u32)
+                .wrapping_add(x0 * 2);
+            let Some((dc_lo, dc_len)) = plane_bounds(c_row0, c_stride_b, bytes2, active_h, mem_len) else {
+                return fb(17);
+            };
+            let Some((dz_lo, dz_len)) = plane_bounds(z_row0, z_stride_b, bytes2, active_h, mem_len) else {
+                return fb(17);
+            };
+            merge_range(&mut dst_c_range, dc_lo, dc_len);
+            merge_range(&mut dst_z_range, dz_lo, dz_len);
+        }
+    }
+
+    let writes = [
+        Some((u64::from(mask_spr), u64::from(mask_spr) + 0x18)),
+        Some((u64::from(color_spr), u64::from(color_spr) + 0x18)),
+        mask_w_range,
+        color_w_range,
+        dst_c_range,
+        dst_z_range,
+    ];
+    let reads = [
+        src_range,
+        z_tbl_range,
+        Some((u64::from(palette), u64::from(palette) + 512)),
+        Some((u64::from(MASK_LUT), u64::from(MASK_LUT) + 256)),
+        Some((u64::from(clip_rect), u64::from(clip_rect) + 0x10)),
+        Some((u64::from(draw_ctx), u64::from(draw_ctx) + 0x48)),
+        Some((u64::from(z_table_obj), u64::from(z_table_obj) + 0x4c)),
+        z_ptr_ranges[0],
+        z_ptr_ranges[1],
+        z_ptr_ranges[2],
+        z_ptr_ranges[4],
+    ];
+    for i in 0..writes.len() {
+        for j in (i + 1)..writes.len() {
+            if !ranges_disjoint(writes[i], writes[j]) {
+                return fb(18);
+            }
+        }
+        for &rd in &reads {
+            if !ranges_disjoint(writes[i], rd) {
+                return fb(19);
+            }
+        }
+    }
+    if has_span && first_active_row.is_some() {
+        let cb_r = Some((
+            u64::from(COLOR_BUF.wrapping_add(clip_left as u32)),
+            u64::from(COLOR_BUF.wrapping_add(clip_left as u32)) + u64::from(span_count),
+        ));
+        if !ranges_disjoint(cb_r, dst_c_range)
+            || !ranges_disjoint(cb_r, dst_z_range)
+            || !ranges_disjoint(cb_r, mask_w_range)
+            || !range_disjoint_fixed(cb_r, mask_spr, 0x18)
+            || !range_disjoint_fixed(cb_r, color_spr, 0x18)
+        {
+            return fb(20);
+        }
+    }
+
+    // Pass 2: execute validated sprite rows atomically.
+    unsafe {
+        let mut m_st = m_init;
+        let mut c_st = c_init;
+        if clip_top > 0 {
+            spr2_skip_exec(base, &mut m_st, clip_top);
+            spr2_skip_exec(base, &mut c_st, clip_top);
+        }
+        let mut dst_c = dst_color_0;
+        let mut dst_z = dst_z_0;
+        let mut y_cur = y_cur_init;
+        let x0 = clip_left as u32;
+
+        for _ in 0..(rows as u32) {
+            let al = spr2_decode_row_exec_8(base, &mut m_st, MASK_BUF);
+            if al != 1 {
+                spr2_skip_exec(base, &mut c_st, 1);
+            } else {
+                let _ = spr2_decode_row_exec_8(base, &mut c_st, COLOR_BUF);
+                let z_idx = base_z_idx.wrapping_sub(y_cur);
+                let z_val = read_u16_le(base, row_tbl.wrapping_add((z_idx as u32) << 1)) as i16 as i32;
+                let z_bias = z_val.wrapping_add(ctx_z_add);
+                if has_span {
+                    iso_masked_span_unchecked(
+                        base,
+                        MASK_BUF,
+                        COLOR_BUF,
+                        palette,
+                        dst_z,
+                        dst_c,
+                        x0,
+                        span_count,
+                        z_bias,
+                        &z_ptrs,
+                        &z_offs,
+                    );
+                }
+                if clip_left > 0 {
+                    std::ptr::write_bytes(base.add(MASK_BUF as usize), 0xff, clip_left as usize);
+                }
+                if clip_right > 0 {
+                    std::ptr::write_bytes(
+                        base.add(MASK_BUF.wrapping_add(x_end as u32) as usize),
+                        0xff,
+                        clip_right as usize,
+                    );
+                }
+            }
+            y_cur = y_cur.wrapping_add(1);
+            dst_c = dst_c.wrapping_add(c_stride_b as u32);
+            dst_z = dst_z.wrapping_add(z_stride_b as u32);
+        }
+
+        m_st.store(base, mask_spr);
+        c_st.store(base, color_spr);
+    }
+
+    MASKED_WHOLE_OK.fetch_add(1, Ordering::Relaxed);
+    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+    set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+    1
+}
+
+/// Exact step-halving search matching `0x49da22` (`BinSearch40`).
+#[inline(always)]
+unsafe fn bin_search_40_inner(
+    base: *const u8,
+    begin: u32,
+    count: i32,
+    start_idx: i32,
+    key: i32,
+) -> i32 {
+    let mut pos = start_idx;
+    let mut step = (count as u32) >> 1;
+    while step != 0 {
+        let mid = pos.wrapping_add(step as i32);
+        if mid < count {
+            let val = read_u32_le(base, begin.wrapping_add((mid as u32).wrapping_mul(40)).wrapping_add(4)) as i32;
+            if val < key {
+                pos = mid;
+                continue;
+            }
+        }
+        step >>= 1;
+    }
+    pos
+}
+
+/// Precomputed per-column work descriptor for E2.3 (`0x49d3f7` unclipped / `0x49dc44` clipped).
+#[derive(Clone, Copy, Default)]
+struct FloorTileCol {
+    col_idx: u8,
+    x: i32,
+    y_unclipped: i32,
+    span_h: i32,
+    u_val: i32,
+    u_step: i32,
+    v_val: i32,
+    v_step: i32,
+    y_draw: i32,
+    h_draw: i32,
+    u_draw: i32,
+    v_draw: i32,
+    wall_begin: u32,
+    wall_end: u32,
+    wall_cur_start: u32,
+    wall_cur_end: u32,
+}
+
+/// `op = 43` (`clipped = false`, `0x49d3f7`, 1,309 B) and `op = 44` (`clipped = true`, `0x49dc44`, 1,197 B).
+/// Whole-function diamond floor/terrain tile rasterizer collapsing `IsoFloorSpan (op=12)` +
+/// `IsoWallCols (op=14)` + `IsoUvSpan (op=25)` into 1 native call with single-pass pre-validated writes.
+fn iso_floor_tile_whole<T: KernelStore>(caller: &mut Caller<'_, T>, clipped: bool) -> i32 {
+    const G_COLOR_PITCH: u32 = 0x6f0bbc;
+    const G_CLIP_TOP: u32 = 0x6f0bc0;
+    const G_CLIP_LEFT: u32 = 0x6f0bc2;
+    const G_CLIP_BOTTOM: u32 = 0x6f0bc4;
+    const G_CLIP_RIGHT: u32 = 0x6f0bc6;
+    const G_COLOR_BASE: u32 = 0x6f0bcc;
+    const G_Z_BASE: u32 = 0x6f0bd0;
+    const G_Z_PITCH: u32 = 0x6f0bd4;
+
+    let fb = |bit: u32| -> i32 {
+        if clipped {
+            FLOOR_CLIP_FB.fetch_add(1, Ordering::Relaxed);
+            FLOOR_CLIP_FB_MASK.fetch_or(1u32 << bit, Ordering::Relaxed);
+        } else {
+            FLOOR_UNCLIP_FB.fetch_add(1, Ordering::Relaxed);
+            FLOOR_UNCLIP_FB_MASK.fetch_or(1u32 << bit, Ordering::Relaxed);
+        }
+        0
+    };
+
+    let regs = caller.data().k_regs();
+    let this = get_reg(&regs, caller, ECX);
+    let esp = get_reg(&regs, caller, ESP);
+
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+
+    if !within(esp, 0x14, mem_len)
+        || !within(this, 0x380, mem_len)
+        || !within(G_COLOR_PITCH, 0x20, mem_len)
+    {
+        return fb(0);
+    }
+
+    let base = data.as_mut_ptr();
+    let (ret_addr, x_base, y_base, heights_ptr, zoom) = unsafe {
+        (
+            read_u32_le(base, esp),
+            read_u32_le(base, esp + 0x04) as i32,
+            read_u32_le(base, esp + 0x08) as i32,
+            read_u32_le(base, esp + 0x0c),
+            read_u32_le(base, esp + 0x10) as i32,
+        )
+    };
+    if !(0..=3).contains(&zoom) || !within(heights_ptr, 4, mem_len) {
+        return fb(1);
+    }
+
+    let (
+        h0,
+        h1,
+        h2,
+        h3,
+        u0,
+        u1,
+        u2,
+        u3,
+        v0,
+        v1,
+        v2,
+        v3,
+        use_alt,
+        tex_rows_0,
+        tex_rows_1,
+        tex_u_max,
+        tex_v_max,
+        wall_range_len,
+        wall_range_start,
+        dec_wall_h,
+        z0,
+        z1,
+        z_wall_u16,
+    ) = unsafe {
+        (
+            i32::from(*base.add(heights_ptr as usize)),
+            i32::from(*base.add(heights_ptr as usize + 1)),
+            i32::from(*base.add(heights_ptr as usize + 2)),
+            i32::from(*base.add(heights_ptr as usize + 3)),
+            i32::from(*base.add((this + 0x0c) as usize)),
+            i32::from(*base.add((this + 0x0d) as usize)),
+            i32::from(*base.add((this + 0x0e) as usize)),
+            i32::from(*base.add((this + 0x0f) as usize)),
+            i32::from(*base.add((this + 0x360) as usize)),
+            i32::from(*base.add((this + 0x361) as usize)),
+            i32::from(*base.add((this + 0x362) as usize)),
+            i32::from(*base.add((this + 0x363) as usize)),
+            read_u32_le(base, this + 0x37c) != 0,
+            read_u32_le(base, this + 0x70),
+            read_u32_le(base, this + 0x78),
+            read_u32_le(base, this + 0x4c) as i32,
+            read_u32_le(base, this + 0x7c) as i32,
+            read_u32_le(base, this + 0x370) as i32,
+            read_u32_le(base, this + 0x374) as i32,
+            *base.add((this + 0x378) as usize),
+            read_u32_le(base, this + 0x18),
+            read_u32_le(base, this + 0x1c),
+            read_u16_le(base, this + 0x18) as u16,
+        )
+    };
+    let tex_rows = if use_alt { tex_rows_1 } else { tex_rows_0 };
+    let has_walls = wall_range_len != 0;
+
+    let (color_pitch, color_base, z_base, z_pitch, clip_y_min, clip_x_min, clip_y_max, clip_x_max) =
+        unsafe {
+            (
+                read_u32_le(base, G_COLOR_PITCH) as i32,
+                read_u32_le(base, G_COLOR_BASE),
+                read_u32_le(base, G_Z_BASE),
+                read_u32_le(base, G_Z_PITCH) as i32,
+                read_u16_le(base, G_CLIP_TOP) as i16 as i32,
+                read_u16_le(base, G_CLIP_LEFT) as i16 as i32,
+                read_u16_le(base, G_CLIP_BOTTOM) as i16 as i32,
+                read_u16_le(base, G_CLIP_RIGHT) as i16 as i32,
+            )
+        };
+
+    let full_w = 16i32 << (zoom as u32);
+    let half_w = 8i32 << (zoom as u32);
+    let shift1 = (zoom + 1) as u32;
+    let dh_span = h1 - h3 + 4;
+    let dy_left = h1 - h0 + 2;
+    let dy_right = h1 - h2 + 2;
+
+    let (col_start, col_end) = if clipped {
+        let ce = if x_base.wrapping_add(full_w) > clip_x_max {
+            clip_x_max.wrapping_sub(x_base) & 0xfffc
+        } else {
+            full_w
+        };
+        let cs = if x_base < clip_x_min {
+            clip_x_min.wrapping_sub(x_base).wrapping_add(3) & 0xfffc
+        } else {
+            0
+        };
+        (cs, ce)
+    } else {
+        (0, full_w)
+    };
+
+    // Build exact column schedule (at most 32 columns for zoom <= 3) in exact x86 order:
+    // Left half ascending, then Right half descending.
+    let mut cols = [FloorTileCol::default(); 32];
+    let mut num_cols = 0usize;
+
+    // Left half
+    let left_limit = col_end.min(half_w);
+    if col_start < left_limit {
+        let steps_l = col_start / 4;
+        let du_top = ((u1 - u0) << 8) >> shift1;
+        let du_bot = ((u3 - u0) << 8) >> shift1;
+        let dv_top = ((v1 - v0) << 8) >> shift1;
+        let dv_bot = ((v3 - v0) << 8) >> shift1;
+        let mut u_top = (u0 << 8).wrapping_add(du_top.wrapping_mul(steps_l));
+        let mut u_bot = (u0 << 8).wrapping_add(du_bot.wrapping_mul(steps_l));
+        let mut v_top = (v0 << 8).wrapping_add(dv_top.wrapping_mul(steps_l));
+        let mut v_bot = (v0 << 8).wrapping_add(dv_bot.wrapping_mul(steps_l));
+        let mut y_cur = y_base
+            .wrapping_sub(h0 << shift1)
+            .wrapping_sub(steps_l.wrapping_mul(dy_left));
+        let mut span_h = steps_l.wrapping_mul(dh_span) - h3 + h0 + 2;
+
+        let mut col = col_start;
+        while col < left_limit {
+            if col < 0 || col >= full_w || (col & 3) != 0 || num_cols >= 32 {
+                return fb(2);
+            }
+            let (u_val, u_step, v_val, v_step) = if span_h != 0 {
+                let Some(us) = u_bot.wrapping_sub(u_top).checked_div(span_h) else {
+                    return fb(2);
+                };
+                let Some(vs) = v_bot.wrapping_sub(v_top).checked_div(span_h) else {
+                    return fb(2);
+                };
+                (u_top, us, v_top, vs)
+            } else {
+                (0, 0, 0, 0)
+            };
+            let (mut y_draw, mut h_draw, mut u_draw, mut v_draw) = (y_cur, span_h, u_val, v_val);
+            if clipped {
+                if y_cur < clip_y_min {
+                    let delta = clip_y_min.wrapping_sub(y_cur);
+                    h_draw = h_draw.wrapping_sub(delta);
+                    u_draw = u_draw.wrapping_add(u_step.wrapping_mul(delta));
+                    v_draw = v_draw.wrapping_add(v_step.wrapping_mul(delta));
+                    y_draw = clip_y_min;
+                }
+                if y_draw.wrapping_add(h_draw) > clip_y_max {
+                    h_draw = clip_y_max.wrapping_sub(y_draw);
+                }
+            }
+            cols[num_cols] = FloorTileCol {
+                col_idx: (col / 4) as u8,
+                x: x_base.wrapping_add(col),
+                y_unclipped: y_cur,
+                span_h,
+                u_val,
+                u_step,
+                v_val,
+                v_step,
+                y_draw,
+                h_draw,
+                u_draw,
+                v_draw,
+                wall_begin: 0,
+                wall_end: 0,
+                wall_cur_start: 0,
+                wall_cur_end: 0,
+            };
+            num_cols += 1;
+
+            col += 4;
+            y_cur = y_cur.wrapping_sub(dy_left);
+            span_h = span_h.wrapping_add(dh_span);
+            u_top = u_top.wrapping_add(du_top);
+            u_bot = u_bot.wrapping_add(du_bot);
+            v_top = v_top.wrapping_add(dv_top);
+            v_bot = v_bot.wrapping_add(dv_bot);
+        }
+    }
+
+    // Right half (descending)
+    let right_limit = col_start.max(half_w);
+    let mut col = col_end.wrapping_sub(4);
+    if col >= right_limit {
+        let skip_r = full_w.wrapping_sub(col_end);
+        let steps_r = skip_r / 4;
+        let du_top = ((u1 - u2) << 8) >> shift1;
+        let du_bot = ((u3 - u2) << 8) >> shift1;
+        let dv_top = ((v1 - v2) << 8) >> shift1;
+        let dv_bot = ((v3 - v2) << 8) >> shift1;
+        let mut u_top = (u2 << 8).wrapping_add(du_top.wrapping_mul(steps_r));
+        let mut u_bot = (u2 << 8).wrapping_add(du_bot.wrapping_mul(steps_r));
+        let mut v_top = (v2 << 8).wrapping_add(dv_top.wrapping_mul(steps_r));
+        let mut v_bot = (v2 << 8).wrapping_add(dv_bot.wrapping_mul(steps_r));
+        let mut y_cur = y_base
+            .wrapping_sub(steps_r.wrapping_mul(dy_right))
+            .wrapping_sub(h2 << shift1);
+        let mut span_h = steps_r.wrapping_mul(dh_span) - h3 + h2 + 2;
+
+        while col >= right_limit {
+            if col < 0 || col >= full_w || (col & 3) != 0 || num_cols >= 32 {
+                return fb(3);
+            }
+            // Right half adds UV deltas BEFORE computing DDA on each column.
+            u_top = u_top.wrapping_add(du_top);
+            u_bot = u_bot.wrapping_add(du_bot);
+            v_top = v_top.wrapping_add(dv_top);
+            v_bot = v_bot.wrapping_add(dv_bot);
+            let (u_val, u_step, v_val, v_step) = if span_h != 0 {
+                let Some(us) = u_bot.wrapping_sub(u_top).checked_div(span_h) else {
+                    return fb(3);
+                };
+                let Some(vs) = v_bot.wrapping_sub(v_top).checked_div(span_h) else {
+                    return fb(3);
+                };
+                (u_top, us, v_top, vs)
+            } else {
+                (0, 0, 0, 0)
+            };
+            let (mut y_draw, mut h_draw, mut u_draw, mut v_draw) = (y_cur, span_h, u_val, v_val);
+            if clipped {
+                if y_cur < clip_y_min {
+                    let delta = clip_y_min.wrapping_sub(y_cur);
+                    h_draw = h_draw.wrapping_sub(delta);
+                    u_draw = u_draw.wrapping_add(u_step.wrapping_mul(delta));
+                    v_draw = v_draw.wrapping_add(v_step.wrapping_mul(delta));
+                    y_draw = clip_y_min;
+                }
+                if y_draw.wrapping_add(h_draw) > clip_y_max {
+                    h_draw = clip_y_max.wrapping_sub(y_draw);
+                }
+            }
+            cols[num_cols] = FloorTileCol {
+                col_idx: (col / 4) as u8,
+                x: x_base.wrapping_add(col),
+                y_unclipped: y_cur,
+                span_h,
+                u_val,
+                u_step,
+                v_val,
+                v_step,
+                y_draw,
+                h_draw,
+                u_draw,
+                v_draw,
+                wall_begin: 0,
+                wall_end: 0,
+                wall_cur_start: 0,
+                wall_cur_end: 0,
+            };
+            num_cols += 1;
+
+            col -= 4;
+            y_cur = y_cur.wrapping_sub(dy_right);
+            span_h = span_h.wrapping_add(dh_span);
+        }
+    }
+
+    if num_cols == 0 {
+        if clipped {
+            FLOOR_CLIP_OK.fetch_add(1, Ordering::Relaxed);
+        } else {
+            FLOOR_UNCLIP_OK.fetch_add(1, Ordering::Relaxed);
+        }
+        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+        set_reg(&regs, caller, ESP, esp.wrapping_add(0x14));
+        return 1;
+    }
+
+    // Single O(num_cols <= 32) pre-validation pass:
+    // Computes tight framebuffer write ranges, tile-wide [ui_min..=ui_max] / [vi_min..=vi_max],
+    // caches floor texture row pointers, and validates all wall entries + wall column writes.
+    let mut dc_range: ByteRange = None;
+    let mut dz_range: ByteRange = None;
+    let mut wall_entries_range: ByteRange = None;
+    let mut wall_tex_read_range: ByteRange = None;
+    let mut any_floor_pixels = false;
+    let mut ui_min = i32::MAX;
+    let mut ui_max = i32::MIN;
+    let mut vi_min = i32::MAX;
+    let mut vi_max = i32::MIN;
+
+    for c in &mut cols[..num_cols] {
+        if c.h_draw > 0 {
+            let h_u = c.h_draw as u32;
+            let u_last = i64::from(c.u_draw) + i64::from(c.h_draw - 1) * i64::from(c.u_step);
+            let v_last = i64::from(c.v_draw) + i64::from(c.h_draw - 1) * i64::from(c.v_step);
+            if u_last < i64::from(i32::MIN)
+                || u_last > i64::from(i32::MAX)
+                || v_last < i64::from(i32::MIN)
+                || v_last > i64::from(i32::MAX)
+            {
+                return fb(4);
+            }
+            let u0i = c.u_draw >> 8;
+            let u1i = (u_last as i32) >> 8;
+            let v0i = c.v_draw >> 8;
+            let v1i = (v_last as i32) >> 8;
+            ui_min = ui_min.min(u0i.min(u1i));
+            ui_max = ui_max.max(u0i.max(u1i));
+            vi_min = vi_min.min(v0i.min(v1i));
+            vi_max = vi_max.max(v0i.max(v1i));
+            any_floor_pixels = true;
+
+            let dst_c_start = color_base
+                .wrapping_add((c.y_draw.wrapping_mul(color_pitch)) as u32)
+                .wrapping_add((c.x.wrapping_mul(2)) as u32);
+            let dst_z_start = z_base
+                .wrapping_add((c.y_draw.wrapping_mul(z_pitch)) as u32)
+                .wrapping_add((c.x.wrapping_mul(2)) as u32);
+            let Some((c_lo, c_len)) = plane_bounds(dst_c_start, color_pitch, 8, h_u, mem_len) else {
+                return fb(5);
+            };
+            let Some((z_lo, z_len)) = plane_bounds(dst_z_start, z_pitch, 8, h_u, mem_len) else {
+                return fb(5);
+            };
+            merge_range(&mut dc_range, c_lo, c_len);
+            merge_range(&mut dz_range, z_lo, z_len);
+        }
+
+        if has_walls && c.span_h > 0 {
+            let list_ptr = this.wrapping_add(0xe0 + u32::from(c.col_idx) * 20);
+            let (begin, end) = unsafe {
+                (
+                    read_u32_le(base, list_ptr),
+                    read_u32_le(base, list_ptr + 4),
+                )
+            };
+            if end < begin
+                || (end - begin) > i32::MAX as u32
+                || (end - begin) % 40 != 0
+                || !within(begin, end - begin, mem_len)
+            {
+                return fb(6);
+            }
+            let total_entries = ((end - begin) / 40) as i32;
+            let idx0 = unsafe { bin_search_40_inner(base, begin, total_entries, 0, wall_range_start) };
+            let idx1 = unsafe {
+                bin_search_40_inner(
+                    base,
+                    begin,
+                    total_entries,
+                    idx0,
+                    wall_range_start.wrapping_add(wall_range_len),
+                )
+            };
+            let cur_start = begin.wrapping_add((idx0 as u32).wrapping_mul(40));
+            let cur_end = begin.wrapping_add((idx1 as u32).wrapping_mul(40));
+            c.wall_begin = begin;
+            c.wall_end = end;
+            c.wall_cur_start = cur_start;
+            c.wall_cur_end = cur_end;
+
+            if cur_start != cur_end {
+                if tex_u_max <= 0 || tex_v_max <= 0 {
+                    return fb(7);
+                }
+                merge_range(&mut wall_entries_range, cur_start, cur_end - cur_start);
+                let span_f = f64::from(c.span_h);
+                let mut cur = cur_start;
+                while cur < cur_end {
+                    let t_f32 = unsafe { read_f32_bits(base, cur + 0x10) };
+                    let prod = span_f * f64::from(t_f32);
+                    if !prod.is_finite() || prod <= -2_147_483_648.0 || prod >= 2_147_483_648.0 {
+                        return fb(8);
+                    }
+                    let dy_e = (prod as i64) as i32;
+                    let entry_y = dy_e.wrapping_add(c.y_unclipped);
+                    let entry_x = (unsafe { read_u32_le(base, cur + 0x0c) } as i32).wrapping_add(c.x);
+                    let mut entry_h = unsafe { read_u32_le(base, cur + 0x08) } as i32;
+                    if dec_wall_h != 0 {
+                        entry_h = entry_h.wrapping_sub(1);
+                        if entry_h == 0 {
+                            entry_h = 1;
+                        }
+                    }
+                    let mut u_idx = (c.u_val.wrapping_add(c.u_step.wrapping_mul(dy_e)) >> 8)
+                        .wrapping_add(unsafe { read_u32_le(base, cur + 0x14) } as i32);
+                    if u_idx < 0 {
+                        u_idx = 0;
+                    } else if u_idx >= tex_u_max {
+                        u_idx = tex_u_max - 1;
+                    }
+                    let mut v_idx = c.v_val.wrapping_add(c.v_step.wrapping_mul(dy_e)) >> 8;
+                    if v_idx < 0 {
+                        v_idx = 0;
+                    } else if v_idx >= tex_v_max {
+                        v_idx = tex_v_max - 1;
+                    }
+                    let rp_addr = tex_rows_0.wrapping_add((v_idx as u32).wrapping_mul(4));
+                    if !within(rp_addr, 4, mem_len) {
+                        return fb(9);
+                    }
+                    merge_range(&mut wall_tex_read_range, rp_addr, 4);
+                    let row = unsafe { read_u32_le(base, rp_addr) };
+                    let px_addr = row.wrapping_add((u_idx as u32).wrapping_shl(4));
+                    if !within(px_addr, 2, mem_len) {
+                        return fb(9);
+                    }
+                    merge_range(&mut wall_tex_read_range, px_addr, 2);
+
+                    if !use_alt {
+                        let col_draw = if clipped {
+                            let y_top = entry_y.wrapping_sub(entry_h).wrapping_add(1);
+                            if entry_x < 0
+                                || entry_x >= clip_x_max
+                                || entry_y < clip_y_min
+                                || y_top >= clip_y_max
+                            {
+                                None
+                            } else {
+                                let y0 = y_top.max(clip_y_min);
+                                let y1 = entry_y.min(clip_y_max - 1);
+                                if y1 < y0 {
+                                    None
+                                } else {
+                                    Some((y1, (y1 - y0 + 1) as u32))
+                                }
+                            }
+                        } else if entry_h > 0 {
+                            Some((entry_y, entry_h as u32))
+                        } else {
+                            None
+                        };
+                        if let Some((y_start, cnt)) = col_draw {
+                            let c_hi = color_base
+                                .wrapping_add((y_start as u32).wrapping_mul(color_pitch as u32))
+                                .wrapping_add((entry_x as u32).wrapping_shl(1));
+                            let z_hi = z_base
+                                .wrapping_add((y_start as u32).wrapping_mul(z_pitch as u32))
+                                .wrapping_add((entry_x as u32).wrapping_shl(1));
+                            let Some(neg_cp) = color_pitch.checked_neg() else {
+                                return fb(10);
+                            };
+                            let Some(neg_zp) = z_pitch.checked_neg() else {
+                                return fb(10);
+                            };
+                            let Some((wc_lo, wc_len)) = plane_bounds(c_hi, neg_cp, 2, cnt, mem_len) else {
+                                return fb(10);
+                            };
+                            let Some((wz_lo, wz_len)) = plane_bounds(z_hi, neg_zp, 2, cnt, mem_len) else {
+                                return fb(10);
+                            };
+                            merge_range(&mut dc_range, wc_lo, wc_len);
+                            merge_range(&mut dz_range, wz_lo, wz_len);
+                        }
+                    }
+                    cur += 40;
+                }
+            }
+        }
+    }
+
+    // Validate & cache floor texture row pointers ONCE for the entire tile (zero per-pixel checks!).
+    let mut tex_row_cache = [0u32; 256];
+    let mut floor_tex_rows_range: ByteRange = None;
+    let mut floor_tex_data_range: ByteRange = None;
+    if any_floor_pixels {
+        if ui_min < 0 || vi_min < 0 || vi_max >= 256 {
+            return fb(11);
+        }
+        let rows_start = tex_rows.wrapping_add((vi_min as u32) * 4);
+        let rows_len = ((vi_max - vi_min + 1) as u32) * 4;
+        if !within(rows_start, rows_len, mem_len) {
+            return fb(12);
+        }
+        merge_range(&mut floor_tex_rows_range, rows_start, rows_len);
+
+        let u_start_off = (ui_min as u32).checked_mul(16);
+        let u_end_off = (ui_max as u32).checked_add(1).and_then(|v| v.checked_mul(16));
+        let (Some(u_lo_b), Some(u_hi_b)) = (u_start_off, u_end_off) else {
+            return fb(12);
+        };
+        let u_span_b = u_hi_b - u_lo_b;
+        for vi in vi_min..=vi_max {
+            let row = unsafe { read_u32_le(base, tex_rows.wrapping_add((vi as u32) * 4)) };
+            let r_addr = row.wrapping_add(u_lo_b);
+            if !within(r_addr, u_span_b, mem_len) {
+                return fb(13);
+            }
+            tex_row_cache[vi as usize] = row;
+            merge_range(&mut floor_tex_data_range, r_addr, u_span_b);
+        }
+    }
+
+    // Verify non-aliasing between framebuffer/wall/this writes and all read-only inputs.
+    if !range_disjoint_fixed(dc_range, this, 0x380)
+        || !range_disjoint_fixed(dz_range, this, 0x380)
+        || !range_disjoint_fixed(dc_range, heights_ptr, 4)
+        || !range_disjoint_fixed(dz_range, heights_ptr, 4)
+        || !range_disjoint_fixed(dc_range, G_COLOR_PITCH, 0x20)
+        || !range_disjoint_fixed(dz_range, G_COLOR_PITCH, 0x20)
+        || !ranges_disjoint(dc_range, dz_range)
+        || !ranges_disjoint(dc_range, floor_tex_rows_range)
+        || !ranges_disjoint(dz_range, floor_tex_rows_range)
+        || !ranges_disjoint(dc_range, floor_tex_data_range)
+        || !ranges_disjoint(dz_range, floor_tex_data_range)
+        || !ranges_disjoint(dc_range, wall_entries_range)
+        || !ranges_disjoint(dz_range, wall_entries_range)
+        || !ranges_disjoint(dc_range, wall_tex_read_range)
+        || !ranges_disjoint(dz_range, wall_tex_read_range)
+        || !range_disjoint_fixed(wall_entries_range, this, 0x380)
+        || !range_disjoint_fixed(wall_entries_range, G_COLOR_PITCH, 0x20)
+        || !ranges_disjoint(wall_entries_range, floor_tex_rows_range)
+        || !ranges_disjoint(wall_entries_range, floor_tex_data_range)
+        || !ranges_disjoint(wall_entries_range, wall_tex_read_range)
+        || ((has_walls || clipped)
+            && (!range_disjoint_fixed(floor_tex_rows_range, this, 0x380)
+                || !range_disjoint_fixed(floor_tex_data_range, this, 0x380)
+                || !range_disjoint_fixed(wall_tex_read_range, this, 0x380)
+                || !disjoint(this, 0x380, G_COLOR_PITCH, 0x20)))
+    {
+        return fb(14);
+    }
+
+    // Ensure no column's Pass 2 wall-entry writes can mutate another column's wall-entry array.
+    if has_walls {
+        for (i, ci) in cols[..num_cols].iter().enumerate() {
+            if ci.wall_cur_start >= ci.wall_cur_end {
+                continue;
+            }
+            let len_i = ci.wall_cur_end - ci.wall_cur_start;
+            for (j, cj) in cols[..num_cols].iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if cj.wall_begin < cj.wall_end
+                    && !disjoint(ci.wall_cur_start, len_i, cj.wall_begin, cj.wall_end - cj.wall_begin)
+                {
+                    return fb(14);
+                }
+            }
+        }
+    }
+
+    // Single-pass validated tile execution (exact column order: IsoUvSpan -> IsoFloorSpan -> IsoWallCols).
+    let z_wall_bytes = z_wall_u16.to_le_bytes();
+    let cp_u = color_pitch as u32;
+    let zp_u = z_pitch as u32;
+    unsafe {
+        for c in &cols[..num_cols] {
+            let list_ptr = this.wrapping_add(0xe0 + u32::from(c.col_idx) * 20);
+
+            // 1. IsoUvSpan (`0x49d914`): updates `list[+0x0c/+0x10]` and wall entry structs.
+            if has_walls {
+                if c.span_h > 0 {
+                    write_u32_le(base, list_ptr + 0x0c, c.wall_cur_start);
+                    write_u32_le(base, list_ptr + 0x10, c.wall_cur_end);
+                    if c.wall_cur_start != c.wall_cur_end {
+                        let span_f = f64::from(c.span_h);
+                        let mut cur = c.wall_cur_start;
+                        while cur < c.wall_cur_end {
+                            let entry_x = (read_u32_le(base, cur + 0x0c) as i32).wrapping_add(c.x);
+                            write_u32_le(base, cur + 0x1c, entry_x as u32);
+                            let t_f32 = read_f32_bits(base, cur + 0x10);
+                            let dy_e = ((span_f * f64::from(t_f32)) as i64) as i32;
+                            write_u32_le(base, cur + 0x18, dy_e.wrapping_add(c.y_unclipped) as u32);
+                            let mut entry_h = read_u32_le(base, cur + 0x08) as i32;
+                            if dec_wall_h != 0 {
+                                entry_h = entry_h.wrapping_sub(1);
+                                if entry_h == 0 {
+                                    entry_h = 1;
+                                }
+                            }
+                            write_u32_le(base, cur + 0x24, entry_h as u32);
+                            let mut u_idx = (c.u_val.wrapping_add(c.u_step.wrapping_mul(dy_e)) >> 8)
+                                .wrapping_add(read_u32_le(base, cur + 0x14) as i32);
+                            if u_idx < 0 {
+                                u_idx = 0;
+                            } else if u_idx >= tex_u_max {
+                                u_idx = tex_u_max - 1;
+                            }
+                            let mut v_idx = c.v_val.wrapping_add(c.v_step.wrapping_mul(dy_e)) >> 8;
+                            if v_idx < 0 {
+                                v_idx = 0;
+                            } else if v_idx >= tex_v_max {
+                                v_idx = tex_v_max - 1;
+                            }
+                            let row = read_u32_le(base, tex_rows_0.wrapping_add((v_idx as u32) << 2));
+                            let px = read_u16_le(base, row.wrapping_add((u_idx as u32) << 4));
+                            write_u16_le(base, cur + 0x20, px);
+                            cur += 40;
+                        }
+                    }
+                } else {
+                    let end_p = read_u32_le(base, list_ptr + 0x04);
+                    write_u32_le(base, list_ptr + 0x0c, end_p);
+                    write_u32_le(base, list_ptr + 0x10, end_p);
+                }
+            } else if clipped {
+                // In `0x49dc44`, `0x49d914` is still called when `[this+0x370] == 0` and resets cur_start/end.
+                let end_p = read_u32_le(base, list_ptr + 0x04);
+                write_u32_le(base, list_ptr + 0x0c, end_p);
+                write_u32_le(base, list_ptr + 0x10, end_p);
+            }
+
+            // 2. IsoFloorSpan (`0x49db98`): single-pass 4-pixel RGB565 + 8-byte Z fill.
+            if c.h_draw > 0 {
+                let mut u_cur = c.u_draw;
+                let mut v_cur = c.v_draw;
+                let u_step = c.u_step;
+                let v_step = c.v_step;
+                let mut parity = c.y_draw.wrapping_add(c.h_draw) & 1;
+                let mut dc = color_base
+                    .wrapping_add((c.y_draw.wrapping_mul(color_pitch)) as u32)
+                    .wrapping_add((c.x.wrapping_mul(2)) as u32);
+                let mut dz = z_base
+                    .wrapping_add((c.y_draw.wrapping_mul(z_pitch)) as u32)
+                    .wrapping_add((c.x.wrapping_mul(2)) as u32);
+
+                for _ in 0..(c.h_draw as u32) {
+                    let ui = u_cur >> 8;
+                    let vi = v_cur >> 8;
+                    u_cur = u_cur.wrapping_add(u_step);
+                    v_cur = v_cur.wrapping_add(v_step);
+                    let row = *tex_row_cache.get_unchecked(vi as usize);
+                    let tex_addr = row.wrapping_add(((parity + ui * 2) as u32) << 3);
+                    std::ptr::copy_nonoverlapping(
+                        base.add(tex_addr as usize),
+                        base.add(dc as usize),
+                        8,
+                    );
+                    write_u32_le(base, dz, z0);
+                    write_u32_le(base, dz.wrapping_add(4), z1);
+                    parity ^= 1;
+                    dc = dc.wrapping_add(cp_u);
+                    dz = dz.wrapping_add(zp_u);
+                }
+            }
+
+            // 3. IsoWallCols (`0x49da72`): vertical wall color + Z columns drawn over floor.
+            if has_walls && !use_alt && c.span_h > 0 && c.wall_cur_start != c.wall_cur_end {
+                let mut cur = c.wall_cur_start;
+                while cur < c.wall_cur_end {
+                    let y_bot = read_u32_le(base, cur + 0x18) as i32;
+                    let x = read_u32_le(base, cur + 0x1c) as i32;
+                    let color = (read_u16_le(base, cur + 0x20) as u16).to_le_bytes();
+                    let h = read_u32_le(base, cur + 0x24) as i32;
+                    let (y_start, mut count) = if clipped {
+                        let y_top = y_bot.wrapping_sub(h).wrapping_add(1);
+                        if x < 0 || x >= clip_x_max || y_bot < clip_y_min || y_top >= clip_y_max {
+                            cur += 40;
+                            continue;
+                        }
+                        let y0 = y_top.max(clip_y_min);
+                        let y1 = y_bot.min(clip_y_max - 1);
+                        if y1 < y0 {
+                            cur += 40;
+                            continue;
+                        }
+                        (y1, (y1 - y0 + 1) as u32)
+                    } else {
+                        if h <= 0 {
+                            cur += 40;
+                            continue;
+                        }
+                        (y_bot, h as u32)
+                    };
+                    let mut c_addr = color_base
+                        .wrapping_add((y_start as u32).wrapping_mul(cp_u))
+                        .wrapping_add((x as u32) << 1);
+                    let mut z_addr = z_base
+                        .wrapping_add((y_start as u32).wrapping_mul(zp_u))
+                        .wrapping_add((x as u32) << 1);
+                    while count > 0 {
+                        let cp = base.add(c_addr as usize);
+                        *cp = color[0];
+                        *cp.add(1) = color[1];
+                        let zp = base.add(z_addr as usize);
+                        *zp = z_wall_bytes[0];
+                        *zp.add(1) = z_wall_bytes[1];
+                        count -= 1;
+                        if count > 0 {
+                            c_addr = c_addr.wrapping_sub(cp_u);
+                            z_addr = z_addr.wrapping_sub(zp_u);
+                        }
+                    }
+                    cur += 40;
+                }
+            }
+        }
+    }
+
+    if clipped {
+        FLOOR_CLIP_OK.fetch_add(1, Ordering::Relaxed);
+    } else {
+        FLOOR_UNCLIP_OK.fetch_add(1, Ordering::Relaxed);
+    }
+    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
+    set_reg(&regs, caller, ESP, esp.wrapping_add(0x14));
+    1
+}
+
+/// Pure inner worker for `op = 45` (`0x49a47f -> 0x49a58b`).
+/// Returns `false` with zero mutation if bounds or float-constant magnitude guards fail.
+#[inline]
+unsafe fn alpha_blend_lut_init_inner(base: *mut u8, mem_len: usize) -> bool {
+    const C_HALF_VA: u32 = 0x666578;
+    const C_INV512_VA: u32 = 0x6682d4;
+    const C_INV255_VA: u32 = 0x6682d8;
+    const INIT_FLAG_VA: u32 = 0x6ede64;
+
+    if !within(C_HALF_VA, 4, mem_len)
+        || !within(C_INV512_VA, 8, mem_len)
+        || !within(BLEND, 32768, mem_len)
+        || !within(INIT_FLAG_VA, 1, mem_len)
+    {
+        return false;
+    }
+
+    let c_half = f64::from(read_f32_bits(base, C_HALF_VA));
+    let c_inv512 = f64::from(read_f32_bits(base, C_INV512_VA));
+    let c_inv255 = f64::from(read_f32_bits(base, C_INV255_VA));
+    // Bound constant magnitudes so every intermediate `(v as i64)` stays strictly inside
+    // `[-2^50, +2^50]` and matches x86 `_ftol` (`0x63604c`) without i64 saturation divergence.
+    if !c_half.is_finite()
+        || !c_inv512.is_finite()
+        || !c_inv255.is_finite()
+        || c_half.abs() > 1e6
+        || c_inv512.abs() > 1e6
+        || c_inv255.abs() > 1e6
+    {
+        return false;
+    }
+
+    let mut av_scaled = [0.0f64; 256];
+    for (i, slot) in av_scaled.iter_mut().enumerate() {
+        *slot = (i as f64) * c_inv255;
+    }
+
+    *base.add(INIT_FLAG_VA as usize) = 1;
+    let out_ptr = base.add(BLEND as usize);
+    for d in 0usize..32 {
+        let d8 = d << 3;
+        for s in 0usize..32 {
+            let s8 = s << 3;
+            for a in 0usize..32 {
+                let a8 = a << 3;
+                let mut sum = 0.0f64;
+                for di in 0usize..8 {
+                    let dv = (d8 + di) as i32;
+                    let f_dv = f64::from(dv);
+                    for si in 0usize..8 {
+                        let sv = (s8 + si) as i32;
+                        let f_diff = f64::from(sv - dv);
+                        for ai in 0usize..8 {
+                            let v = av_scaled[a8 + ai] * f_diff + f_dv + c_half;
+                            let iv = ((v as i64) as u8) as i32;
+                            sum += f64::from(iv);
+                        }
+                    }
+                }
+                let out_i = ((sum * c_inv512 + c_half) as i64) as i32;
+                let idx = ((a * 32 + s) << 5) + d;
+                *out_ptr.add(idx) = (out_i >> 3) as u8;
+            }
+        }
+    }
+    true
+}
+
+/// `op = 45`: Mid-function block-jump `0x49a47f -> 0x49a58b` inside `0x49a42a`.
+/// One-time cold-boot initializer for the `32×32×32` (`32,768`-byte) RGB565 alpha-blend LUT at
+/// `0x6e5e5c` (`g_alphaBlendLut`) and init flag `[0x6ede64] = 1`.
+/// Eliminates `16,777,216` inner x87+`_ftol` iterations (`~13s` / `4.76%` of cold-boot profile).
+fn alpha_blend_lut_init<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+    let mem = caller.data().k_memory();
+    let data = mem.data_mut(caller.as_context_mut());
+    let mem_len = data.len();
+    let ok = unsafe { alpha_blend_lut_init_inner(data.as_mut_ptr(), mem_len) };
+    if !ok {
+        BLEND_LUT_FB.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    }
+    BLEND_LUT_OK.fetch_add(1, Ordering::Relaxed);
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7382,5 +9820,184 @@ mod tests {
         record_spr2_caller_va_in(&slots_va, &slots_cnt, &overflow, 0x004c_a790);
         assert_eq!(overflow.load(Ordering::Relaxed), 2);
         assert_eq!(slots_cnt[0].load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn e2_2_neon_spans_match_scalar_over_skip_mixed_and_tail_blocks() {
+        // Exercises >= 48 pixels (16-px all-0xff NEON skip + 16-px mixed + 16-px skip + 5-px tail).
+        const COUNT: usize = 53;
+        let mut mem = vec![0u8; 0x700000];
+        let lut_addr = 0x668440usize;
+        for m in 0..255usize {
+            mem[lut_addr + m] = (m & 7) as u8;
+        }
+        mem[lut_addr + 255] = 0xff;
+
+        // Test iso_z_mask_span_unchecked
+        let mask_base = 0x10000u32;
+        let dst_z = 0x11000u32;
+        let src_z = 0x12000u32;
+        let dst_c = 0x13000u32;
+        let src_c = 0x14000u32;
+        for i in 0..COUNT {
+            mem[mask_base as usize + i] = 0xff;
+            let dz: u16 = 200;
+            let sz: u16 = if i % 2 == 0 { 100 } else { 300 };
+            let dc: u16 = 0x1111;
+            let sc: u16 = (0x2000 + i) as u16;
+            mem[dst_z as usize + i * 2..dst_z as usize + i * 2 + 2].copy_from_slice(&dz.to_le_bytes());
+            mem[src_z as usize + i * 2..src_z as usize + i * 2 + 2].copy_from_slice(&sz.to_le_bytes());
+            mem[dst_c as usize + i * 2..dst_c as usize + i * 2 + 2].copy_from_slice(&dc.to_le_bytes());
+            mem[src_c as usize + i * 2..src_c as usize + i * 2 + 2].copy_from_slice(&sc.to_le_bytes());
+        }
+        // Block 0 (0..16): all 0xff (NEON skip)
+        // Block 1 (16..32): mixed active pixels (both z_pass and z_reject)
+        // Block 2 (32..48): all 0xff (NEON skip)
+        // Tail (48..53): active pixels
+        for &idx in &[16usize, 19, 24, 31, 48, 50, 52] {
+            mem[mask_base as usize + idx] = 0x00;
+        }
+        unsafe {
+            iso_z_mask_span_unchecked(
+                mem.as_mut_ptr(),
+                mask_base,
+                dst_z,
+                src_z,
+                dst_c,
+                src_c,
+                COUNT as u32,
+                10,
+            );
+        }
+        for i in 0..COUNT {
+            assert_eq!(mem[mask_base as usize + i], 0xff, "mask[{i}] not cleared to 0xff");
+            let dz = u16::from_le_bytes(mem[dst_z as usize + i * 2..dst_z as usize + i * 2 + 2].try_into().unwrap());
+            let dc = u16::from_le_bytes(mem[dst_c as usize + i * 2..dst_c as usize + i * 2 + 2].try_into().unwrap());
+            let active = [16usize, 19, 24, 31, 48, 50, 52].contains(&i);
+            if active && i % 2 == 0 {
+                assert_eq!(dz, 110, "z_pass dst_z[{i}]");
+                assert_eq!(dc, (0x2000 + i) as u16, "z_pass dst_c[{i}]");
+            } else {
+                assert_eq!(dz, 200, "unchanged dst_z[{i}]");
+                assert_eq!(dc, 0x1111, "unchanged dst_c[{i}]");
+            }
+        }
+
+        // Test iso_masked_span_unchecked
+        let m_row = 0x20000u32;
+        let s_row = 0x21000u32;
+        let pal = 0x22000u32;
+        let dz_row = 0x23000u32;
+        let dc_row = 0x24000u32;
+        let z_tbl = 0x25000u32;
+        for i in 0..256u16 {
+            let p: u16 = i.wrapping_mul(0x0103) ^ 0x5a5a;
+            mem[pal as usize + (i as usize) * 2..pal as usize + (i as usize) * 2 + 2]
+                .copy_from_slice(&p.to_le_bytes());
+        }
+        let z_ptrs = [
+            z_tbl,
+            z_tbl + 0x200,
+            z_tbl + 0x400,
+            z_tbl + 0x600,
+            z_tbl + 0x800,
+            z_tbl + 0xa00,
+            z_tbl + 0xc00,
+            z_tbl + 0xe00,
+        ];
+        let z_offs = [50, 40, 0, 0, 25, 50, 25, 50];
+        let start_x = 3u32;
+        for x in 0..(start_x as usize + COUNT) {
+            mem[m_row as usize + x] = 0xff;
+            mem[s_row as usize + x] = (x & 0xff) as u8;
+            mem[dz_row as usize + x * 2..dz_row as usize + x * 2 + 2]
+                .copy_from_slice(&150u16.to_le_bytes());
+            mem[dc_row as usize + x * 2..dc_row as usize + x * 2 + 2]
+                .copy_from_slice(&0x3333u16.to_le_bytes());
+            for (k, &zp) in z_ptrs.iter().enumerate() {
+                let zv = ((k * 10 + (x & 7) * 5) as u16).to_le_bytes();
+                mem[zp as usize + x * 2..zp as usize + x * 2 + 2].copy_from_slice(&zv);
+            }
+        }
+        for &(rel, mval) in &[
+            (16usize, 0u8),
+            (17, 1),
+            (18, 2),
+            (19, 3),
+            (20, 4),
+            (21, 5),
+            (22, 6),
+            (23, 7),
+            (49, 2),
+            (52, 5),
+        ] {
+            mem[m_row as usize + start_x as usize + rel] = mval;
+        }
+        unsafe {
+            iso_masked_span_unchecked(
+                mem.as_mut_ptr(),
+                m_row,
+                s_row,
+                pal,
+                dz_row,
+                dc_row,
+                start_x,
+                COUNT as u32,
+                60,
+                &z_ptrs,
+                &z_offs,
+            );
+        }
+        for rel in 0..COUNT {
+            let x = start_x as usize + rel;
+            assert_eq!(mem[m_row as usize + x], 0xff, "masked m[{rel}] not cleared");
+            let dz = u16::from_le_bytes(mem[dz_row as usize + x * 2..dz_row as usize + x * 2 + 2].try_into().unwrap());
+            let dc = u16::from_le_bytes(mem[dc_row as usize + x * 2..dc_row as usize + x * 2 + 2].try_into().unwrap());
+            let expected_m = match rel {
+                16 => Some(0usize),
+                17 => Some(1),
+                18 => Some(2),
+                19 => Some(3),
+                20 => Some(4),
+                21 => Some(5),
+                22 => Some(6),
+                23 => Some(7),
+                49 => Some(2),
+                52 => Some(5),
+                _ => None,
+            };
+            if let Some(k) = expected_m {
+                let zv = (k * 10 + (x & 7) * 5) as i32 + z_offs[k] + 60;
+                if zv <= 151 {
+                    let expected_c = ((x as u16) & 0xff).wrapping_mul(0x0103) ^ 0x5a5a;
+                    assert_eq!(dz, zv as u16, "masked dz[{rel}] k={k}");
+                    assert_eq!(dc, expected_c, "masked dc[{rel}] k={k}");
+                } else {
+                    assert_eq!(dz, 150, "masked reject dz[{rel}] k={k}");
+                    assert_eq!(dc, 0x3333, "masked reject dc[{rel}] k={k}");
+                }
+            } else {
+                assert_eq!(dz, 150, "masked untouched dz[{rel}]");
+                assert_eq!(dc, 0x3333, "masked untouched dc[{rel}]");
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_blend_lut_init_rejects_overflow_constants_with_zero_mutation() {
+        let mut mem = vec![0u8; 0x6f0000];
+        put_f32(&mut mem, 0x666578, 0.5);
+        put_f32(&mut mem, 0x6682d4, 1.0 / 512.0);
+        put_f32(&mut mem, 0x6682d8, 1.0e30);
+        mem[0x6ede64] = 0;
+        mem[0x6e5e5c..0x6e5e5c + 32768].fill(0xab);
+
+        let ok = unsafe { alpha_blend_lut_init_inner(mem.as_mut_ptr(), mem.len()) };
+        assert!(!ok, "huge finite constant must fall back rather than saturate i64");
+        assert_eq!(mem[0x6ede64], 0, "fallback must not mutate init flag");
+        assert!(
+            mem[0x6e5e5c..0x6e5e5c + 32768].iter().all(|&b| b == 0xab),
+            "fallback must not mutate LUT"
+        );
     }
 }

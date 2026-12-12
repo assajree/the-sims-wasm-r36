@@ -518,7 +518,9 @@ menu_settings() {
                 ;;
             FPSCAP)
                 if run_menu "FPS Cap" "\nSelect target FPS cap (auto-bypassed during loading):" "$SIMS_FPS_CAP" \
-                    "20" "20 FPS (Max battery saving / lowest heat)" \
+                    "10" "10 FPS (Extreme battery saving / ultra-low heat)" \
+                    "15" "15 FPS (High battery saving / very low heat)" \
+                    "20" "20 FPS (Low power / cooler handheld)" \
                     "30" "30 FPS (Recommended: steady pacing & battery)" \
                     "60" "60 FPS (Full speed / 60 Hz VSync)"; then
                     SIMS_FPS_CAP="$PICK"

@@ -191,7 +191,7 @@ struct Args {
     #[arg(long, default_value = "1")]
     pan_invert: String,
 
-    /// Target FPS cap (`20`, `30`, or `60`; default `30`).
+    /// Target FPS cap (`10`, `15`, `20`, `30`, or `60`; default `30`).
     #[arg(long, default_value_t = 30)]
     fps_cap: u32,
 
@@ -224,7 +224,9 @@ impl FpsCapMode {
 
 fn normalize_fps_cap(raw: u32) -> u32 {
     match raw {
-        20 | 30 | 60 => raw,
+        10 | 15 | 20 | 30 | 60 => raw,
+        v if v < 13 => 10,
+        v if v < 18 => 15,
         v if v < 25 => 20,
         v if v < 45 => 30,
         _ => 60,
@@ -4402,6 +4404,917 @@ mod promote_native_exec_tests {
             "0x4b12d3 pan_lod=0 must leave HOST_FLAGS_ADDR+8 at 0"
         );
     }
+
+    /// M3.15 E2.2 (`0x4c4aee` op=41, `0x49ee29` op=42) + E2.3 (`0x49d3f7` op=43, `0x49dc44` op=44)
+    /// + Cold-boot LUT init (`0x49a42a` op=45) bit-exact differential test against real `Sims.exe`.
+    ///
+    /// Verifies:
+    /// 1. Exact memory + register parity vs `native_mode = false` across all branches & edge cases.
+    /// 2. Zero inner FFI calls (`op=12, 14, 15, 20, 25, 32`) when whole-function kernels hit.
+    /// 3. Zero-mutation guest fallback when vtable/bounds guards reject.
+    #[test]
+    fn e2_2_e2_3_and_lut_init_bit_exact_differential() {
+        use crate::kernels::{
+            d1_ok_count, dispatch_phase_d_kernel_for_test, e2_fb_count, KernelStore,
+        };
+        use crate::linker::{resolve_register_globals, REGISTER_NAMES, TRAMPOLINE_CAPACITY};
+        use std::path::Path;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use wasmtime::{
+            AsContextMut, Caller, Engine, Func, Global, GlobalType, Linker, Memory, MemoryType,
+            Module, Mutability, Ref, RefType, Store, Table, TableType, Val, ValType,
+        };
+
+        let exe_path = ["/gamedata/Sims.exe", "/mnt/d/Game/The Sims/Sims.exe"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file());
+        let Some(exe_path) = exe_path else {
+            eprintln!("[skip] Sims.exe not mounted; skipping real-binary E2.2/E2.3/LUT differential test");
+            return;
+        };
+        let exe = std::fs::read(exe_path).expect("read Sims.exe");
+        let text_slice = &exe[0x1000..0x265000];
+        let rdata_slice = &exe[0x266000..0x2c0000];
+        let data_slice = &exe[0x2c0000..0x2df000];
+
+        let roots: &[u32] = &[
+            0x4c4aee, // E2.2a op=41 IsoZMaskDrawWhole
+            0x49ee29, // E2.2b op=42 IsoMaskedDrawWhole
+            0x49d3f7, // E2.3a op=43 IsoFloorTileUnclipped
+            0x49dc44, // E2.3b op=44 IsoFloorTileClipped
+            0x49a42a, // Audit op=45 AlphaBlendLutInit (0x49a47f -> 0x49a58b)
+            // Vtable 0x668958 targets (needed for plain_mod & fallback paths):
+            0x4ba7cf, // Spr2DecodePalRow
+            0x4ba5c5, // Spr2DecodeRow
+            0x4ba71b, // Spr2RowSkip
+            // Indirect function pointer target inside 0x49d3f7 / 0x49dc44:
+            0x49db98, // IsoFloorSpan
+        ];
+
+        let (plain_wasm, pf, pt, ptr, _) = sims_compiler::compile_test_module_with_mode(
+            &[(0x401000, text_slice)],
+            0x4c4aee,
+            roots,
+            &[],
+            None,
+            false,
+        )
+        .expect("compile E2.2/E2.3 plain module");
+        let (opt_wasm, of, ot, otr, _) = sims_compiler::compile_test_module_with_mode(
+            &[(0x401000, text_slice)],
+            0x4c4aee,
+            roots,
+            &[],
+            None,
+            true,
+        )
+        .expect("compile E2.2/E2.3 native_mode module");
+        assert_eq!(pf, of);
+
+        let engine = Engine::default();
+        let plain_mod = Module::new(&engine, &plain_wasm).expect("plain Module::new");
+        let opt_mod = Module::new(&engine, &opt_wasm).expect("opt Module::new");
+
+        struct E2Store {
+            memory: Option<Memory>,
+            regs: Option<[Global; 16]>,
+        }
+        impl KernelStore for E2Store {
+            fn k_regs(&self) -> [Global; 16] {
+                self.regs.unwrap()
+            }
+            fn k_memory(&self) -> Memory {
+                self.memory.unwrap()
+            }
+        }
+
+        const TEB_ADDR: u32 = 0x0002_0000;
+        const STACK_TOP: u32 = 0x0004_0000;
+        const WORK_BASE: u32 = 0x0008_0000;
+        const WORK_LEN: usize = 0x0004_0000; // 256 KiB working region
+        const FAKE_RET: u32 = 0x1122_3344;
+
+        let put32 = |mem: &mut [u8], addr: u32, v: u32| {
+            mem[addr as usize..addr as usize + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let put16 = |mem: &mut [u8], addr: u32, v: u16| {
+            mem[addr as usize..addr as usize + 2].copy_from_slice(&v.to_le_bytes());
+        };
+
+        struct RunOut {
+            esp: u32,
+            actual_ret: u32,
+            callee_saved: [u32; 4], // ebx, ebp, esi, edi
+            fp_top: u32,
+            inner_ffi_calls: u64,
+            work_mem: Vec<u8>,
+            extra_mem: Vec<u8>,
+        }
+
+        let run_case = |native: bool,
+                        fn_va: u32,
+                        ecx_init: u32,
+                        stack_args: &[u32],
+                        extra_snap: Option<(u32, usize)>,
+                        setup_mem: &dyn Fn(&mut [u8])|
+         -> RunOut {
+            let (module, func_addrs, table_addr, tramp_base) = if native {
+                (&opt_mod, &of, ot, otr)
+            } else {
+                (&plain_mod, &pf, pt, ptr)
+            };
+
+            let mut store = Store::new(
+                &engine,
+                E2Store {
+                    memory: None,
+                    regs: None,
+                },
+            );
+            let memory =
+                Memory::new(&mut store, MemoryType::new(256, Some(65536)).unwrap()).unwrap();
+            let table = Table::new(
+                &mut store,
+                TableType::new(RefType::FUNCREF, tramp_base + TRAMPOLINE_CAPACITY, None).unwrap(),
+                Ref::Func(None),
+            )
+            .unwrap();
+
+            memory.write(&mut store, 0x666000, rdata_slice).unwrap();
+            memory.write(&mut store, 0x6c0000, data_slice).unwrap();
+            for (i, &va) in func_addrs.iter().enumerate() {
+                memory
+                    .write(
+                        &mut store,
+                        (table_addr + (i as u32) * 4) as usize,
+                        &va.to_le_bytes(),
+                    )
+                    .unwrap();
+            }
+            {
+                let data = memory.data_mut(&mut store);
+                // Initialize global mask scratch buffers to 0xff as Sims.exe does.
+                data[0x6c76a8..0x6c76a8 + 0x400].fill(0xff);
+                data[0x6c6664..0x6c6664 + 0x400].fill(0xff);
+                setup_mem(data);
+            }
+
+            let sp = STACK_TOP - ((stack_args.len() as u32 + 1) * 4);
+            memory
+                .write(&mut store, sp as usize, &FAKE_RET.to_le_bytes())
+                .unwrap();
+            for (i, &arg) in stack_args.iter().enumerate() {
+                memory
+                    .write(
+                        &mut store,
+                        (sp + 4 + (i as u32) * 4) as usize,
+                        &arg.to_le_bytes(),
+                    )
+                    .unwrap();
+            }
+
+            let mut init_vals = [0i32; 16];
+            init_vals[1] = ecx_init as i32; // ECX
+            init_vals[3] = 0x1357_9bdfu32 as i32; // EBX sentinel
+            init_vals[4] = sp as i32; // ESP
+            init_vals[5] = 0x2468_ace0u32 as i32; // EBP sentinel
+            init_vals[6] = 0x3579_bdf1u32 as i32; // ESI sentinel
+            init_vals[7] = 0x468a_ce02u32 as i32; // EDI sentinel
+            init_vals[9] = 7; // fp_top
+            init_vals[14] = -1; // ACTUAL_RETURN
+            init_vals[15] = TEB_ADDR as i32;
+
+            let mut imported_vec = Vec::with_capacity(16);
+            for &v in &init_vals {
+                imported_vec.push(
+                    Global::new(
+                        &mut store,
+                        GlobalType::new(ValType::I32, Mutability::Var),
+                        Val::I32(v),
+                    )
+                    .unwrap(),
+                );
+            }
+            let imported_regs: [Global; 16] = imported_vec.try_into().unwrap();
+            store.data_mut().memory = Some(memory);
+
+            let inner_ffi = Arc::new(AtomicU64::new(0));
+            let inner_ffi_cb = inner_ffi.clone();
+
+            let mut linker = Linker::new(&engine);
+            linker.define(&store, "env", "memory", memory).unwrap();
+            linker.define(&store, "env", "table", table).unwrap();
+            for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+                linker
+                    .define(&store, "env", name, imported_regs[i])
+                    .unwrap();
+            }
+            let dispatch_fn = Func::wrap(&mut store, |_slot: i32| {});
+            let trace_fn = Func::wrap(&mut store, |_va: i32| {});
+            let nk_fn = Func::wrap(
+                &mut store,
+                move |mut caller: Caller<'_, E2Store>, op: i32, _a0: i32, _a1: i32, _a2: i32| -> i32 {
+                    if matches!(op, 12 | 14 | 15 | 20 | 25 | 32) {
+                        inner_ffi_cb.fetch_add(1, Ordering::Relaxed);
+                        // In fallback paths (custom vtable), return 0 so guest Wasm executes natively.
+                        return 0;
+                    }
+                    dispatch_phase_d_kernel_for_test(&mut caller, op)
+                },
+            );
+            linker.define(&store, "env", "dispatch", dispatch_fn).unwrap();
+            linker.define(&store, "env", "blockTrace", trace_fn).unwrap();
+            linker.define(&store, "env", "nativeKernel", nk_fn).unwrap();
+
+            let inst = linker.instantiate(&mut store, module).unwrap();
+            let regs = resolve_register_globals(
+                store.as_context_mut(),
+                &inst,
+                imported_regs,
+                init_vals,
+            )
+            .expect("resolve register globals");
+            store.data_mut().regs = Some(regs);
+
+            let run_at = inst
+                .get_typed_func::<i32, ()>(&mut store, "runAt")
+                .expect("runAt export");
+            run_at
+                .call(&mut store, fn_va as i32)
+                .unwrap_or_else(|e| panic!("runAt({fn_va:#x}, native={native}) trapped: {e:?}"));
+
+            let esp = regs[4].get(&mut store).unwrap_i32() as u32;
+            let actual_ret = regs[14].get(&mut store).unwrap_i32() as u32;
+            let callee_saved = [
+                regs[3].get(&mut store).unwrap_i32() as u32,
+                regs[5].get(&mut store).unwrap_i32() as u32,
+                regs[6].get(&mut store).unwrap_i32() as u32,
+                regs[7].get(&mut store).unwrap_i32() as u32,
+            ];
+            let fp_top = regs[9].get(&mut store).unwrap_i32() as u32;
+            let data = memory.data(&store);
+            let work_mem = data[WORK_BASE as usize..WORK_BASE as usize + WORK_LEN].to_vec();
+            let extra_mem = match extra_snap {
+                Some((addr, len)) => data[addr as usize..addr as usize + len].to_vec(),
+                None => Vec::new(),
+            };
+            RunOut {
+                esp,
+                actual_ret,
+                callee_saved,
+                fp_top,
+                inner_ffi_calls: inner_ffi.load(Ordering::Relaxed),
+                work_mem,
+                extra_mem,
+            }
+        };
+
+        // =====================================================================
+        // 1. E2.2a: `0x4c4aee` (`op = 41` IsoZMaskDrawWhole)
+        // =====================================================================
+        // Build multi-row SPR2 streams covering cmd 1, 2, 3, 4, 4+05ff, 9 (repeat), 5 (EOF),
+        // clip_top > 0, clip_left > 0, clip_right > 0, blank rows (al==0), >=48px NEON span.
+        let build_spr2_mask_stream = || -> Vec<u8> {
+            let mut s = Vec::new();
+            // Row 0 (skipped by clip_top=2): cmd 4, len=6 (2 hdr + 4 body -> cmd 2 count 4 fill 0x00)
+            s.extend_from_slice(&[4, 6, 2, 4, 0x00, 0x00]);
+            // Row 1 (skipped by clip_top=2): cmd 9, count=1 (blank)
+            s.extend_from_slice(&[9, 1]);
+            // Row 2 (active row 0): cmd 4 with extended 0x05 0xff header;
+            // skip 18 px (NEON 16-px skip block!), fill 6 px with 0x00, skip 20 px, literal 5 px (3 active + 2 0xff)
+            let row2_body: &[u8] = &[
+                1, 18,
+                2, 6, 0x00, 0x00,
+                1, 20,
+                3, 5, 0x00, 0xff, 0x00, 0x00, 0xff, 0x00, // 5 bytes + 1 pad to even
+            ];
+            let row2_total = (6 + row2_body.len()) as u16;
+            s.extend_from_slice(&[4, 2, 5, 0xff, (row2_total >> 8) as u8, (row2_total & 0xff) as u8]);
+            s.extend_from_slice(row2_body);
+            // Row 3 & Row 4: cmd 9 count=2 (2 blank rows -> al==0 -> color_spr->Skip(1) twice!)
+            s.extend_from_slice(&[9, 2]);
+            // Row 5 (active row 3): cmd 4, write pixels in left clip, middle span, AND right clip!
+            let row5_body: &[u8] = &[
+                2, 5, 0x00, 0x00, // writes mask[0..5] (clip_left=3 must reset 0..3 to 0xff!)
+                1, 45,
+                2, 6, 0x00, 0x00, // writes mask[50..56] (x_end=53, clip_right=3 must reset 53..56 to 0xff!)
+            ];
+            s.extend_from_slice(&[4, (2 + row5_body.len()) as u8]);
+            s.extend_from_slice(row5_body);
+            // Row 6: EOF (cmd 5 -> al==0)
+            s.extend_from_slice(&[5, 0]);
+            s
+        };
+
+        let build_spr2_color_stream = || -> Vec<u8> {
+            let mut s = Vec::new();
+            // Row 0 (skipped)
+            s.extend_from_slice(&[4, 6, 2, 4, 7, 0]);
+            // Row 1 (skipped)
+            s.extend_from_slice(&[9, 1]);
+            // Row 2 (active): matches mask row 2
+            let r2: &[u8] = &[1, 18, 2, 6, 11, 0, 1, 20, 3, 5, 21, 22, 23, 24, 25, 0];
+            s.extend_from_slice(&[4, (2 + r2.len()) as u8]);
+            s.extend_from_slice(r2);
+            // Row 3 & 4 (skipped via Skip(1) x2):
+            s.extend_from_slice(&[4, 6, 2, 3, 9, 0]);
+            s.extend_from_slice(&[9, 1]);
+            // Row 5 (active):
+            let r5: &[u8] = &[2, 5, 33, 0, 1, 45, 2, 6, 44, 0];
+            s.extend_from_slice(&[4, (2 + r5.len()) as u8]);
+            s.extend_from_slice(r5);
+            // Row 6: EOF
+            s.extend_from_slice(&[5, 0]);
+            s
+        };
+
+        let ok41_before = d1_ok_count(41);
+        let fb41_before = e2_fb_count(41);
+        for &(clip_top, height, clip_left_v, clip_right_v, init_rem, y_init_v, neg_stride, custom_vt, label) in &[
+            (2i32, 9i32, 3u32, 3u32, 0u32, 10i32, false, false, "normal_multi_row_clip"),
+            (0i32, 6i32, 0u32, 0u32, 0u32, 10i32, false, false, "unclipped_full_width"),
+            (3i32, 3i32, 3u32, 3u32, 0u32, 10i32, false, false, "early_exit_after_skip"),
+            (0i32, 6i32, 30u32, 30u32, 0u32, 10i32, false, false, "horiz_empty_span_x_start_ge_x_end"),
+            (1i32, 6i32, 3u32, 3u32, 2u32, 10i32, false, false, "nonzero_init_rem_on_entry"),
+            (1i32, 7i32, 3u32, 3u32, 0u32, 90i32, false, false, "negative_z_idx_signed_table"),
+            (1i32, 7i32, 3u32, 3u32, 0u32, 10i32, true, false, "negative_stride_bottom_up"),
+            (-2i32, 5i32, 3u32, 3u32, 0u32, 10i32, false, false, "negative_clip_top"),
+            (2i32, 9i32, 3u32, 3u32, 0u32, 10i32, false, true, "custom_vtable_fallback"),
+        ] {
+            let mask_spr = WORK_BASE + 0x100;
+            let color_spr = WORK_BASE + 0x140;
+            let pal = WORK_BASE + 0x200;
+            let clip_rect = WORK_BASE + 0x500;
+            let draw_ctx = WORK_BASE + 0x600;
+            let z_table_obj = WORK_BASE + 0x700;
+            // Center z_row_tbl at +0x900 (valid signed offsets -128..+127 in +0x800..+0xa00).
+            let z_row_tbl_base = WORK_BASE + 0x800;
+            let z_row_tbl = z_row_tbl_base + 0x100;
+            let src_z_row = WORK_BASE + 0x1000;
+            let mask_stream = WORK_BASE + 0x2000;
+            let color_stream = WORK_BASE + 0x2400;
+            let custom_vtbl = WORK_BASE + 0x2800;
+            let dst_color_buf = WORK_BASE + 0x4000;
+            let dst_z_buf = WORK_BASE + 0x8000;
+
+            let stride_px = 80u32;
+            let stride_arg = if neg_stride { (-(stride_px as i32)) as u32 } else { stride_px };
+            let dst_color = if neg_stride { dst_color_buf + 11 * stride_px * 2 } else { dst_color_buf };
+            let dst_z = if neg_stride { dst_z_buf + 11 * stride_px * 2 } else { dst_z_buf };
+            let width = 56u32; // clip_left=3, clip_right=3 -> span = 50 px (>= 48 px NEON!)
+            let args: [u32; 14] = [
+                0, // unused arg0
+                y_init_v as u32,
+                width,
+                height as u32,
+                color_spr,
+                mask_spr,
+                dst_color,
+                stride_arg,
+                dst_z,
+                stride_arg,
+                clip_rect,
+                src_z_row,
+                draw_ctx,
+                15, // z_offset
+            ];
+            let m_bytes = if init_rem > 0 {
+                let mut v = vec![9u8, init_rem as u8];
+                v.extend_from_slice(&build_spr2_mask_stream());
+                v
+            } else {
+                build_spr2_mask_stream()
+            };
+            let c_bytes = build_spr2_color_stream();
+            let setup = |mem: &mut [u8]| {
+                let vt = if custom_vt { custom_vtbl } else { 0x668958u32 };
+                put32(mem, custom_vtbl + 0x04, 0x4ba7cf);
+                put32(mem, custom_vtbl + 0x08, 0x4ba5c5);
+                put32(mem, custom_vtbl + 0x0c, 0x4ba71b);
+
+                put32(mem, mask_spr, vt);
+                put32(mem, mask_spr + 0x08, mask_stream);
+                put32(mem, mask_spr + 0x0c, init_rem);
+                mem[(mask_spr + 0x14) as usize] = 0;
+
+                put32(mem, color_spr, vt);
+                put32(mem, color_spr + 0x08, color_stream);
+                put32(mem, color_spr + 0x0c, 0);
+                put32(mem, color_spr + 0x10, pal);
+                mem[(color_spr + 0x14) as usize] = 0;
+
+                mem[mask_stream as usize..mask_stream as usize + m_bytes.len()]
+                    .copy_from_slice(&m_bytes);
+                mem[color_stream as usize..color_stream as usize + c_bytes.len()]
+                    .copy_from_slice(&c_bytes);
+
+                for i in 0..256u16 {
+                    put16(mem, pal + u32::from(i) * 2, i.wrapping_mul(0x0123) ^ 0x55aa);
+                }
+                put32(mem, clip_rect, clip_left_v);
+                put32(mem, clip_rect + 4, clip_top as u32);
+                put32(mem, clip_rect + 8, clip_right_v);
+                put32(mem, clip_rect + 12, 1); // clip_bottom
+
+                put32(mem, draw_ctx + 0x20, 2); // zoom=2
+                put32(mem, draw_ctx + 0x24, 40); // y_off
+                put32(mem, draw_ctx + 0x28, 25); // z_add
+                put32(mem, draw_ctx + 0x44, z_table_obj);
+                // zoom=2 -> idx_tbl = 3 - 2 = 1 -> [z_table_obj + 8]
+                put32(mem, z_table_obj + 8, z_row_tbl);
+                for i in 0..256u32 {
+                    put16(mem, z_row_tbl_base + i * 2, (100i16 + (i as i16) * 2) as u16);
+                }
+                for x in 0..width {
+                    // Alternating low/high source Z so both z-pass and z-reject branches fire.
+                    put16(mem, src_z_row + x * 2, if (x & 1) == 0 { 50 } else { 500 });
+                }
+                for y in 0..12u32 {
+                    for x in 0..stride_px {
+                        let off = (y * stride_px + x) * 2;
+                        put16(mem, dst_color_buf + off, 0x0f0f);
+                        put16(mem, dst_z_buf + off, 350);
+                    }
+                }
+            };
+
+            let p = run_case(false, 0x4c4aee, 0, &args, Some((0x6c76a8, 0x80)), &setup);
+            let o = run_case(true, 0x4c4aee, 0, &args, Some((0x6c76a8, 0x80)), &setup);
+            assert_eq!(o.esp, p.esp, "op=41 {label}: ESP mismatch");
+            assert_eq!(o.actual_ret, FAKE_RET, "op=41 {label}: ACTUAL_RETURN mismatch");
+            assert_eq!(o.callee_saved, p.callee_saved, "op=41 {label}: callee-saved mismatch");
+            assert_eq!(o.work_mem, p.work_mem, "op=41 {label}: WORK_BASE memory mismatch");
+            assert_eq!(o.extra_mem, p.extra_mem, "op=41 {label}: mask scratch 0x6c76a8 mismatch");
+            if !custom_vt {
+                assert_eq!(
+                    o.inner_ffi_calls, 0,
+                    "op=41 {label}: must make 0 inner FFI calls (Spr2DecodeRow/IsoZMaskSpan)"
+                );
+            }
+        }
+        assert_eq!(d1_ok_count(41), ok41_before + 8, "op=41 expected 8 native hits");
+        assert_eq!(e2_fb_count(41), fb41_before + 1, "op=41 expected 1 custom-vtable fallback");
+
+        // Adversarial: `clip_rect` overlaps `mask_spr` (`mask_spr+0x08` == `clip_rect+0x04` = `clip_top`)
+        // on `clip_top > 0` early-exit (`clip_top >= y_end`) -> must fall back with zero mutation.
+        {
+            let mask_spr = WORK_BASE + 0x100;
+            let color_spr = WORK_BASE + 0x140;
+            let clip_rect = mask_spr + 0x04; // clip_rect+4 == mask_spr+8 (`src`!)
+            let draw_ctx = WORK_BASE + 0x600;
+            let z_table_obj = WORK_BASE + 0x700;
+            let mask_stream = WORK_BASE + 0x2000;
+            let color_stream = WORK_BASE + 0x2400;
+            let args: [u32; 14] = [
+                0, 10, 16, 1, color_spr, mask_spr, WORK_BASE + 0x4000, 32, WORK_BASE + 0x8000, 32,
+                clip_rect, WORK_BASE + 0x1000, draw_ctx, 0,
+            ];
+            let setup = |mem: &mut [u8]| {
+                put32(mem, mask_spr, 0x668958);
+                put32(mem, mask_spr + 0x08, mask_stream);
+                put32(mem, mask_spr + 0x0c, 0);
+                mem[(mask_spr + 0x14) as usize] = 1; // eof=1 so skip is a no-op on stream
+                put32(mem, color_spr, 0x668958);
+                put32(mem, color_spr + 0x08, color_stream);
+                put32(mem, color_spr + 0x0c, 0);
+                mem[(color_spr + 0x14) as usize] = 1;
+                put32(mem, draw_ctx + 0x44, z_table_obj);
+            };
+            let p = run_case(false, 0x4c4aee, 0, &args, None, &setup);
+            let o = run_case(true, 0x4c4aee, 0, &args, None, &setup);
+            assert_eq!(o.work_mem, p.work_mem, "op=41 clip_rect/mask_spr alias mismatch");
+            assert_eq!(e2_fb_count(41), fb41_before + 2, "op=41 expected clip_rect alias fallback");
+        }
+
+        // =====================================================================
+        // 2. E2.2b: `0x49ee29` (`op = 42` IsoMaskedDrawWhole)
+        // =====================================================================
+        let ok42_before = d1_ok_count(42);
+        let fb42_before = e2_fb_count(42);
+        // Find representative mask byte values in real `.rdata[0x668440..+256]` for buckets k=0..7.
+        let mut bucket_byte = [0u8; 8];
+        for (k, slot) in bucket_byte.iter_mut().enumerate() {
+            let b = (0..255usize)
+                .find(|&m| rdata_slice[(0x668440 - 0x666000) + m] == k as u8)
+                .expect("mask bucket present in 0x668440");
+            *slot = b as u8;
+        }
+
+        for &(zoom, clip_top, height, z_step_val, y_init_v, neg_stride, custom_vt, label) in &[
+            (2i32, 1i32, 7i32, -37i32, 8i32, false, false, "zoom2_odd_neg_zstep"),
+            (0i32, 0i32, 5i32, 29i32, 8i32, false, false, "zoom0_odd_pos_zstep"),
+            (1i32, 2i32, 2i32, 16i32, 8i32, false, false, "early_exit_after_skip"),
+            (2i32, 1i32, 7i32, -37i32, 80i32, false, false, "negative_z_idx_signed_table"),
+            (2i32, 1i32, 7i32, -37i32, 8i32, true, false, "negative_stride_bottom_up"),
+            (2i32, -2i32, 4i32, 29i32, 8i32, false, false, "negative_clip_top"),
+            (2i32, 1i32, 7i32, -37i32, 8i32, false, true, "custom_vtable_fallback"),
+        ] {
+            let mask_spr = WORK_BASE + 0x100;
+            let color_spr = WORK_BASE + 0x140;
+            let pal = WORK_BASE + 0x200;
+            let clip_rect = WORK_BASE + 0x500;
+            let draw_ctx = WORK_BASE + 0x600;
+            let z_table_obj = WORK_BASE + 0x700;
+            let z_row_tbl_base = WORK_BASE + 0x800;
+            let z_row_tbl = z_row_tbl_base + 0x100;
+            // Place src_z_row with >= 256 bytes headroom before it for z_ptrs[0]/z_ptrs[1]!
+            let src_z_buf = WORK_BASE + 0x1000;
+            let src_z_row = src_z_buf + 0x200;
+            let mask_stream = WORK_BASE + 0x2000;
+            let color_stream = WORK_BASE + 0x2400;
+            let custom_vtbl = WORK_BASE + 0x2800;
+            let dst_color_buf = WORK_BASE + 0x4000;
+            let dst_z_buf = WORK_BASE + 0x8000;
+
+            let stride_px = 80u32;
+            let stride_arg = if neg_stride { (-(stride_px as i32)) as u32 } else { stride_px };
+            let dst_color = if neg_stride { dst_color_buf + 9 * stride_px * 2 } else { dst_color_buf };
+            let dst_z = if neg_stride { dst_z_buf + 9 * stride_px * 2 } else { dst_z_buf };
+            let width = 56u32; // clip_left=3, clip_right=3 -> span = 50 px (>= 48 px NEON!)
+            let args: [u32; 14] = [
+                0,
+                y_init_v as u32,
+                width,
+                height as u32,
+                color_spr,
+                pal,
+                mask_spr,
+                dst_color,
+                stride_arg,
+                dst_z,
+                stride_arg,
+                clip_rect,
+                src_z_row,
+                draw_ctx,
+            ];
+
+            let mut m_bytes = Vec::new();
+            // Row 0 (skipped when clip_top=1):
+            m_bytes.extend_from_slice(&[4, 6, 2, 4, bucket_byte[0], 0]);
+            // Row 1 (active): skip 18 px (NEON skip!), then emit all 8 buckets k=0..7 + 0xff + tail!
+            let r1_body: &[u8] = &[
+                1, 18,
+                3, 10,
+                bucket_byte[0], bucket_byte[1], bucket_byte[2], bucket_byte[3],
+                bucket_byte[4], bucket_byte[5], bucket_byte[6], bucket_byte[7],
+                0xff, bucket_byte[2],
+                1, 20,
+                2, 6, bucket_byte[5], 0, // spills into clip_right=3!
+            ];
+            m_bytes.extend_from_slice(&[4, (2 + r1_body.len()) as u8]);
+            m_bytes.extend_from_slice(r1_body);
+            // Row 2: blank (cmd 9 count=1 -> color_spr->Skip(1))
+            m_bytes.extend_from_slice(&[9, 1]);
+            // Row 3 (active): touches clip_left=3 and middle
+            let r3_body: &[u8] = &[2, 6, bucket_byte[1], 0];
+            m_bytes.extend_from_slice(&[4, (2 + r3_body.len()) as u8]);
+            m_bytes.extend_from_slice(r3_body);
+            // Row 4+: EOF
+            m_bytes.extend_from_slice(&[5, 0]);
+
+            let mut c_bytes = Vec::new();
+            c_bytes.extend_from_slice(&[4, 6, 2, 4, 5, 0]);
+            let cr1: &[u8] = &[1, 18, 3, 10, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 1, 20, 2, 6, 42, 0];
+            c_bytes.extend_from_slice(&[4, (2 + cr1.len()) as u8]);
+            c_bytes.extend_from_slice(cr1);
+            c_bytes.extend_from_slice(&[4, 6, 2, 2, 8, 0]); // skipped by blank row 2
+            let cr3: &[u8] = &[2, 6, 77, 0];
+            c_bytes.extend_from_slice(&[4, (2 + cr3.len()) as u8]);
+            c_bytes.extend_from_slice(cr3);
+            c_bytes.extend_from_slice(&[5, 0]);
+
+            let setup = |mem: &mut [u8]| {
+                let vt = if custom_vt { custom_vtbl } else { 0x668958u32 };
+                put32(mem, custom_vtbl + 0x04, 0x4ba7cf);
+                put32(mem, custom_vtbl + 0x08, 0x4ba5c5);
+                put32(mem, custom_vtbl + 0x0c, 0x4ba71b);
+
+                put32(mem, mask_spr, vt);
+                put32(mem, mask_spr + 0x08, mask_stream);
+                put32(mem, mask_spr + 0x0c, 0);
+                mem[(mask_spr + 0x14) as usize] = 0;
+
+                put32(mem, color_spr, vt);
+                put32(mem, color_spr + 0x08, color_stream);
+                put32(mem, color_spr + 0x0c, 0);
+                mem[(color_spr + 0x14) as usize] = 0;
+
+                mem[mask_stream as usize..mask_stream as usize + m_bytes.len()]
+                    .copy_from_slice(&m_bytes);
+                mem[color_stream as usize..color_stream as usize + c_bytes.len()]
+                    .copy_from_slice(&c_bytes);
+
+                for i in 0..256u16 {
+                    put16(mem, pal + u32::from(i) * 2, i.wrapping_mul(0x0311) ^ 0xa55a);
+                }
+                put32(mem, clip_rect, 3);
+                put32(mem, clip_rect + 4, clip_top as u32);
+                put32(mem, clip_rect + 8, 3);
+                put32(mem, clip_rect + 12, 1);
+
+                put32(mem, draw_ctx + 0x20, zoom as u32);
+                put32(mem, draw_ctx + 0x24, 30);
+                put32(mem, draw_ctx + 0x28, 40);
+                put32(mem, draw_ctx + 0x44, z_table_obj);
+                put32(mem, z_table_obj + ((3 - zoom) as u32) * 4 + 4, z_row_tbl);
+                put32(mem, z_table_obj + ((0x12 - zoom) as u32) * 4, z_step_val as u32);
+                for i in 0..256u32 {
+                    put16(mem, z_row_tbl_base + i * 2, (120i16 + (i as i16) * 2) as u16);
+                }
+                for off in (0..0x400u32).step_by(2) {
+                    put16(mem, src_z_buf + off, (((off / 2) * 17) & 0x1ff) as u16);
+                }
+                for y in 0..10u32 {
+                    for x in 0..stride_px {
+                        let off = (y * stride_px + x) * 2;
+                        put16(mem, dst_color_buf + off, 0x1234);
+                        put16(mem, dst_z_buf + off, 250);
+                    }
+                }
+            };
+
+            let p = run_case(false, 0x49ee29, 0, &args, Some((0x6c6664, 0x80)), &setup);
+            let o = run_case(true, 0x49ee29, 0, &args, Some((0x6c6664, 0x80)), &setup);
+            assert_eq!(o.esp, p.esp, "op=42 {label}: ESP mismatch");
+            assert_eq!(o.actual_ret, FAKE_RET, "op=42 {label}: ACTUAL_RETURN mismatch");
+            assert_eq!(o.callee_saved, p.callee_saved, "op=42 {label}: callee-saved mismatch");
+            assert_eq!(o.work_mem, p.work_mem, "op=42 {label}: WORK_BASE memory mismatch");
+            assert_eq!(o.extra_mem, p.extra_mem, "op=42 {label}: mask scratch 0x6c6664 mismatch");
+            if !custom_vt {
+                assert_eq!(
+                    o.inner_ffi_calls, 0,
+                    "op=42 {label}: must make 0 inner FFI calls (Spr2DecodeRow/IsoMaskedSpan)"
+                );
+            }
+        }
+        assert_eq!(d1_ok_count(42), ok42_before + 6, "op=42 expected 6 native hits");
+        assert_eq!(e2_fb_count(42), fb42_before + 1, "op=42 expected 1 custom-vtable fallback");
+
+        // =====================================================================
+        // 3. E2.3a (`0x49d3f7` op=43) & E2.3b (`0x49dc44` op=44)
+        // =====================================================================
+        let setup_floor_tile = |mem: &mut [u8],
+                                this_va: u32,
+                                heights_va: u32,
+                                heights: [u8; 4],
+                                has_walls: bool,
+                                use_alt: bool,
+                                dec_wall_h: u8,
+                                clip: (i16, i16, i16, i16)| {
+            let tex_rows_0 = WORK_BASE + 0x1000;
+            let tex_rows_1 = WORK_BASE + 0x1200;
+            let tex_data_0 = WORK_BASE + 0x2000; // 32 rows * 32 * 16 B = 16 KiB
+            let tex_data_1 = WORK_BASE + 0x6000;
+            let wall_arena = WORK_BASE + 0xa000;
+            let color_fb = WORK_BASE + 0x10000; // 160 px * 2 B = 320 B/row, 160 rows = 51.2 KiB
+            let z_fb = WORK_BASE + 0x20000;
+
+            let pitch = 320u32;
+            put32(mem, 0x6f0bbc, pitch);
+            put16(mem, 0x6f0bc0, clip.0 as u16); // clip_top
+            put16(mem, 0x6f0bc2, clip.1 as u16); // clip_left
+            put16(mem, 0x6f0bc4, clip.2 as u16); // clip_bottom
+            put16(mem, 0x6f0bc6, clip.3 as u16); // clip_right
+            put32(mem, 0x6f0bcc, color_fb);
+            put32(mem, 0x6f0bd0, z_fb);
+            put32(mem, 0x6f0bd4, pitch);
+
+            // Heights & UV corners (non-uniform across all 4 corners to catch any swap!)
+            mem[heights_va as usize..heights_va as usize + 4].copy_from_slice(&heights);
+            mem[(this_va + 0x0c) as usize..(this_va + 0x10) as usize]
+                .copy_from_slice(&[2, 14, 11, 5]);
+            mem[(this_va + 0x360) as usize..(this_va + 0x364) as usize]
+                .copy_from_slice(&[3, 7, 15, 10]);
+
+            // Z pair at [this+0x18..+0x20]
+            put32(mem, this_va + 0x18, 0x0456_0123);
+            put32(mem, this_va + 0x1c, 0x0abc_0789);
+            put32(mem, this_va + 0x4c, 16); // tex_u_max
+            put32(mem, this_va + 0x70, tex_rows_0);
+            put32(mem, this_va + 0x78, tex_rows_1);
+            put32(mem, this_va + 0x7c, 16); // tex_v_max
+            put32(mem, this_va + 0x370, if has_walls { 10 } else { 0 });
+            put32(mem, this_va + 0x374, 5); // wall_range_start -> [5, 15)
+            mem[(this_va + 0x378) as usize] = dec_wall_h;
+            put32(mem, this_va + 0x37c, u32::from(use_alt));
+
+            for r in 0..20u32 {
+                let r0 = tex_data_0 + r * 512;
+                let r1 = tex_data_1 + r * 512;
+                put32(mem, tex_rows_0 + r * 4, r0);
+                put32(mem, tex_rows_1 + r * 4, r1);
+                for b in 0..512u32 {
+                    mem[(r0 + b) as usize] = ((r * 19 + b * 7 + 3) & 0xff) as u8;
+                    mem[(r1 + b) as usize] = ((r * 31 + b * 11 + 5) & 0xff) as u8;
+                }
+            }
+
+            // Populate 32 wall column lists at [this+0xe0 + col*20], each with 3 sorted 40-byte entries
+            // (keys 2, 7, 12 -> BinSearch40 picks [7, 12) for range [5, 15)).
+            for col_idx in 0..32u32 {
+                let lp = this_va + 0xe0 + col_idx * 20;
+                let base_e = wall_arena + col_idx * 120;
+                put32(mem, lp, base_e);
+                put32(mem, lp + 4, base_e + 120);
+                put32(mem, lp + 0x0c, base_e);
+                put32(mem, lp + 0x10, base_e);
+                for (ei, &(key, h_wall, dx, t_frac, u_add)) in [
+                    (2i32, 3i32, 0i32, 0.25f32, 0i32),
+                    (7i32, 1i32, 1i32, 0.50f32, 1i32), // tests dec_wall_h clamp 1->0->1!
+                    (12i32, 4i32, 2i32, 0.75f32, -1i32),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let ep = base_e + (ei as u32) * 40;
+                    put32(mem, ep + 0x04, key as u32);
+                    put32(mem, ep + 0x08, h_wall as u32);
+                    put32(mem, ep + 0x0c, dx as u32);
+                    put32(mem, ep + 0x10, t_frac.to_bits());
+                    put32(mem, ep + 0x14, u_add as u32);
+                }
+            }
+            // Pre-fill FB with sentinel pattern
+            mem[color_fb as usize..color_fb as usize + 0x10000].fill(0x55);
+            mem[z_fb as usize..z_fb as usize + 0x10000].fill(0xaa);
+        };
+
+        let ok43_before = d1_ok_count(43);
+        let fb43_before = e2_fb_count(43);
+        let this_va = WORK_BASE + 0x100;
+        let heights_va = WORK_BASE + 0x500;
+        for &(zoom, has_walls, use_alt, dec_h, heights, label) in &[
+            (1i32, false, false, 0u8, [2u8, 4, 3, 1], "z1_nowalls_main"),
+            (1i32, false, true, 0u8, [2u8, 4, 3, 1], "z1_nowalls_alt"),
+            (1i32, true, false, 0u8, [3u8, 5, 4, 2], "z1_walls_main_dec0"),
+            (2i32, true, false, 1u8, [1u8, 3, 2, 0], "z2_walls_main_dec1"),
+            (0i32, true, true, 1u8, [2u8, 2, 2, 2], "z0_walls_alt"),
+            (1i32, true, false, 0u8, [0u8, 6, 1, 5], "z1_steep_neg_zero_pos_span_h"),
+        ] {
+            let args = [40u32, 80, heights_va, zoom as u32];
+            let setup = |mem: &mut [u8]| {
+                setup_floor_tile(
+                    mem,
+                    this_va,
+                    heights_va,
+                    heights,
+                    has_walls,
+                    use_alt,
+                    dec_h,
+                    (0, 0, 160, 160),
+                );
+            };
+            let p = run_case(false, 0x49d3f7, this_va, &args, None, &setup);
+            let o = run_case(true, 0x49d3f7, this_va, &args, None, &setup);
+            assert_eq!(o.esp, p.esp, "op=43 {label}: ESP mismatch");
+            assert_eq!(o.actual_ret, FAKE_RET, "op=43 {label}: ACTUAL_RETURN mismatch");
+            assert_eq!(o.callee_saved, p.callee_saved, "op=43 {label}: callee-saved mismatch");
+            assert_eq!(o.work_mem, p.work_mem, "op=43 {label}: memory mismatch");
+            assert_eq!(
+                o.inner_ffi_calls, 0,
+                "op=43 {label}: must make 0 inner FFI calls (IsoFloorSpan/IsoWallCols/IsoUvSpan)"
+            );
+        }
+        assert_eq!(d1_ok_count(43), ok43_before + 6, "op=43 expected 6 native hits");
+        assert_eq!(e2_fb_count(43), fb43_before, "op=43 expected 0 fallbacks");
+
+        // Adversarial aliasing fallback tests for op=43:
+        // (a) `dst_color` aliases `floor_tex_data` -> must fall back with zero mutation.
+        // (b) `this` wall list `[this+0xe0..]` overlaps `floor_tex_data` -> must fall back cleanly.
+        // (c) misaligned overlapping inter-column `wall_entries` (col 0 writes +0x18..+0x28 which
+        //     overlaps col 1's +0x08 `entry_h` / +0x10 `t_frac`!) -> must fall back cleanly instead
+        //     of reading mutated fields in Pass 2.
+        {
+            let args = [40u32, 80, heights_va, 1u32];
+            // (a) dst_color aliases floor_tex_data (vi_min=3 -> row 3 starts at WORK_BASE + 0x2600)
+            let setup_alias_tex = |mem: &mut [u8]| {
+                setup_floor_tile(mem, this_va, heights_va, [2, 4, 3, 1], false, false, 0, (0, 0, 160, 160));
+                put32(mem, 0x6f0bcc, WORK_BASE + 0x2600);
+                put32(mem, 0x6f0bbc, 32);
+            };
+            let args_small = [0u32, 16, heights_va, 0u32];
+            let p_a = run_case(false, 0x49d3f7, this_va, &args_small, None, &setup_alias_tex);
+            let o_a = run_case(true, 0x49d3f7, this_va, &args_small, None, &setup_alias_tex);
+            assert_eq!(o_a.work_mem, p_a.work_mem, "op=43 tex_data/dst_color alias fallback mismatch");
+            assert_eq!(e2_fb_count(43), fb43_before + 1, "op=43 expected (a) tex_data alias fallback");
+
+            // (b) `this + 0xe0` list writes overlap `floor_tex_data` (used by col 0..7)
+            let setup_alias_this = |mem: &mut [u8]| {
+                setup_floor_tile(mem, this_va, heights_va, [2, 4, 3, 1], true, false, 0, (0, 0, 160, 160));
+                let tex_rows_0 = WORK_BASE + 0x1000;
+                // Point every floor texture row right onto `this_va + 0x80` so list writes at
+                // `this_va + 0xe0..` mutate floor texture data mid-tile.
+                for r in 0..20u32 {
+                    put32(mem, tex_rows_0 + r * 4, this_va + 0x80);
+                }
+            };
+            let p_b = run_case(false, 0x49d3f7, this_va, &args, None, &setup_alias_this);
+            let o_b = run_case(true, 0x49d3f7, this_va, &args, None, &setup_alias_this);
+            assert_eq!(o_b.work_mem, p_b.work_mem, "op=43 this/tex_data alias fallback mismatch");
+            assert_eq!(e2_fb_count(43), fb43_before + 2, "op=43 expected (b) this/tex_data alias fallback");
+
+            // (c) misaligned overlapping inter-column `wall_entries`:
+            // Col 0 writes entry[1] at `shared + 40` (+0x18..+0x28 = `shared + 0x40..0x50`).
+            // Col 1 starts at `shared + 0x10` -> entry[1] at `shared + 0x38` has `+0x08` (`entry_h`)
+            // at `shared + 0x40` == col 0's written `entry_y`!
+            let setup_alias_walls = |mem: &mut [u8]| {
+                setup_floor_tile(mem, this_va, heights_va, [2, 4, 3, 1], true, false, 0, (0, 0, 160, 160));
+                let shared = WORK_BASE + 0xa000;
+                let lp1 = this_va + 0xe0 + 20;
+                let base1 = shared + 0x10;
+                put32(mem, lp1, base1);
+                put32(mem, lp1 + 4, base1 + 120);
+                put32(mem, base1 + 0x04, 2);
+                put32(mem, base1 + 40 + 0x04, 7);
+                put32(mem, base1 + 40 + 0x08, 1); // overlaps shared + 0x40 (col 0 entry[1].y)!
+                put32(mem, base1 + 40 + 0x0c, 0);
+                put32(mem, base1 + 40 + 0x10, 0.5f32.to_bits());
+                put32(mem, base1 + 40 + 0x14, 0);
+                put32(mem, base1 + 80 + 0x04, 12);
+            };
+            let p_c = run_case(false, 0x49d3f7, this_va, &args, None, &setup_alias_walls);
+            let o_c = run_case(true, 0x49d3f7, this_va, &args, None, &setup_alias_walls);
+            assert_eq!(o_c.work_mem, p_c.work_mem, "op=43 inter-column wall_entries alias fallback mismatch");
+            assert_eq!(e2_fb_count(43), fb43_before + 3, "op=43 expected (c) inter-column wall_entries alias fallback");
+        }
+
+        let ok44_before = d1_ok_count(44);
+        let fb44_before = e2_fb_count(44);
+        for &(x_base, y_base, zoom, has_walls, use_alt, dec_h, clip, label) in &[
+            (20i32, 60i32, 2i32, true, false, 1u8, (40i16, 28i16, 95i16, 72i16), "4edge_clip_walls"),
+            (10i32, 50i32, 1i32, false, false, 0u8, (35i16, 18i16, 80i16, 36i16), "4edge_clip_nowalls"),
+            (30i32, 70i32, 1i32, true, true, 0u8, (55i16, 20i16, 90i16, 52i16), "right_top_clip_alt"),
+            (0i32, 60i32, 0i32, true, false, 0u8, (0i16, 40i16, 160i16, 120i16), "offscreen_left_0cols"),
+        ] {
+            let args = [x_base as u32, y_base as u32, heights_va, zoom as u32];
+            let setup = |mem: &mut [u8]| {
+                setup_floor_tile(
+                    mem,
+                    this_va,
+                    heights_va,
+                    [2, 5, 3, 1],
+                    has_walls,
+                    use_alt,
+                    dec_h,
+                    clip,
+                );
+            };
+            let p = run_case(false, 0x49dc44, this_va, &args, None, &setup);
+            let o = run_case(true, 0x49dc44, this_va, &args, None, &setup);
+            assert_eq!(o.esp, p.esp, "op=44 {label}: ESP mismatch");
+            assert_eq!(o.actual_ret, FAKE_RET, "op=44 {label}: ACTUAL_RETURN mismatch");
+            assert_eq!(o.callee_saved, p.callee_saved, "op=44 {label}: callee-saved mismatch");
+            assert_eq!(o.work_mem, p.work_mem, "op=44 {label}: memory mismatch");
+            assert_eq!(
+                o.inner_ffi_calls, 0,
+                "op=44 {label}: must make 0 inner FFI calls (IsoFloorSpan/IsoWallCols/IsoUvSpan)"
+            );
+        }
+        assert_eq!(d1_ok_count(44), ok44_before + 4, "op=44 expected 4 native hits");
+        assert_eq!(e2_fb_count(44), fb44_before, "op=44 expected 0 fallbacks");
+
+        // =====================================================================
+        // 4. Audit (`0x0049a4ec` inside `0x49a42a`): `op = 45` AlphaBlendLutInit
+        // =====================================================================
+        let ok45_before = d1_ok_count(45);
+        let setup_lut = |mem: &mut [u8]| {
+            let g_cfg = WORK_BASE + 0x100;
+            put32(mem, 0x6e486c, g_cfg);
+            put32(mem, g_cfg + 0x34, 2); // 16bpp 565 mode
+            mem[0x6ede64] = 0; // force cold-boot init loop
+            mem[0x6e5e5c..0x6e5e5c + 32768].fill(0xcc);
+        };
+        let p_lut = run_case(false, 0x49a42a, 0, &[], Some((0x6e5e5c, 0x8009)), &setup_lut);
+        let o_lut = run_case(true, 0x49a42a, 0, &[], Some((0x6e5e5c, 0x8009)), &setup_lut);
+        assert_eq!(o_lut.esp, p_lut.esp, "op=45: ESP mismatch");
+        assert_eq!(o_lut.actual_ret, FAKE_RET, "op=45: ACTUAL_RETURN mismatch");
+        assert_eq!(o_lut.callee_saved, p_lut.callee_saved, "op=45: callee-saved mismatch");
+        assert_eq!(o_lut.fp_top, p_lut.fp_top, "op=45: FP_TOP mismatch");
+        assert_eq!(
+            o_lut.extra_mem, p_lut.extra_mem,
+            "op=45: 32,768-byte alpha-blend LUT + init flag mismatch"
+        );
+        assert_eq!(o_lut.extra_mem[0x8008], 1, "op=45: [0x6ede64] must be set to 1");
+        assert_eq!(d1_ok_count(45), ok45_before + 1, "op=45 expected 1 native hit");
+
+        // Warm call (`[0x6ede64] == 1`) must bypass `0x49a47f` without calling op=45 or touching LUT.
+        let setup_lut_warm = |mem: &mut [u8]| {
+            let g_cfg = WORK_BASE + 0x100;
+            put32(mem, 0x6e486c, g_cfg);
+            put32(mem, g_cfg + 0x34, 2);
+            mem[0x6ede64] = 1;
+            mem[0x6e5e5c..0x6e5e5c + 32768].fill(0x77);
+        };
+        let o_lut_warm = run_case(true, 0x49a42a, 0, &[], Some((0x6e5e5c, 0x8009)), &setup_lut_warm);
+        assert_eq!(o_lut_warm.actual_ret, FAKE_RET, "op=45 warm: ACTUAL_RETURN mismatch");
+        assert!(
+            o_lut_warm.extra_mem[..32768].iter().all(|&b| b == 0x77),
+            "op=45 warm: must not touch existing LUT"
+        );
+        assert_eq!(d1_ok_count(45), ok45_before + 1, "op=45 warm: must not invoke op=45");
+    }
 }
 
 #[cfg(test)]
@@ -4410,10 +5323,16 @@ mod fps_cap_tests {
 
     #[test]
     fn fps_cap_normalization_and_mode_parsing() {
+        assert_eq!(normalize_fps_cap(10), 10);
+        assert_eq!(normalize_fps_cap(15), 15);
         assert_eq!(normalize_fps_cap(20), 20);
         assert_eq!(normalize_fps_cap(30), 30);
         assert_eq!(normalize_fps_cap(60), 60);
-        assert_eq!(normalize_fps_cap(0), 20);
+        assert_eq!(normalize_fps_cap(0), 10);
+        assert_eq!(normalize_fps_cap(12), 10);
+        assert_eq!(normalize_fps_cap(13), 15);
+        assert_eq!(normalize_fps_cap(17), 15);
+        assert_eq!(normalize_fps_cap(18), 20);
         assert_eq!(normalize_fps_cap(24), 20);
         assert_eq!(normalize_fps_cap(25), 30);
         assert_eq!(normalize_fps_cap(44), 30);

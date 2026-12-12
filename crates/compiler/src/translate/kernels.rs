@@ -66,6 +66,9 @@ pub(super) enum Kernel {
     IsoPosSetupAndProject,
     IsoFloorLightLookup,
     IsoFloorTileSkip,
+    IsoFloorTileUnclipped,
+    IsoFloorTileClipped,
+    AlphaBlendLutInit,
 }
 
 mod compositor;
@@ -163,7 +166,10 @@ impl Kernel {
             | Self::IsoProjectToDrawCtx
             | Self::IsoPosSetupAndProject
             | Self::IsoFloorLightLookup
-            | Self::IsoFloorTileSkip => None,
+            | Self::IsoFloorTileSkip
+            | Self::IsoFloorTileUnclipped
+            | Self::IsoFloorTileClipped
+            | Self::AlphaBlendLutInit => None,
         }
     }
 
@@ -299,6 +305,7 @@ impl Kernel {
                 _ => None,
             },
             Self::IsoMaskedSpan => match address {
+                0x49ee29 => Some(emit_whole_func_call(42)),
                 0x49ef5f => Some(emit_block_jump_call(15, *context.id.get(&0x49efb3)?)),
                 _ => None,
             },
@@ -371,6 +378,7 @@ impl Kernel {
                 _ => None,
             },
             Self::IsoZMaskSpan => match address {
+                0x4c4aee => Some(emit_whole_func_call(41)),
                 0x4c4bbf => Some(emit_block_jump_call(20, *context.id.get(&0x4c4bf6)?)),
                 _ => None,
             },
@@ -521,6 +529,18 @@ impl Kernel {
                 )),
                 _ => None,
             },
+            Self::IsoFloorTileUnclipped => match address {
+                0x49d3f7 => Some(emit_whole_func_call(43)),
+                _ => None,
+            },
+            Self::IsoFloorTileClipped => match address {
+                0x49dc44 => Some(emit_whole_func_call(44)),
+                _ => None,
+            },
+            Self::AlphaBlendLutInit => match address {
+                0x49a47f => Some(emit_block_jump_call(45, *context.id.get(&0x49a58b)?)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -589,6 +609,9 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x4b97eb => (88, 0x85433a65eb47df71u64, Kernel::IsoPosSetupAndProject),
         0x46755a => (526, 0xdf9626d6e74c200au64, Kernel::IsoFloorLightLookup),
         0x4adabb => (5000, 0xac54a8f6923c115au64, Kernel::IsoFloorTileSkip),
+        0x49d3f7 => (1309, 0xbf0c5b19a3995715u64, Kernel::IsoFloorTileUnclipped),
+        0x49dc44 => (1197, 0x0b9d49a19deacd4bu64, Kernel::IsoFloorTileClipped),
+        0x49a42a => (355, 0x97b3b3cb76bc1f61u64, Kernel::AlphaBlendLutInit),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;

@@ -32,7 +32,7 @@ This document is the authoritative operational and development reference for AI 
 2. **Handheld Console Output (English Only)**: Any `.sh` launcher script outputting to `/dev/tty1` or SSH must be **100% English** with **Unix LF (`\n`)** line endings.
 3. **Synchronous Execution**: Prefer synchronous commands (`WaitMsBeforeAsync: 10000`) and avoid manual polling loops; wait for reactive system notifications on long Docker/compiler builds.
 4. **Frontend Restart Ban**: **NEVER** run `systemctl restart playfe.service` or `emulationstation.service` from any menu-launched script (causes 90s systemd cgroup deadlock).
-5. **On-Demand Hardware Testing Only**: Do **NOT** SSH/SFTP deploy to the physical R36H automatically on every edit; deploy and test on hardware when requested or at phase milestones.
+5. **On-Demand Hardware Testing & Safe R36H Deploy Check**: Do **NOT** SSH/SFTP deploy to the physical R36H automatically on every edit; deploy and test on hardware when requested or at phase milestones. Before `scp`-ing binaries or `.cwasm` to R36H, always verify the game is not running using **`pidof sims-r36h.aarch64`** (never `pgrep -f`, which matches the SSH `bash -c` command itself, and never `pgrep -x` on >15-char names), and follow `.agents/skills/r36h-wasm-aot-porting/SKILL.md` §6.
 6. **User FPS Report Format**: The user reports live R36H FPS as `<low>-<normal>-<high>` (e.g., `12-32-36` = min `12`, typical `32`, max `36`), or `<low>-<high>` (e.g., `12-36`) when fluctuating without a steady typical value.
 
 ---
