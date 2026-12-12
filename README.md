@@ -21,11 +21,11 @@ Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G3
 
 | Metric | Cold Boot (Initial) | Warm-Start Snapshot (Subsequent Launches) |
 | :--- | :---: | :---: |
-| **Boot to Neighborhood** | ~235 s | **~4.5 s** (~52× faster) |
-| **Resident Memory (RSS)** | ~352 MiB | **~303–343 MiB** (`0 MB` swap) |
-| **Native Host Binary** | `6.7 MiB` (`aarch64`, 0 Cranelift symbols) | `6.7 MiB` |
+| **Boot to Neighborhood** | ~235 s | **~3–4.5 s** (~52× faster) |
+| **Resident Memory (RSS)** | ~352 MiB | **~293–322 MiB** (`0 MB` swap) |
+| **Native Host Binary** | `6.6 MiB` (`aarch64`, 0 Cranelift symbols) | `6.6 MiB` |
 | **Precompiled Guest AOT** | `78.5 MiB` (`OptLevel::Speed`, no addrmap) | `78.5 MiB` (mmap-loaded) |
-| **Live Gameplay FPS** | Neighborhood **`52–57`**, Play **`28–42`**, Pan **`6–18`** | `SIMS_LANG="Thai"`, `SIMS_PAN_LOD="auto"` |
+| **Live Gameplay FPS** | Neighborhood **`52–57`**, Live Play **`43–60`**, Dense Pan **`8–16`** (Play) / **`10–16`** (Pause) / **`16–24`** (Buy) | `SIMS_LANG="Thai"`, `SIMS_PAN_LOD="auto"`, `SIMS_ISO_CULL="1"` |
 | **Cursor & OSK Overlay** | Hardware-composited **60 FPS** GLES2 `.cur` + OSK | All 46 Win32 `.cur` handles preserved |
 
 ### Notable Port Features
@@ -34,7 +34,7 @@ Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G3
 * **Configurable Nostalgic Splash**: During warm-start, plays the classic `800×600` *Makin' Magic* loading screen (`setup.bmp` / `setupth.bmp`) with `Music/Modes/Load/loadloop.wav` and cycling classic captions for `SIMS_SPLASH_SECONDS` (default `30 s`, press `Start` to skip immediately, or set `0` for instant entry).
 * **60 FPS Screen-Pixel 1:1 Cursor Overlay & GPU FPS OSD**: Intercepts `user32.dll!LoadCursorFromFileA` / `SetCursor` / `ShowCursor` and composites crisp `GL_NEAREST` `.cur` sprites on the GPU at 60 FPS independently of guest render rate, supporting both `0.8×` fit (`800×600 → 640×480`) and `1:1` pixel zoom (`Select + R3`), plus an optional top-right GPU FPS badge (`SIMS_SHOW_FPS="1"`).
 * **GPU-Composited On-Screen Keyboard (`R3`)**: Built-in handheld virtual keyboard (`QWERTY`, `0–9`, symbols, `Shift`, `Space`, `Del`, `OK`) toggled with `R3`, dockable at bottom or top (`L1`/`R1`), with OS-aware OK/Back buttons and near-zero CPU overhead (re-uploads texture only on selection changes).
-* **RK3326 Performance Suite (M3.14)**: ARM64 NEON sprite/blitter kernels, native MP3 offload (`symphonia`), 4-band multi-core D3D rasterizer, Analog Direct-Delta Smooth Pan (with optional axis invert), and `SIMS_PAN_LOD="auto"` dynamic pan LOD.
+* **RK3326 Performance Suite (M3.14 & M3.15 E2)**: Whole-function ARM64 NEON SPR2 & Floor/Terrain rasterizers, 0-FFI inline Wasm leaf kernels, isometric top-cull & empty-tile fast-skip (`SIMS_ISO_CULL`), native MP3 offload (`symphonia`), 4-band area-gated multi-core D3D rasterizer, Analog Direct-Delta Smooth Pan, configurable `10/15/20/30/60` FPS cap (`SIMS_FPS_CAP`), and `SIMS_PAN_LOD="auto"` dynamic pan LOD.
 * **Native Thai Localization (`SIMS_LANGUAGE=Thai`)**: Full `CP874` (TIS-620) & Thai locale (`0x41e`) support with a zero-sysroot pure-Rust GDI `DrawTextA` shaper/rasterizer (`rustybuzz` + `ab_glyph_rasterizer` + `NotoLoopedThai`), rendering Thai vowels and tone marks cleanly without C FreeType dependencies.
 * **On-Device Config TUI (`Sims_Config.sh`)**: Native `/dev/tty1` `dialog` + `gptokeyb` configurator sitting beside `sims.sh` for switching presets, remapping any gamepad button (`controls.cfg`), tuning `sims.cfg`, and clearing snapshots.
 * **Zero-Sysroot Native Host**: Dynamically loads `libSDL2-2.0.so.0` via `dlopen` and GLES 2.0 via `SDL_GL_GetProcAddress`, keeping `NEEDED` libraries minimal (`libc`, `libm`, `libgcc_s`).
@@ -108,7 +108,7 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `SIMS_LANG` | `USEnglish` | Game language (`USEnglish` or `Thai`) |
+| `SIMS_LANG` | `Thai` | Game language (`Thai` or `USEnglish`) |
 | `SIMS_FILTER` | `linear` | GLES2 scaling filter for `800×600 → 640×480` (`linear` or `nearest`) |
 | `SIMS_AUDIO_RATE` | `44100` | ALSA audio output sample rate (Hz) |
 | `SIMS_CURSOR_SCALE` | `1.0` | Screen-Pixel 1:1 cursor scale multiplier |
@@ -117,11 +117,14 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 | `SIMS_SPLASH_SECONDS` | `30` | Nostalgic loading splash duration on warm-start (`0` = instant, press `Start` to skip) |
 | `SIMS_FONT_BOOST` | `0` | Optional Thai GDI font size boost (`0`, `1`, `2`, ...) |
 | `SIMS_SHOW_FPS` | `0` | Show top-right GPU-composited Guest FPS badge (`0` = off, `1` = on) |
+| `SIMS_FPS_CAP` | `30` | Target FPS cap (`10`, `15`, `20`, `30`, or `60`; auto-bypassed during loading) |
+| `SIMS_FPS_CAP_MODE` | `guest` | FPS cap scope (`guest` keeps 60 Hz cursor/OSK, `both` caps guest + GPU for max battery) |
 | `SIMS_PAN_MODE` | `smooth` | Right Stick camera pan mode (`smooth` Analog Direct-Delta or `classic` arrow keys) |
 | `SIMS_PAN_SPEED` | `320` | Max Analog Smooth Pan speed in guest px/sec (`120..800`) |
 | `SIMS_PAN_INVERT` | `1` | Invert Right Stick X/Y camera pan (`1` = inverted, `0` = normal) |
 | `SIMS_GPU_SMOOTH_PAN` | `0` | Experimental Dual-Layer 60 FPS GPU Smooth Pan (`0` = off, `1` = on) |
 | `SIMS_PAN_LOD` | `auto` | Dynamic Pan LOD during heavy Lot panning (`auto` = engage when pan frame > 50 ms & restore on stop, `off` = disabled) |
+| `SIMS_ISO_CULL` | `1` | Isometric top-cull & empty-tile fast-skip (`1` = enabled, `0` = disabled via `--no-iso-cull`) |
 
 ---
 
@@ -140,7 +143,7 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 | **X** (`b2`) | Toggle Build Mode (`F3` ↔ `F1` Live) |
 | **Y** (`b3`) | Toggle Buy Mode (`F2` ↔ `F1` Live) |
 | **L1 / R1** (`b4` / `b5`) | Game Speed Down (`3→2→1→P`) / Up (`P→1→2→3`) |
-| **L2 / R2** (`b6` / `b7`) | Wall Mode Down (`End`) / Up (`Home`) |
+| **L2 / R2** (`b6` / `b7`) | Wall Mode Up (`Home`) / Down (`End`) |
 | **L3** (`b14`) | Toggle Floor Up / Down (`PageUp` / `PageDown`) |
 | **R3** (`b15`) | Toggle **On-Screen Keyboard (OSK)** |
 | **Select** (`b12`) | `Space` (Switch Sim / Rotate object) |

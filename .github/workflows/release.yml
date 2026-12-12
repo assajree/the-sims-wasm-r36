@@ -103,9 +103,12 @@ jobs:
 
           1. Extract this archive into /roms/ports/ on your R36H/R36S SD card so you have:
                /roms/ports/sims.sh
+               /roms/ports/Sims_Config.sh
                /roms/ports/images/sims-thumb.png
+               /roms/ports/images/Sims_Config-thumb.png
                /roms/ports/sims/sims-r36h.aarch64
                /roms/ports/sims/sims.cfg
+               /roms/ports/sims/fonts/NotoLoopedThai-*.ttf
 
           2. On your PC (Windows or Linux), run the matching sims-builder binary from this
              Release against your own legal copy of The Sims: Complete Collection (v1.9.1.0):
@@ -232,10 +235,10 @@ jobs:
           cat > release_notes.md <<EOF
           # The Sims 1: Complete Collection — R36H / R36S Native ARM64 Port (${TAG})
 
-          **Phase 1 MVP Pre-release** — Native ARM64 AOT port for RK3326 handheld consoles (**R36H / R36S** running **playOS**), built on top of [NickStarlight/the-sims-wasm](https://github.com/NickStarlight/the-sims-wasm) (WTFPL).
+          Native ARM64 AOT port for RK3326 handheld consoles (**R36H / R36S** running **dArkOS / ArkOS / playOS**), built on top of [NickStarlight/the-sims-wasm](https://github.com/NickStarlight/the-sims-wasm) (WTFPL).
 
           ## What's Included
-          * **\`sims-r36h-${TAG}.zip\`** — Ready-to-extract \`/roms/ports/\` package (\`sims.sh\`, \`images/sims-thumb.png\`, \`sims/sims-r36h.aarch64\`, \`sims/sims.cfg\`, \`README_INSTALL.txt\`).
+          * **\`sims-r36h-${TAG}.zip\`** — Ready-to-extract \`/roms/ports/\` package (\`sims.sh\`, \`Sims_Config.sh\`, \`images/{sims,Sims_Config}-thumb.png\`, \`sims/sims-r36h.aarch64\`, \`sims/sims.cfg\`, OFL \`NotoLoopedThai\` fonts, and \`README_INSTALL.txt\`).
           * **\`sims-builder-win-x86_64.exe\`** — One-command Windows tool (supports drag & drop!) to compile your own legal *The Sims: Complete Collection (v1.9.1.0)* into \`sims_guest.aarch64.cwasm\`, \`sims_guest.meta.json\`, and \`sims_guest.blocks.bin\`.
           * **\`sims-builder-linux-x86_64\`** — Same one-command builder for Linux x86_64.
           * **\`SHA256SUMS.txt\`** — Checksums for all release assets.
@@ -243,10 +246,13 @@ jobs:
           > **Legal Notice:** No EA game binaries, DLLs, assets, or precompiled \`.cwasm\` files are distributed in this release. You must supply your own legal copy of *The Sims 1: The Complete Collection (v1.9.1.0)* and compile it locally using \`sims-builder\`.
 
           ## Highlights (Verified on Physical R36H)
-          * **~4.5 s Warm-Start Boot** (down from ~235 s cold boot, ~299 MiB RSS, 0 MB swap) with automatic post-save snapshot refresh (zero cold boot even after saving a house).
-          * **Configurable Nostalgic Splash** (\`SIMS_SPLASH_SECONDS=30\` in \`sims.cfg\`, press \`Start\` to skip anytime).
-          * **60 FPS Hardware-Composited \`.cur\` Cursor Overlay** on Mali-G31 GLES2 KMSDRM with \`Y\` 1:1 Pixel Zoom toggle.
-          * **Zero-Sysroot Native Host** (\`5.4 MiB\`, Wasmtime 51 runtime-only, zero Cranelift symbols).
+          * **M3.15 E2 Panning & FFI Breakthrough**: Whole-function ARM64 NEON SPR2 & Floor/Terrain rasterizers, 0-FFI inline Wasm leaf kernels, and isometric top-cull / empty-tile fast-skip push Dense Pan to **\`8–12–16 FPS\`** (Play), **\`10–14–16 FPS\`** (Pause), **\`16–20–24 FPS\`** (Buy), and **\`43–60 FPS\`** Live Play at **\`293–322 MiB\` RSS**.
+          * **Configurable \`10 / 15 / 20 / 30 / 60\` FPS Cap** (\`SIMS_FPS_CAP\` + \`guest\`/\`both\` mode in \`Sims_Config.sh\`) for smooth pacing or extended battery life.
+          * **Native Thai Localization by Default** (\`SIMS_LANG="Thai"\`, pure-Rust \`CP874\` + \`rustybuzz\` GDI \`DrawTextA\` shaper with bundled \`NotoLoopedThai\` fonts; switchable to \`USEnglish\` in \`Sims_Config.sh\`).
+          * **~3–4.5 s Warm-Start Boot** (\`warmboot.snap\` v5, automatic post-save refresh) with scrolling Nostalgic Splash (\`Start\` to skip), 60 FPS GLES2 \`.cur\` overlay, \`R3\` On-Screen Keyboard (OSK), \`Select + R3\` 1:1 Pixel Zoom, and \`Sims_Config.sh\` on-device remapper.
+          * **Zero-Sysroot Native Host** (\`6.6 MiB\`, Wasmtime 51 runtime-only, zero Cranelift symbols).
+
+          > **Upgrading from v0.2.0?** Rebuild \`sims_guest.{aarch64.cwasm,meta.json,blocks.bin}\` with the matching \`${TAG}\` \`sims-builder\` to activate the new M3.15 E2 kernels (\`warmboot.snap\` will auto-regenerate once on first boot).
 
           ## Quick Start
           1. Extract \`sims-r36h-${TAG}.zip\` into \`/roms/ports/\` on your R36H/R36S SD card.
@@ -263,6 +269,6 @@ jobs:
           else
             gh release create "$TAG" dist/* \
               --prerelease \
-              --title "The Sims 1 R36H/R36S Native ARM64 Port ${TAG} (Phase 1 MVP)" \
+              --title "The Sims 1 R36H/R36S Native ARM64 Port ${TAG}" \
               --notes-file release_notes.md
           fi
