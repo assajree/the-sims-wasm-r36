@@ -13,6 +13,7 @@
 //! - `b12` = Select           -> `Space` (Switch Sim / Rotate Object)
 //! - `b13` = Start            -> `P` (Pause / Resume) & Skip Nostalgic Splash
 //! - `Select + Start`         -> Clean Quit
+//! - `Select + L2`            -> Manual Warm-Start Snapshot (`warmboot.snap`)
 //! - `b14` = L3               -> Floor Up/Down toggle (`PageUp` / `PageDown`)
 //! - `b15` = R3               -> Toggle On-Screen Keyboard (`Select + R3` = 1:1 Pixel Zoom)
 
@@ -278,6 +279,7 @@ pub struct SdlInputState {
     select_combo_used: bool,
     start_combo_used: bool,
     start_just_pressed: bool,
+    manual_snap_requested: bool,
     /// `0=Pause, 1=Speed1, 2=Speed2, 3=Speed3`
     game_speed: u8,
     /// Last non-paused play speed (`1`, `2`, or `3`) restored when resuming via Start.
@@ -439,6 +441,7 @@ impl SdlInputState {
             select_combo_used: false,
             start_combo_used: false,
             start_just_pressed: false,
+            manual_snap_requested: false,
             game_speed: 1,
             last_play_speed: 1,
             ui_mode: 0,
@@ -816,6 +819,74 @@ impl SdlInputState {
         }
     }
 
+    /// Consume a pending manual snapshot hotkey request (`Select + L2`).
+    pub fn take_manual_snap_request(&mut self) -> bool {
+        std::mem::take(&mut self.manual_snap_requested)
+    }
+
+    /// Drain SDL2 events while a warm-start snapshot is being written:
+    /// - Blocks all game mouse/key/hotkey events so accidental presses cannot fire on resume.
+    /// - Keeps `Select + Start` clean quit responsive and updates button/stick release state
+    ///   so releasing `Select + L2` never triggers `Select`'s release action afterwards.
+    pub fn poll_while_saving(&mut self) -> bool {
+        let mut ev = SDL_Event::default();
+        let mut quit = false;
+        unsafe {
+            while (self.sdl.poll_event)(&mut ev) != 0 {
+                match ev.event_type() {
+                    SDL_QUIT => quit = true,
+                    SDL_JOYAXISMOTION => {
+                        let (axis, val) = ev.joy_axis();
+                        let norm = (val as f32) / 32767.0;
+                        match axis {
+                            0 => self.stick_lx = norm,
+                            1 => self.stick_ly = norm,
+                            2 => self.stick_rx = norm,
+                            3 => self.stick_ry = norm,
+                            _ => {}
+                        }
+                    }
+                    SDL_JOYBUTTONDOWN | SDL_JOYBUTTONUP => {
+                        let down = ev.event_type() == SDL_JOYBUTTONDOWN;
+                        match ev.joy_button() {
+                            12 => {
+                                if down {
+                                    self.btn_select = true;
+                                    self.select_combo_used = true;
+                                    if self.btn_start {
+                                        self.start_combo_used = true;
+                                        quit = true;
+                                    }
+                                } else {
+                                    self.btn_select = false;
+                                    self.select_combo_used = false;
+                                }
+                            }
+                            13 => {
+                                if down {
+                                    self.btn_start = true;
+                                    self.start_combo_used = true;
+                                    if self.btn_select {
+                                        self.select_combo_used = true;
+                                        quit = true;
+                                    }
+                                } else {
+                                    self.btn_start = false;
+                                    self.start_combo_used = false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Ensure no held mouse buttons or queued pan keys leak once snapshot finishes.
+        self.mouse_buttons = 0;
+        quit
+    }
+
     /// Poll SDL2 events, update virtual mouse cursor, push `InputEvent`s, and return
     /// `true` if the user requested a clean quit.
     pub fn poll(
@@ -1008,7 +1079,15 @@ impl SdlInputState {
                                 3 => self.trigger_action(self.bindings.y, down, false, queue),
                                 4 => self.trigger_action(self.bindings.l1, down, false, queue),
                                 5 => self.trigger_action(self.bindings.r1, down, false, queue),
-                                6 => self.trigger_action(self.bindings.l2, down, false, queue),
+                                6 => {
+                                    // Select + L2 triggers manual warmboot.snap capture without firing L2 or Select action.
+                                    if down && self.btn_select {
+                                        self.select_combo_used = true;
+                                        self.manual_snap_requested = true;
+                                    } else if !self.btn_select {
+                                        self.trigger_action(self.bindings.l2, down, false, queue);
+                                    }
+                                }
                                 7 => self.trigger_action(self.bindings.r2, down, false, queue),
                                 // R36H GO-Super Gamepad D-Pad buttons (Camera panel: Up/Down=Zoom, Left/Right=Rotate)
                                 8 => {

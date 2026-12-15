@@ -402,6 +402,10 @@ pub struct SdlGlesDisplay {
     fps_tex_w: u32,
     fps_tex_h: u32,
     fps_text: String,
+    status_tex: u32,
+    status_tex_w: u32,
+    status_tex_h: u32,
+    status_text: String,
     osk_tex: u32,
     osk_tex_version: u64,
     u_uv_rect: i32,
@@ -509,6 +513,10 @@ impl SdlGlesDisplay {
             fps_tex_w: 0,
             fps_tex_h: 0,
             fps_text: String::new(),
+            status_tex: p.status_tex,
+            status_tex_w: 0,
+            status_tex_h: 0,
+            status_text: String::new(),
             osk_tex: p.osk_tex,
             osk_tex_version: 0,
             u_uv_rect: p.u_uv_rect,
@@ -739,7 +747,18 @@ impl SdlGlesDisplay {
         }
 
         if !self.fps_text.is_empty() && self.fps_tex_w > 0 && self.fps_tex_h > 0 {
-            self.draw_fps_overlay(draw_w, draw_h);
+            self.draw_osd_badge(self.fps_tex, self.fps_tex_w, self.fps_tex_h, draw_w, draw_h, true);
+        }
+
+        if !self.status_text.is_empty() && self.status_tex_w > 0 && self.status_tex_h > 0 {
+            self.draw_osd_badge(
+                self.status_tex,
+                self.status_tex_w,
+                self.status_tex_h,
+                draw_w,
+                draw_h,
+                false,
+            );
         }
 
         unsafe {
@@ -779,14 +798,58 @@ impl SdlGlesDisplay {
         }
     }
 
-    fn draw_fps_overlay(&mut self, draw_w: i32, draw_h: i32) {
+    /// Update the top-left hardware-composited status badge (e.g. `SAVING...` / `SNAP ERR`).
+    pub fn set_status_overlay(&mut self, text: Option<&str>) {
+        let Some(s) = text else {
+            self.status_text.clear();
+            return;
+        };
+        if self.status_text == s {
+            return;
+        }
+        self.status_text.clear();
+        self.status_text.push_str(s);
+
+        let (w, h, rgba) = render_osd_badge(s);
+        self.status_tex_w = w;
+        self.status_tex_h = h;
+        unsafe {
+            (self.gl.bind_texture)(GL_TEXTURE_2D, self.status_tex);
+            (self.gl.pixel_store_i)(GL_UNPACK_ALIGNMENT, 1);
+            (self.gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as i32,
+                w as i32,
+                h as i32,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                rgba.as_ptr() as *const c_void,
+            );
+        }
+    }
+
+    fn draw_osd_badge(
+        &mut self,
+        tex: u32,
+        tex_w: u32,
+        tex_h: u32,
+        draw_w: i32,
+        draw_h: i32,
+        align_right: bool,
+    ) {
         let dw = draw_w.max(1) as f32;
         let dh = draw_h.max(1) as f32;
         let scale = 2.0f32;
-        let bw = self.fps_tex_w as f32 * scale;
-        let bh = self.fps_tex_h as f32 * scale;
-        let x1 = dw - 6.0;
-        let x0 = x1 - bw;
+        let bw = tex_w as f32 * scale;
+        let bh = tex_h as f32 * scale;
+        let (x0, x1) = if align_right {
+            let x1 = dw - 6.0;
+            (x1 - bw, x1)
+        } else {
+            (6.0, 6.0 + bw)
+        };
         let y0 = 6.0;
         let y1 = y0 + bh;
 
@@ -807,7 +870,7 @@ impl SdlGlesDisplay {
         let uv_offset = (2 * std::mem::size_of::<f32>()) as *const c_void;
 
         unsafe {
-            (self.gl.bind_texture)(GL_TEXTURE_2D, self.fps_tex);
+            (self.gl.bind_texture)(GL_TEXTURE_2D, tex);
             (self.gl.enable)(GL_BLEND);
             (self.gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             (self.gl.uniform_4f)(self.u_uv_rect, 0.0, 0.0, 1.0, 1.0);
@@ -987,6 +1050,7 @@ impl Drop for SdlGlesDisplay {
             (self.gl.delete_textures)(1, &self.texture);
             (self.gl.delete_textures)(1, &self.cursor_tex);
             (self.gl.delete_textures)(1, &self.fps_tex);
+            (self.gl.delete_textures)(1, &self.status_tex);
             (self.gl.delete_textures)(1, &self.osk_tex);
             (self.gl.delete_buffers)(1, &self.vbo);
             (self.gl.delete_buffers)(1, &self.cursor_vbo);
@@ -1027,6 +1091,7 @@ struct GlesPipeline {
     texture: u32,
     cursor_tex: u32,
     fps_tex: u32,
+    status_tex: u32,
     osk_tex: u32,
     u_uv_rect: i32,
     u_world_bounds: i32,
@@ -1142,6 +1207,14 @@ fn init_gles_pipeline(gl: &Gles2, linear_filter: bool) -> Result<GlesPipeline> {
         (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+        let mut status_tex = 0u32;
+        (gl.gen_textures)(1, &mut status_tex);
+        (gl.bind_texture)(GL_TEXTURE_2D, status_tex);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (gl.tex_parameter_i)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
         let mut osk_tex = 0u32;
         (gl.gen_textures)(1, &mut osk_tex);
         (gl.bind_texture)(GL_TEXTURE_2D, osk_tex);
@@ -1162,6 +1235,7 @@ fn init_gles_pipeline(gl: &Gles2, linear_filter: bool) -> Result<GlesPipeline> {
             texture: tex,
             cursor_tex,
             fps_tex,
+            status_tex,
             osk_tex,
             u_uv_rect,
             u_world_bounds,
@@ -1222,11 +1296,36 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
         '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
         '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
         'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
         'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
         'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
         _ => [0; 7],
     }
 }
@@ -1342,5 +1441,22 @@ mod tests {
         // Verify '/' glyph has lit yellow pixels (not blank fallback).
         let slash_rows = glyph_5x7('/');
         assert!(slash_rows.iter().any(|&r| r != 0));
+    }
+
+    #[test]
+    fn osd_badge_renders_snapshot_status_messages() {
+        for msg in ["SAVING...", "SNAP ERR"] {
+            let (w, h, rgba) = render_osd_badge(msg);
+            assert!(w > 30 && h == 11);
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            for ch in msg.chars().filter(|c| !c.is_whitespace()) {
+                assert!(
+                    glyph_5x7(ch).iter().any(|&r| r != 0),
+                    "missing 5x7 glyph for '{ch}' in '{msg}'"
+                );
+            }
+            // Verify lit yellow pixels exist in RGBA output.
+            assert!(rgba.chunks_exact(4).any(|px| px[0] == 255 && px[1] == 240));
+        }
     }
 }

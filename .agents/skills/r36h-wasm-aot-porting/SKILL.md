@@ -6,6 +6,8 @@ description: >-
   (`rust:*-slim`) and Wasmtime 51. Use when compiling Rust in Docker, matching
   Wasmtime AOT runtime-only features without Cranelift, configuring zero-sysroot
   SDL2/GLES2 KMSDRM + ALSA launchers, sharing linear memory across guest threads,
+  implementing multi-core LZ4 warm-start snapshots, Win32 modal-guarded auto-refresh,
+  stall-safe DirectSound streaming audio,
   adding zero-sysroot pure-Rust Win32 GDI Thai/Unicode text rendering (CP874 +
   DrawTextA), building GLES2 gamepad overlays/on-screen keyboards (OSK), running
   read-only Docker headless tests, or smoke-testing builds on R36H over SSH.
@@ -81,17 +83,11 @@ description: >-
   - Skip redundant `glTexSubImage2D` uploads when `frame.seq == last_uploaded_seq` and use non-blocking `try_take_frame()` in the VSync loop so analog cursor movement stays at 60 FPS even when the guest renders at 5–7 FPS.
   - Render the cursor at **Screen-Pixel 1:1** (`sprite_px * scale` snapped with `.round()` on the `640×480` screen, `GL_NEAREST`, alpha-blended via `GL_SRC_ALPHA / GL_ONE_MINUS_SRC_ALPHA`, mapped through `uv_rect`) so edges stay razor-sharp in both `0.8×` fit and `1:1` zoom modes.
 
-## 8. Boot Profiling, Read-Only `mmap` I/O & Warm-Start Snapshots (x86_64 <-> ARM64)
-- **Profile before tuning**: Sample `env.blockTrace(guest_va)` + per-API exec/wait + `FdPool` I/O counts (`--profile-boot`) to isolate real bottlenecks.
-- **Avoid read amplification on `.far`/`.iff` random seeks**: Do NOT use large user-space read-ahead blocks (e.g. `128 KiB`) for tiny ~222 B random archive header reads. Use read-only `libc::mmap(PROT_READ, MAP_PRIVATE)` (`MMAP_POOL_CAPACITY = 96..128`) + stack-buffered zero-copy `ReadFile` (`<= 4 KiB`) + persistent VFS index cache (`vfs_index_v1.json`) + `BTreeMap::range` for `FindFirstFileA`.
-- **Zero-allocation Win32 dispatch**: Use stack `[u32; 16]` args, borrow `&Binding`, lazy-sync `SharedGuestMemory` via `committed_bytes()`, inline `Interlocked*`, and skip full `service_host_locked` on uncontended `LeaveCriticalSection`.
-- **Architecture-independent Warm-Start Snapshot**:
-  - Guest 32-bit RAM, 16 Wasm register globals, `fpuControl`, and `sims_runtime::{Process, Kernel}` are identical across x86_64 and ARM64.
-  - Resume mid-function without Wasm stack serialization via `RESUME_NEXT` + compact `sims_guest.blocks.bin` (`blocksByFunc`) + `runAt` loop; store coalesced non-zero 4 KiB RAM runs for direct sequential restore (~4.5s total boot on R36H vs ~235s cold boot).
-  - Re-link `Display`, `Events`, `Registry`, `Files` lazy readers, and `CursorState` handles on restore; carry `mono_offset_ms` so Win32/audio clocks stay monotonic.
-  - **In-game Exit `options.iff` trap**: `Sims.exe` appends ~3.6 KiB `UserData/options.iff` to `save_journal.sms1` on exit. Validate journal compatibility via append-only prefix CRC32 (tolerating `<= 8–16 KiB` tails) and auto-refresh the snapshot ~2.5s after real house saves at a clean `PeekMessageA` boundary.
-  - **`bincode` positional compatibility trap**: `bincode` does **not** support `#[serde(default)]` for newly added fields — adding a serialized field to `Surface`/`Graphics`/`Kernel` breaks existing `warmboot_v1.snap` files (`Found an Option discriminant that wasn't 0 or 1`) and forces a ~3–4 min cold boot. Mark runtime-only flags `#[serde(skip)]` (or `#[serde(skip, default = "...")]`) and flush any deferred state before saving a snapshot.
-  - **Stale snapshot when `func_count` is unchanged**: Checking only `version`, `lang`, `entry`, `func_count`, and journal CRC does not detect compiler/kernel codegen changes that preserve function count — store a `blocks_crc32` (of `sims_guest.blocks.bin`) + bump `SNAP_VERSION` in `SnapshotHeader` to auto-invalidate stale snapshots, and zero-clear any volatile host-reserved guest RAM caches (e.g., `$idxOf` cache) on restore.
+## 8. Boot I/O, Multi-Core LZ4 Warm-Start Snapshots & Stall-Safe DirectSound Audio
+- **Read-only `mmap` I/O & Zero-Alloc Dispatch**: Avoid read amplification on `.far`/`.iff` random seeks by using read-only `libc::mmap` (`MMAP_POOL_CAPACITY = 96..128`), stack-buffered `ReadFile`, persistent `vfs_index_v1.json`, and stack `[u32; 16]` Win32 dispatch.
+- **Multi-Core LZ4 Warm-Start (`SNAP_VERSION = 6`)**: Compress `Process`/`Kernel` (`postcard`) and `<= 2 MiB` non-zero 4 KiB RAM chunks in parallel via `lz4_flex` + `std::thread::scope`, keeping `SnapshotHeader` uncompressed; mark runtime-only fields `#[serde(skip)]` so positional `postcard` snapshots stay compatible without Cold Boot.
+- **Vtable Modal Guard & Stall-Safe Audio**: Never guard auto-refresh with `gWinMgr + 0x24 != 0` alone (top-level neighborhoods also run inside `DoModal`) — inspect vtables against `BLOCKED_MODAL_VTABLES` and continuously reset the `1.2s` settle timer while a modal is open. Anchor looping DirectSound `GetCurrentPosition()` to `mixer::mix()`'s `buffer.read` (`<= 120 ms` clamp) and pause the host virtual clock across snapshot saves to prevent post-stall audio stutter.
+- **Full Warm-Start & Audio Reference**: See [references/warmboot-and-audio.md](./references/warmboot-and-audio.md) for the complete runbook (SMS1 net no-op validation, `Select + L2` quiet KMSDRM pause & minimalist `SAVING...` OSD, `poll_while_saving`, and `[audio-track]` diagnostics).
 
 ## 9. Copyright-Safe GitHub Releases, Cross-Platform `sims-builder` & `playfe` Packaging
 - **Legal asset split**: Distribute only open-source port files (`sims-r36h-<tag>.zip`: `sims.sh`, `images/sims-thumb.png`, `sims/sims-r36h.aarch64`, `sims/sims.cfg`) and standalone PC compiler binaries (`sims-builder-win-x86_64.exe`, `sims-builder-linux-x86_64`) + `SHA256SUMS.txt`. **Never** distribute `.wasm`/`.cwasm` compiled from EA binaries.

@@ -19,6 +19,7 @@ base64 = "0.23.1"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 libc = "0.2"
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 png = "0.17"
 postcard = { version = "1", features = ["use-std"] }
 rustybuzz = "0.20"

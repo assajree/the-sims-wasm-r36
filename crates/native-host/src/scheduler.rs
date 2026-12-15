@@ -29,10 +29,10 @@ use sims_compiler::ModuleMetadata;
 use sims_runtime::kernel::{ExceptionAction, ExecutionDescriptor, Kernel, ScheduleOutcome};
 use sims_runtime::{CallOutcome, Process};
 use std::cell::UnsafeCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,6 +45,129 @@ use wasmtime::{
 /// Cooperative execution slice for main thread before polling host services (audio/events).
 const SLICE_MS: u64 = 8;
 const WAIT_POLL_MS: u64 = 5;
+
+/// Global `gWinMgr` pointer in `Sims.exe` (Complete Collection v1.9.1.0).
+/// Inside `gWinMgr::DoModal` (`0x5daa44`), active modal windows — BOTH top-level neighborhood
+/// screens (`cWinNeighborhood`, `cWinDowntown`, `cWinVacation`, `cWinStudiotown`, `cWinMagicland`)
+/// AND transient modals/dialogs — are stored at `gWinMgr + 0x24` and `gWinMgr + 0x28`.
+const G_WIN_MGR_PTR: u32 = 0x006f_e8f4;
+const G_WIN_MGR_MODAL_CUR_OFF: u32 = 0x24;
+const G_WIN_MGR_MODAL_ROOT_OFF: u32 = 0x28;
+
+/// Verified `Sims.exe` vtables for transient modal UI screens and confirmation dialogs where
+/// auto-refresh snapshots must be deferred (Select-A-Family, Create-A-Family, Create-A-Sim,
+/// Pet Select, and modal dialogs). Top-level neighborhood maps (`0x670714`, `0x6708c4`,
+/// `0x667060`, `0x670064`, `0x670fb8`, `0x670e10`, `0x670564`) and In-Lot (`0`) are allowed.
+const BLOCKED_MODAL_VTABLES: &[u32] = &[
+    0x0067_0c70, 0x0067_0c40, // cWinPickFamily (Select-A-Family)
+    0x0066_fd08, 0x0066_fcd8, // cWinDesignFamily (Create-A-Family)
+    0x0066_fb24, 0x0066_faf4, // cWinDesignCharacter (Create-A-Sim)
+    0x0066_c990, 0x0066_c980, // cWinPetSelectDlg (Pet Select)
+    0x0066_a9e0, 0x0066_a9d0, // cWinClothingChoiceDlg
+    0x0066_ed40, 0x0066_ed30, // cWinTransformMeDlg
+    0x0067_41a4, 0x0067_4194, // cTSWinMsgBox
+    0x0066_ad20, 0x0066_ab80, // cTSWinDlg
+    0x0067_45e8, 0x0067_45b8, // cTSWinGenDlg
+    0x0066_cd10, 0x0066_cd00, // cWinPictureDialog
+    0x0066_d074, 0x0066_d064, // cWinPictureSplashDialog
+    0x0066_d224, 0x0066_d214, // cWinProgressPictureDialog
+    0x0066_d3d4, 0x0066_d3c4, // cWinRadioDialogBox
+    0x0066_9fd4,              // cWinBudgetDlg
+    0x0066_b59c,              // cWinEditDTLotDesc
+];
+
+pub const SNAP_OSD_IDLE: u8 = 0;
+pub const SNAP_OSD_SAVING: u8 = 1;
+pub const SNAP_OSD_OK: u8 = 2;
+pub const SNAP_OSD_ERR: u8 = 3;
+
+/// Return the vtable of the active `gWinMgr::DoModal` window (`modal_cur`, falling back to
+/// `modal_root`), or `0` when no modal window is active (e.g. In-Lot or pre-init).
+fn active_modal_vtable(shared_mem: &SharedGuestMemory) -> u32 {
+    let Ok(win_mgr) = shared_mem.read_u32(G_WIN_MGR_PTR) else {
+        return 0;
+    };
+    if win_mgr == 0 {
+        return 0;
+    }
+    let modal_cur = shared_mem
+        .read_u32(win_mgr.wrapping_add(G_WIN_MGR_MODAL_CUR_OFF))
+        .unwrap_or(0);
+    let ptr = if modal_cur != 0 {
+        modal_cur
+    } else {
+        shared_mem
+            .read_u32(win_mgr.wrapping_add(G_WIN_MGR_MODAL_ROOT_OFF))
+            .unwrap_or(0)
+    };
+    if ptr == 0 {
+        return 0;
+    }
+    shared_mem.read_u32(ptr).unwrap_or(0)
+}
+
+/// Check both `gWinMgr + 0x24` (`modal_cur`) and `gWinMgr + 0x28` (`modal_root`) against
+/// `BLOCKED_MODAL_VTABLES`, returning the matching transient modal vtable if present.
+fn blocked_modal_vtable(shared_mem: &SharedGuestMemory) -> Option<u32> {
+    let Ok(win_mgr) = shared_mem.read_u32(G_WIN_MGR_PTR) else {
+        return None;
+    };
+    if win_mgr == 0 {
+        return None;
+    }
+    for off in [G_WIN_MGR_MODAL_CUR_OFF, G_WIN_MGR_MODAL_ROOT_OFF] {
+        let ptr = shared_mem.read_u32(win_mgr.wrapping_add(off)).unwrap_or(0);
+        if ptr != 0 {
+            let vt = shared_mem.read_u32(ptr).unwrap_or(0);
+            if BLOCKED_MODAL_VTABLES.contains(&vt) {
+                return Some(vt);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn advance_virtual_clock_ms(
+    mono_offset_ms: f64,
+    elapsed_ms: f64,
+    clock_pause_ms: f64,
+    last_mono_ms: &mut f64,
+) -> f64 {
+    let raw = mono_offset_ms + elapsed_ms - clock_pause_ms;
+    if raw < *last_mono_ms {
+        *last_mono_ms
+    } else {
+        *last_mono_ms = raw;
+        raw
+    }
+}
+
+fn read_utf16_z(process: &Process<HostMemory>, addr: u32, max_units: usize) -> String {
+    if addr == 0 {
+        return String::new();
+    }
+    let mut units = Vec::new();
+    for off in 0..max_units as u32 {
+        let mut bytes = [0u8; 2];
+        if process.read(addr.wrapping_add(off * 2), &mut bytes).is_err() {
+            break;
+        }
+        let unit = u16::from_le_bytes(bytes);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// Returns `true` when `Sims.exe` currently has a transient modal screen or dialog open
+/// (Select-A-Family, Create-A-Family, Create-A-Sim, Pet Select, or confirmation dialog).
+/// Top-level neighborhood maps and In-Lot return `false`.
+fn is_transient_modal_open(shared_mem: &SharedGuestMemory) -> bool {
+    blocked_modal_vtable(shared_mem).is_some()
+}
 
 #[derive(Debug)]
 pub struct GuestThreadExit(pub u32);
@@ -77,9 +200,11 @@ pub struct RuntimeCore {
     pub kernel: Kernel,
     pub storage: SaveStorage,
     last_mono_ms: f64,
+    clock_pause_ms: f64,
     last_audio_mix_ms: f64,
     next_frame_deadline: Option<Instant>,
     frame_published_since_pace: bool,
+    looping_ds_buffers: HashSet<u32>,
 }
 
 #[derive(Clone)]
@@ -121,6 +246,8 @@ pub struct SharedHost {
     post_loader_frames: AtomicU32,
     snapshot_saved: AtomicBool,
     dirty_since_snap: AtomicBool,
+    manual_snap_requested: AtomicBool,
+    snap_osd_state: AtomicU8,
     last_write_instant: Mutex<Option<Instant>>,
     last_snap_journal: Mutex<(u64, u32)>,
     calls_count: AtomicU64,
@@ -183,6 +310,8 @@ impl SharedHost {
             post_loader_frames: AtomicU32::new(0),
             snapshot_saved: AtomicBool::new(already_restored),
             dirty_since_snap: AtomicBool::new(false),
+            manual_snap_requested: AtomicBool::new(false),
+            snap_osd_state: AtomicU8::new(SNAP_OSD_IDLE),
             last_write_instant: Mutex::new(None),
             last_snap_journal: Mutex::new(init_journal),
             calls_count: AtomicU64::new(0),
@@ -201,9 +330,11 @@ impl SharedHost {
                 kernel,
                 storage,
                 last_mono_ms: mono_offset_ms,
+                clock_pause_ms: 0.0,
                 last_audio_mix_ms: 0.0,
                 next_frame_deadline: None,
                 frame_published_since_pace: false,
+                looping_ds_buffers: HashSet::new(),
             }),
         })
     }
@@ -216,6 +347,39 @@ impl SharedHost {
             st.abort_reason = Some(msg);
         }
         self.turn_cv.notify_all();
+    }
+
+    /// Trigger an immediate manual `warmboot.snap` capture (e.g. `Select + L2`).
+    /// Returns `true` if the snapshot subsystem is ready and accepted the request.
+    pub fn request_manual_snapshot(&self) -> bool {
+        if self.snapshot_cfg.is_none() || !self.loader_finished.load(Ordering::Acquire) {
+            return false;
+        }
+        self.snap_osd_state.store(SNAP_OSD_SAVING, Ordering::Release);
+        self.manual_snap_requested.store(true, Ordering::Release);
+        true
+    }
+
+    /// Current snapshot OSD state (`SNAP_OSD_IDLE` / `SAVING` / `OK` / `ERR`).
+    #[inline]
+    pub fn snap_osd_state(&self) -> u8 {
+        self.snap_osd_state.load(Ordering::Acquire)
+    }
+
+    /// Acknowledge a terminal `SNAP_OSD_OK` / `SNAP_OSD_ERR` state without clobbering a new save.
+    pub fn clear_snap_osd_done(&self) {
+        let _ = self.snap_osd_state.compare_exchange(
+            SNAP_OSD_OK,
+            SNAP_OSD_IDLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let _ = self.snap_osd_state.compare_exchange(
+            SNAP_OSD_ERR,
+            SNAP_OSD_IDLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// Pace the main guest thread (`tid == 1`) after publishing a frame to honor `--fps-cap`.
@@ -244,7 +408,7 @@ impl SharedHost {
         loop {
             self.check_abort()?;
             let cur = Instant::now();
-            if cur >= deadline {
+            if cur >= deadline || self.manual_snap_requested.load(Ordering::Acquire) {
                 break;
             }
             let chunk = deadline
@@ -344,18 +508,17 @@ impl SharedHost {
         &mut *self.core.get()
     }
 
-    /// Strictly non-decreasing monotonic milliseconds since host start (preserving warm-snapshot offset).
+    /// Strictly non-decreasing monotonic milliseconds since host start (preserving warm-snapshot offset
+    /// and excluding wall time spent paused inside `save_warm_snapshot`).
     /// Caller must hold cooperative turn.
     unsafe fn monotonic_ms_locked(&self) -> f64 {
         let core = self.core_mut();
-        let raw = self.mono_offset_ms + self.start_instant.elapsed().as_secs_f64() * 1000.0;
-        let now = if raw < core.last_mono_ms {
-            core.last_mono_ms
-        } else {
-            core.last_mono_ms = raw;
-            raw
-        };
-        now
+        advance_virtual_clock_ms(
+            self.mono_offset_ms,
+            self.start_instant.elapsed().as_secs_f64() * 1000.0,
+            core.clock_pause_ms,
+            &mut core.last_mono_ms,
+        )
     }
 
     /// Perform periodic host housekeeping while holding the cooperative turn:
@@ -1530,6 +1693,68 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
                     "ShowCursor" => host.cursor.set_show_count(out as i32),
                     _ => {}
                 }
+            } else if api.dll == "quartz.dll" {
+                match api.name {
+                    "DG_Render" => {
+                        let path = read_utf16_z(&core.process, args[1], 260);
+                        println!(
+                            "[audio-track] t={:.2}s DG_Render obj={:#x} path={:?} rc={out:#x}",
+                            host.start_instant.elapsed().as_secs_f64(),
+                            args[0],
+                            path
+                        );
+                    }
+                    "DG_Run" | "DG_Pause" | "DG_Stop" => {
+                        println!(
+                            "[audio-track] t={:.2}s {} obj={:#x} rc={out:#x}",
+                            host.start_instant.elapsed().as_secs_f64(),
+                            api.name,
+                            args[0]
+                        );
+                    }
+                    "DG_Release" if out == 0 => {
+                        println!(
+                            "[audio-track] t={:.2}s DG_Release obj={:#x} (freed)",
+                            host.start_instant.elapsed().as_secs_f64(),
+                            args[0]
+                        );
+                    }
+                    _ => {}
+                }
+            } else if api.dll == "dsound.dll" {
+                match api.name {
+                    "DS_Buffer_12" if (args[3] & 1) != 0 => {
+                        if core.looping_ds_buffers.insert(args[0]) {
+                            println!(
+                                "[audio-track] t={:.2}s DS_Play(loop) buf={:#x} tid={tid} rc={out:#x} (active_loops={})",
+                                host.start_instant.elapsed().as_secs_f64(),
+                                args[0],
+                                core.looping_ds_buffers.len()
+                            );
+                        }
+                    }
+                    "DS_Buffer_18" => {
+                        if core.looping_ds_buffers.remove(&args[0]) {
+                            println!(
+                                "[audio-track] t={:.2}s DS_Stop(loop) buf={:#x} tid={tid} (active_loops={})",
+                                host.start_instant.elapsed().as_secs_f64(),
+                                args[0],
+                                core.looping_ds_buffers.len()
+                            );
+                        }
+                    }
+                    "DS_Buffer_2" if out == 0 => {
+                        if core.looping_ds_buffers.remove(&args[0]) {
+                            println!(
+                                "[audio-track] t={:.2}s DS_Release(loop) buf={:#x} tid={tid} (active_loops={})",
+                                host.start_instant.elapsed().as_secs_f64(),
+                                args[0],
+                                core.looping_ds_buffers.len()
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
             out
         }
@@ -1674,39 +1899,54 @@ fn finish_call(
     let new_esp = stack.wrapping_add(4 + api.stack_args * 4);
     let _ = regs[4].set(&mut ctx, Val::I32(new_esp as i32)); // esp
 
-    // Auto-capture warm-start snapshot:
-    // (A) Initial capture after cold boot once loader finishes + Neighborhood 1 renders >= 3 frames.
-    // (B) Post-save auto-refresh ~2.5s after a real house/family save (`save_journal.sms1` grew
-    //     beyond tiny `options.iff` writes), so subsequent launches never need to cold boot!
+    // Warm-start snapshot capture:
+    // (A) Manual hotkey (`Select + L2`): capture immediately regardless of screen.
+    // (B) Initial capture after cold boot once loader finishes + Neighborhood 1 renders >= 3 frames
+    //     with no transient modal dialog open (top-level Neighborhood vtables are allowed).
+    // (C) Post-save auto-refresh ~1.2s after a real house/family save (`save_journal.sms1` changed
+    //     beyond `options.iff` / cancelled temp files), ONLY when no transient modal dialog is open
+    //     (never on Select-A-Family, Create-A-Family, Create-A-Sim, or confirmation dialogs).
     if tid == 1
         && api.name == "PeekMessageA"
         && host.snapshot_cfg.is_some()
         && host.loader_finished.load(Ordering::Acquire)
     {
-        let should_capture = if !host.snapshot_saved.load(Ordering::Acquire) {
+        let manual = host.manual_snap_requested.swap(false, Ordering::AcqRel);
+        let should_capture = if manual {
+            true
+        } else if !host.snapshot_saved.load(Ordering::Acquire) {
             host.post_loader_frames.load(Ordering::Acquire) >= 3
+                && !is_transient_modal_open(&host.shared_mem)
         } else if host.dirty_since_snap.load(Ordering::Acquire) {
-            let settled = host
-                .last_write_instant
-                .lock()
-                .unwrap()
-                .map(|t| t.elapsed() >= Duration::from_millis(2500))
-                .unwrap_or(false);
-            if settled {
-                if let Some(cfg) = host.snapshot_cfg.as_ref() {
-                    let (prev_len, prev_crc) = *host.last_snap_journal.lock().unwrap();
-                    if journal_is_compatible(&cfg.save_dir, prev_len, prev_crc, 8_192) {
-                        // Only tiny options.iff write — no need to rewrite 134 MiB snapshot.
-                        host.dirty_since_snap.store(false, Ordering::Release);
-                        false
+            if is_transient_modal_open(&host.shared_mem) {
+                // Keep resetting the 1.2s settle window while a transient modal (Create/Select-A-Family,
+                // dialog) is open so closing the modal always lets Neighborhood render cleanly on screen
+                // for 1.2s before auto-refresh begins.
+                *host.last_write_instant.lock().unwrap() = Some(Instant::now());
+                false
+            } else {
+                let settled = host
+                    .last_write_instant
+                    .lock()
+                    .unwrap()
+                    .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                    .unwrap_or(false);
+                if settled {
+                    if let Some(cfg) = host.snapshot_cfg.as_ref() {
+                        let (prev_len, prev_crc) = *host.last_snap_journal.lock().unwrap();
+                        if journal_is_compatible(&cfg.save_dir, prev_len, prev_crc, 8_192) {
+                            // Only options.iff or cancelled temporary files — no need to rewrite snapshot.
+                            host.dirty_since_snap.store(false, Ordering::Release);
+                            false
+                        } else {
+                            true
+                        }
                     } else {
-                        true
+                        false
                     }
                 } else {
                     false
                 }
-            } else {
-                false
             }
         } else {
             false
@@ -1715,6 +1955,8 @@ fn finish_call(
         if should_capture {
             if let Some(cfg) = host.snapshot_cfg.as_ref() {
                 let is_refresh = host.snapshot_saved.load(Ordering::Acquire);
+                let modal_vt = active_modal_vtable(&host.shared_mem);
+                host.snap_osd_state.store(SNAP_OSD_SAVING, Ordering::Release);
                 let main_regs = snapshot_regs_i32(&regs, &mut ctx);
                 let fpu_val = ctx
                     .data()
@@ -1747,7 +1989,11 @@ fn finish_call(
                     let _ = core.kernel.sync_graphics_surfaces(&core.process);
                     core.kernel.sync_cs_from_guest(&core.process);
                     let mono_ms = host.monotonic_ms_locked();
-                    match save_warm_snapshot(
+                    let snap_wall_t0 = Instant::now();
+                    if let Some(ring) = &host.audio_ring {
+                        ring.clear();
+                    }
+                    let snap_res = save_warm_snapshot(
                         &cfg.path,
                         &cfg.save_dir,
                         &cfg.lang,
@@ -1760,15 +2006,30 @@ fn finish_call(
                         &host.shared_mem,
                         &core.process,
                         &core.kernel,
-                    ) {
+                    );
+                    core.clock_pause_ms += snap_wall_t0.elapsed().as_secs_f64() * 1000.0;
+                    core.next_frame_deadline = None;
+                    core.last_audio_mix_ms = 0.0;
+                    match snap_res {
                         Ok(()) => {
                             let new_stamp = save_journal_stamp(&cfg.save_dir);
                             *host.last_snap_journal.lock().unwrap() = new_stamp;
                             host.snapshot_saved.store(true, Ordering::Release);
                             host.dirty_since_snap.store(false, Ordering::Release);
-                            if is_refresh {
+                            host.snap_osd_state.store(SNAP_OSD_OK, Ordering::Release);
+                            if manual {
                                 println!(
-                                    "[snapshot] auto-refreshed after save (journal={}B:{:#x})",
+                                    "[snapshot] manual snapshot saved via Select+L2 (modal_vt={modal_vt:#x}, journal={}B:{:#x})",
+                                    new_stamp.0, new_stamp.1
+                                );
+                            } else if is_refresh {
+                                println!(
+                                    "[snapshot] auto-refreshed after save (modal_vt={modal_vt:#x}, journal={}B:{:#x})",
+                                    new_stamp.0, new_stamp.1
+                                );
+                            } else {
+                                println!(
+                                    "[snapshot] initial cold-boot snapshot captured (modal_vt={modal_vt:#x}, journal={}B:{:#x})",
                                     new_stamp.0, new_stamp.1
                                 );
                             }
@@ -1777,6 +2038,7 @@ fn finish_call(
                             eprintln!("[snapshot] save failed: {e:?}");
                             host.snapshot_saved.store(true, Ordering::Release);
                             host.dirty_since_snap.store(false, Ordering::Release);
+                            host.snap_osd_state.store(SNAP_OSD_ERR, Ordering::Release);
                         }
                     }
                 }
@@ -2498,5 +2760,81 @@ mod frame_pacer_tests {
             bg_count >= 10,
             "expected bg thread tid=2 to run freely during 30 FPS pacing, only ran {bg_count} times"
         );
+    }
+
+    #[test]
+    fn modal_dialog_guard_reads_g_win_mgr_modal_slots() {
+        let mem = SharedGuestMemory::new(16 * 1024 * 1024).unwrap();
+        mem.ensure_bytes(10 * 1024 * 1024).unwrap();
+
+        let win_mgr = 0x0080_0000u32;
+        let obj_cur = 0x0081_0000u32;
+        let obj_root = 0x0082_0000u32;
+
+        // 1. gWinMgr == 0 (uninitialized) -> not transient modal.
+        mem.write_u32(G_WIN_MGR_PTR, 0).unwrap();
+        assert!(!is_transient_modal_open(&mem));
+        assert_eq!(active_modal_vtable(&mem), 0);
+
+        // 2. gWinMgr valid, both modal slots 0 (In-Lot) -> allowed.
+        mem.write_u32(G_WIN_MGR_PTR, win_mgr).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_CUR_OFF, 0).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_ROOT_OFF, 0).unwrap();
+        assert!(!is_transient_modal_open(&mem));
+        assert_eq!(active_modal_vtable(&mem), 0);
+
+        // 3. Top-level neighborhood/town maps via DoModal -> ALLOWED!
+        for nhood_vt in [0x0067_0714u32, 0x0067_0564u32] {
+            mem.write_u32(obj_cur, nhood_vt).unwrap();
+            mem.write_u32(win_mgr + G_WIN_MGR_MODAL_CUR_OFF, obj_cur).unwrap();
+            mem.write_u32(win_mgr + G_WIN_MGR_MODAL_ROOT_OFF, obj_cur).unwrap();
+            assert!(!is_transient_modal_open(&mem));
+            assert_eq!(active_modal_vtable(&mem), nhood_vt);
+        }
+
+        // 4. cWinPickFamily (0x0067_0c70) active in +0x24 -> BLOCKED!
+        mem.write_u32(obj_cur, 0x0067_0c70).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_CUR_OFF, obj_cur).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_ROOT_OFF, 0).unwrap();
+        assert!(is_transient_modal_open(&mem));
+
+        // 5. cWinDesignFamily (0x0066_fd08) active in +0x24 -> BLOCKED!
+        mem.write_u32(obj_cur, 0x0066_fd08).unwrap();
+        assert!(is_transient_modal_open(&mem));
+
+        // 6. cTSWinMsgBox (0x0067_41a4) active in +0x28 -> BLOCKED!
+        mem.write_u32(obj_cur, 0x0067_0714).unwrap(); // cWinNeighborhood in +0x24
+        mem.write_u32(obj_root, 0x0067_41a4).unwrap(); // MsgBox in +0x28
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_ROOT_OFF, obj_root).unwrap();
+        assert!(is_transient_modal_open(&mem));
+
+        // 7. Return back to cWinNeighborhood (0x0067_0714) -> ALLOWED!
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_CUR_OFF, obj_cur).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_ROOT_OFF, obj_cur).unwrap();
+        assert!(!is_transient_modal_open(&mem));
+    }
+
+    #[test]
+    fn virtual_clock_pause_keeps_monotonic_time_across_snapshot_stall() {
+        let offset = 10_000.0;
+        let mut last = offset;
+        let mut pause = 0.0;
+
+        // Normal advance to +500 ms.
+        let t1 = advance_virtual_clock_ms(offset, 500.0, pause, &mut last);
+        assert_eq!(t1, 10_500.0);
+
+        // Snapshot writes for 1,800 ms wall time -> clock_pause_ms absorbs exact stall.
+        pause += 1_800.0;
+        let t2 = advance_virtual_clock_ms(offset, 2_300.0, pause, &mut last);
+        assert_eq!(t2, 10_500.0);
+
+        // Even if measured elapsed is slightly noisy (< last_mono_ms), clock stays monotonic.
+        let t3 = advance_virtual_clock_ms(offset, 2_295.0, pause, &mut last);
+        assert_eq!(t3, 10_500.0);
+
+        // Next 20 ms advances cleanly from 10_500 -> 10_520.
+        let t4 = advance_virtual_clock_ms(offset, 2_320.0, pause, &mut last);
+        assert_eq!(t4, 10_520.0);
     }
 }

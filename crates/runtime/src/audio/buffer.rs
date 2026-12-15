@@ -17,6 +17,8 @@ pub(super) struct Buffer {
     pub(super) write: u32,
     pub(super) pcm: Vec<f32>,
     pub(super) read: f64,
+    #[serde(skip)]
+    pub(super) mix_anchored: bool,
 }
 impl Buffer {
     pub(super) fn average(&self) -> u32 {
@@ -29,7 +31,17 @@ impl Buffer {
     }
     pub(super) fn position(&self, now: f64) -> u32 {
         let elapsed = if self.playing {
-            libm::floor((now - self.started) * self.average() as f64 / 1000.0) as u64
+            let raw_dt = (now - self.started).max(0.0);
+            // Once a looping streaming buffer is actively driven by `Audio::mix()`,
+            // clamp inter-mix wall-clock extrapolation to <= 120 ms so a guest/host
+            // stall (e.g. Create-A-Family load or snapshot save) never teleports
+            // GetCurrentPosition() out of phase with `self.read` before the next mix.
+            let dt = if self.looping && self.mix_anchored {
+                raw_dt.min(120.0)
+            } else {
+                raw_dt
+            };
+            libm::floor(dt * self.average() as f64 / 1000.0) as u64
         } else {
             0
         };
@@ -42,5 +54,6 @@ impl Buffer {
         self.base = 0;
         self.write = 0;
         self.read = 0.0;
+        self.mix_anchored = false;
     }
 }

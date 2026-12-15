@@ -38,7 +38,10 @@ use crate::linker::{
     HOST_FLAG_LOD_SHADOW_SKIP_COUNT_OFFSET, HOST_FLAG_PAN_LOD_OFFSET,
 };
 use crate::profiler::BootProfiler;
-use crate::scheduler::{run_main_thread, run_resumed_main_thread, SharedHost, SnapshotConfig};
+use crate::scheduler::{
+    run_main_thread, run_resumed_main_thread, SharedHost, SnapshotConfig, SNAP_OSD_ERR,
+    SNAP_OSD_OK, SNAP_OSD_SAVING,
+};
 use crate::sdl2_ffi::{SdlLib, SDL_INIT_AUDIO, SDL_INIT_EVENTS, SDL_INIT_JOYSTICK, SDL_INIT_VIDEO};
 use crate::smooth_pan::{PanLodMode, PanMode, SmoothPanState};
 use crate::snapshot::{file_crc32, try_load_warm_snapshot, ResumeMap};
@@ -691,6 +694,8 @@ fn main() -> Result<()> {
         let display_cap_interval = (fps_cap_mode == FpsCapMode::Both && fps_cap < 60)
             .then(|| Duration::from_secs_f64(1.0 / f64::from(fps_cap)));
         let mut next_present_at: Option<Instant> = None;
+        let mut status_clear_at: Option<Instant> = None;
+        let mut snap_osd_presents: u8 = 0;
         if args.show_fps {
             disp.set_fps_overlay(Some(&format!("FPS 0.0/{fps_cap}")));
         }
@@ -701,10 +706,44 @@ fn main() -> Result<()> {
             last_tick = now;
 
             let (win_w, win_h) = disp.window_size();
-            if input_state.poll(&input_queue, win_w, win_h, dt) {
+            let mut snap_saving = host.snap_osd_state() == SNAP_OSD_SAVING;
+            let user_quit = if snap_saving {
+                input_state.poll_while_saving()
+            } else {
+                input_state.poll(&input_queue, win_w, win_h, dt)
+            };
+            if user_quit {
                 println!("[host] quit requested by user");
                 host.request_abort("user quit");
                 break;
+            }
+            if !snap_saving && input_state.take_manual_snap_request() {
+                if host.request_manual_snapshot() {
+                    snap_saving = true;
+                }
+            }
+            if snap_saving {
+                disp.set_status_overlay(Some("SAVING..."));
+                status_clear_at = None;
+            } else {
+                snap_osd_presents = 0;
+                match host.snap_osd_state() {
+                    SNAP_OSD_OK => {
+                        host.clear_snap_osd_done();
+                        disp.set_status_overlay(None);
+                        status_clear_at = None;
+                    }
+                    SNAP_OSD_ERR => {
+                        host.clear_snap_osd_done();
+                        disp.set_status_overlay(Some("SNAP ERR"));
+                        status_clear_at = Some(Instant::now() + Duration::from_secs(2));
+                    }
+                    _ => {}
+                }
+                if status_clear_at.is_some_and(|t| Instant::now() >= t) {
+                    disp.set_status_overlay(None);
+                    status_clear_at = None;
+                }
             }
             disp.set_linear_filter(input_state.linear_filter);
 
@@ -731,7 +770,13 @@ fn main() -> Result<()> {
             }
             if let Some(frame) = last_frame.as_ref() {
                 let mut should_present = true;
-                if let Some(target) = next_present_at {
+                if snap_saving {
+                    if snap_osd_presents >= 2 {
+                        // Keep GPU/DRAM quiet once double-buffered KMSDRM shows SAVING...
+                        thread::sleep(Duration::from_millis(33));
+                        should_present = false;
+                    }
+                } else if let Some(target) = next_present_at {
                     let cur = Instant::now();
                     if cur < target {
                         let rem = target.saturating_duration_since(cur);
@@ -756,6 +801,9 @@ fn main() -> Result<()> {
                     let uv_rect = input_state.uv_rect();
                     let osk_overlay = input_state.osk_overlay();
                     disp.present(frame, uv_rect, gpu_pan, cursor_overlay, osk_overlay);
+                    if snap_saving {
+                        snap_osd_presents = snap_osd_presents.saturating_add(1);
+                    }
                     let elapsed = present_t0.elapsed();
                     if let Some(cap_iv) = display_cap_interval {
                         if elapsed < Duration::from_millis(4) {
@@ -772,6 +820,8 @@ fn main() -> Result<()> {
                         thread::sleep(Duration::from_millis(16).saturating_sub(elapsed));
                     }
                 }
+            } else if snap_saving {
+                thread::sleep(Duration::from_millis(33));
             }
 
             if fps_timer.elapsed() >= Duration::from_secs(5) {

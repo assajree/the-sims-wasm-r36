@@ -117,7 +117,7 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 | `SIMS_SPLASH_SECONDS` | `30` | Nostalgic loading splash duration on warm-start (`0` = instant, press `Start` to skip) |
 | `SIMS_FONT_BOOST` | `0` | Optional Thai GDI font size boost (`0`, `1`, `2`, ...) |
 | `SIMS_SHOW_FPS` | `0` | Show top-right GPU-composited Guest FPS badge (`0` = off, `1` = on) |
-| `SIMS_FPS_CAP` | `30` | Target FPS cap (`10`, `15`, `20`, `30`, or `60`; auto-bypassed during loading) |
+| `SIMS_FPS_CAP` | `20` | Target FPS cap (`10`, `15`, `20`, `30`, or `60`; auto-bypassed during loading) |
 | `SIMS_FPS_CAP_MODE` | `guest` | FPS cap scope (`guest` keeps 60 Hz cursor/OSK, `both` caps guest + GPU for max battery) |
 | `SIMS_PAN_MODE` | `smooth` | Right Stick camera pan mode (`smooth` Analog Direct-Delta or `classic` arrow keys) |
 | `SIMS_PAN_SPEED` | `320` | Max Analog Smooth Pan speed in guest px/sec (`120..800`) |

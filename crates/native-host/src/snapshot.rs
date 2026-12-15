@@ -15,15 +15,28 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sims_runtime::kernel::{Kernel, KernelSnapshot};
 use sims_runtime::{Process, ProcessSnapshot};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
 const SNAP_MAGIC: &[u8; 12] = b"SIMS1SNAP01\0";
-const SNAP_VERSION: u32 = 5;
+/// Snapshot format version:
+/// - v5: uncompressed non-zero 4 KiB page runs + HOST_FLAGS clear
+/// - v6: multi-core chunked LZ4 compression (`<= 2 MiB` blocks) for process/kernel/RAM
+const SNAP_VERSION: u32 = 6;
 const PAGE_SIZE: usize = 4096;
+const MAX_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const SMS1_MAGIC: u32 = 0x3153_4d53;
+const SMS1_MAX_FRAME_LEN: usize = 0x4000_0000;
+
+fn snap_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+}
 
 /// Compute CRC32 of a file (used to bind warm snapshots to exact `sims_guest.blocks.bin` builds).
 pub fn file_crc32(path: &Path) -> u32 {
@@ -138,9 +151,113 @@ pub fn save_journal_stamp(save_dir: &Path) -> (u64, u32) {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Sms1Change {
+    Resize { path: String },
+    Write { path: String },
+    Replace { path: String },
+    Delete { path: String },
+    Move { path: String, to: String },
+    Copy { to: String },
+}
+
+fn normalize_journal_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn is_ignorable_journal_path(norm: &str) -> bool {
+    norm == "options.iff" || norm.ends_with("/options.iff")
+}
+
+/// Inspect append-only SMS1 frames in `tail` (`bytes[expected_len..]`) and return `true`
+/// iff every file mutation in `tail` is either `options.iff` or a temporary file that was
+/// freshly created and subsequently deleted within the same tail (e.g. entering Create-A-Family
+/// and clicking Cancel without saving a family).
+fn sms1_tail_is_net_noop(tail: &[u8]) -> bool {
+    let mut off = 0usize;
+    // Tracks non-ignorable paths created/written in this tail -> `true` if currently alive,
+    // `false` if deleted after creation.
+    let mut created_alive: HashMap<String, bool> = HashMap::new();
+    let mut pre_existing_deleted: HashSet<String> = HashSet::new();
+
+    while off < tail.len() {
+        if tail.len() - off < 16 {
+            return false;
+        }
+        let word = |i: usize| u32::from_le_bytes(tail[off + i..off + i + 4].try_into().unwrap());
+        let magic = word(0);
+        let length = word(4) as usize;
+        let meta_length = word(8) as usize;
+        let expected_crc = word(12);
+        if magic != SMS1_MAGIC
+            || length > SMS1_MAX_FRAME_LEN
+            || meta_length == 0
+            || meta_length > length
+            || length > tail.len() - off - 16
+        {
+            return false;
+        }
+        let payload = &tail[off + 16..off + 16 + length];
+        if crc32fast::hash(payload) != expected_crc {
+            return false;
+        }
+        let Ok(change) = serde_json::from_slice::<Sms1Change>(&payload[..meta_length]) else {
+            return false;
+        };
+        match change {
+            Sms1Change::Replace { path }
+            | Sms1Change::Write { path }
+            | Sms1Change::Resize { path } => {
+                let norm = normalize_journal_path(&path);
+                if !is_ignorable_journal_path(&norm) {
+                    created_alive.insert(norm, true);
+                }
+            }
+            Sms1Change::Delete { path } => {
+                let norm = normalize_journal_path(&path);
+                if !is_ignorable_journal_path(&norm) {
+                    if let Some(alive) = created_alive.get_mut(&norm) {
+                        *alive = false;
+                    } else {
+                        pre_existing_deleted.insert(norm);
+                    }
+                }
+            }
+            Sms1Change::Move { path, to } => {
+                let src = normalize_journal_path(&path);
+                let dst = normalize_journal_path(&to);
+                if !is_ignorable_journal_path(&src) {
+                    if let Some(alive) = created_alive.get_mut(&src) {
+                        *alive = false;
+                    } else {
+                        pre_existing_deleted.insert(src);
+                    }
+                }
+                if !is_ignorable_journal_path(&dst) {
+                    created_alive.insert(dst, true);
+                }
+            }
+            Sms1Change::Copy { to } => {
+                let dst = normalize_journal_path(&to);
+                if !is_ignorable_journal_path(&dst) {
+                    created_alive.insert(dst, true);
+                }
+            }
+        }
+        off += 16 + length;
+    }
+
+    pre_existing_deleted.is_empty() && created_alive.values().all(|&alive| !alive)
+}
+
 /// Returns `true` if `save_journal.sms1` matches `(expected_len, expected_crc)` exactly,
-/// OR both are tiny `options.iff`-only journals (`<= 16 KiB`), OR the journal only has a
-/// tiny append-only `options.iff` exit tail (`<= max_tail_bytes`) after the exact prefix.
+/// OR both are tiny `options.iff`-only journals (`<= 16 KiB`), OR the append-only tail after
+/// the exact prefix is either tiny (`<= max_tail_bytes`) or a net no-op (only `options.iff`
+/// writes and/or temporary files created then deleted within the tail, e.g. cancelled CAS).
 pub fn journal_is_compatible(
     save_dir: &Path,
     expected_len: u64,
@@ -156,12 +273,18 @@ pub fn journal_is_compatible(
     if expected_len <= 16_384 && cur_len <= 16_384 {
         return true;
     }
-    if cur_len < expected_len || cur_len - expected_len > max_tail_bytes {
+    if cur_len < expected_len {
         return false;
     }
     let mut h = crc32fast::Hasher::new();
     h.update(&bytes[..expected_len as usize]);
-    h.finalize() == expected_crc
+    if h.finalize() != expected_crc {
+        return false;
+    }
+    if cur_len - expected_len <= max_tail_bytes {
+        return true;
+    }
+    sms1_tail_is_net_noop(&bytes[expected_len as usize..])
 }
 
 fn write_blob<W: Write>(w: &mut W, bytes: &[u8]) -> Result<()> {
@@ -230,16 +353,17 @@ pub fn save_warm_snapshot(
     };
 
     w.write_all(SNAP_MAGIC)?;
+    // Keep SnapshotHeader uncompressed so version/lang/journal checks work cleanly across versions.
     write_blob(&mut w, &postcard::to_stdvec(&header)?)?;
-    write_blob(&mut w, &postcard::to_stdvec(&process.snapshot_ref())?)?;
-    write_blob(&mut w, &postcard::to_stdvec(&kernel.snapshot_ref())?)?;
+    let proc_lz4 = lz4_flex::block::compress_prepend_size(&postcard::to_stdvec(&process.snapshot_ref())?);
+    let kern_lz4 = lz4_flex::block::compress_prepend_size(&postcard::to_stdvec(&kernel.snapshot_ref())?);
+    write_blob(&mut w, &proc_lz4)?;
+    write_blob(&mut w, &kern_lz4)?;
 
-    // Stream coalesced non-zero 4 KiB page runs directly from SharedGuestMemory.
+    // Collect non-zero 4 KiB page runs split into <= 2 MiB chunks for balanced multi-core LZ4.
     let mem_slice = unsafe { std::slice::from_raw_parts(shared_mem.as_ptr(), committed) };
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
     let mut offset = 0usize;
-    let mut non_zero_bytes = 0usize;
-    let mut run_count = 0usize;
-
     while offset < committed {
         let end_page = (offset + PAGE_SIZE).min(committed);
         if is_zero_page(&mem_slice[offset..end_page]) {
@@ -248,22 +372,50 @@ pub fn save_warm_snapshot(
         }
         let run_start = offset;
         let mut run_end = end_page;
-        while run_end < committed {
+        while run_end < committed && (run_end - run_start) < MAX_CHUNK_BYTES {
             let next_end = (run_end + PAGE_SIZE).min(committed);
             if is_zero_page(&mem_slice[run_end..next_end]) {
                 break;
             }
             run_end = next_end;
         }
-        let run_len = run_end - run_start;
-        w.write_all(&(run_start as u32).to_le_bytes())?;
-        w.write_all(&(run_len as u32).to_le_bytes())?;
-        w.write_all(&mem_slice[run_start..run_end])?;
-        non_zero_bytes += run_len;
-        run_count += 1;
+        chunks.push((run_start, run_end - run_start));
         offset = run_end;
     }
-    // Sentinel `(0, 0)` terminates memory runs.
+
+    let workers = snap_worker_count();
+    let mut non_zero_bytes = 0usize;
+    let mut chunk_count = 0usize;
+
+    for batch in chunks.chunks(workers) {
+        let compressed: Vec<(usize, usize, Vec<u8>)> = if batch.len() == 1 {
+            let (start, len) = batch[0];
+            vec![(start, len, lz4_flex::block::compress(&mem_slice[start..start + len]))]
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|&(start, len)| {
+                        s.spawn(move || {
+                            let comp = lz4_flex::block::compress(&mem_slice[start..start + len]);
+                            (start, len, comp)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+        for (start, raw_len, comp) in compressed {
+            w.write_all(&(start as u32).to_le_bytes())?;
+            w.write_all(&(raw_len as u32).to_le_bytes())?;
+            w.write_all(&(comp.len() as u32).to_le_bytes())?;
+            w.write_all(&comp)?;
+            non_zero_bytes += raw_len;
+            chunk_count += 1;
+        }
+    }
+    // Sentinel `(0, 0, 0)` terminates compressed RAM chunks.
+    w.write_all(&0u32.to_le_bytes())?;
     w.write_all(&0u32.to_le_bytes())?;
     w.write_all(&0u32.to_le_bytes())?;
     w.flush()?;
@@ -274,11 +426,12 @@ pub fn save_warm_snapshot(
 
     let total_file_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     println!(
-        "[snapshot] SAVED {} ({:.2} MiB total, {:.2} MiB RAM across {} runs, committed={:.1} MiB) in {:.2?}",
+        "[snapshot] SAVED {} ({:.2} MiB LZ4 from {:.2} MiB RAM across {} chunks, {} threads, committed={:.1} MiB) in {:.2?}",
         path.display(),
         total_file_bytes as f64 / 1_048_576.0,
         non_zero_bytes as f64 / 1_048_576.0,
-        run_count,
+        chunk_count,
+        workers,
         committed as f64 / 1_048_576.0,
         t0.elapsed()
     );
@@ -346,35 +499,106 @@ pub fn try_load_warm_snapshot(
         return Ok(None);
     }
 
-    let proc_bytes = read_blob(&mut r)?;
+    let proc_lz4 = read_blob(&mut r)?;
+    let proc_bytes = lz4_flex::block::decompress_size_prepended(&proc_lz4)
+        .map_err(|e| anyhow::anyhow!("decompress ProcessSnapshot: {e}"))?;
     let proc_snap: ProcessSnapshot = postcard::from_bytes(&proc_bytes)
         .context("deserialize ProcessSnapshot")?;
 
-    let kern_bytes = read_blob(&mut r)?;
+    let kern_lz4 = read_blob(&mut r)?;
+    let kern_bytes = lz4_flex::block::decompress_size_prepended(&kern_lz4)
+        .map_err(|e| anyhow::anyhow!("decompress KernelSnapshot: {e}"))?;
     let kern_snap: KernelSnapshot = postcard::from_bytes(&kern_bytes)
         .context("deserialize KernelSnapshot")?;
 
-    // Commit guest RAM and read sparse non-zero page runs directly into SharedGuestMemory.
+    // Commit guest RAM and decompress LZ4 chunks in parallel directly into SharedGuestMemory.
     let committed = header.committed_bytes as usize;
     shared_mem
         .ensure_bytes(committed as u64)
         .map_err(|e| anyhow::anyhow!("ensure_bytes({committed}): {e}"))?;
     let mem_slice = unsafe { std::slice::from_raw_parts_mut(shared_mem.as_ptr(), committed) };
 
+    let workers = snap_worker_count();
     let mut restored_bytes = 0usize;
-    loop {
-        let mut hdr = [0u8; 8];
-        r.read_exact(&mut hdr)?;
-        let off = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
-        let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-        if off == 0 && len == 0 {
+    let mut prev_end = 0usize;
+    let mut eof_sentinel = false;
+
+    while !eof_sentinel {
+        let mut batch: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let mut hdr = [0u8; 12];
+            r.read_exact(&mut hdr)?;
+            let off = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+            let raw_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let comp_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+            if off == 0 && raw_len == 0 && comp_len == 0 {
+                eof_sentinel = true;
+                break;
+            }
+            if raw_len == 0
+                || off < prev_end
+                || off.saturating_add(raw_len) > committed
+                || comp_len > MAX_CHUNK_BYTES * 2
+            {
+                anyhow::bail!(
+                    "snapshot RAM chunk invalid/out-of-order: off={off} raw={raw_len} comp={comp_len} prev_end={prev_end} committed={committed}"
+                );
+            }
+            let mut comp = vec![0u8; comp_len];
+            r.read_exact(&mut comp)?;
+            prev_end = off + raw_len;
+            restored_bytes += raw_len;
+            batch.push((off, raw_len, comp));
+        }
+
+        if batch.is_empty() {
             break;
         }
-        if off + len > committed {
-            anyhow::bail!("snapshot RAM run out of bounds: {off}+{len} > {committed}");
+        if batch.len() == 1 {
+            let (off, raw_len, comp) = &batch[0];
+            let got = lz4_flex::block::decompress_into(comp, &mut mem_slice[*off..*off + *raw_len])
+                .map_err(|e| anyhow::anyhow!("lz4 decompress chunk at {off:#x}: {e}"))?;
+            if got != *raw_len {
+                anyhow::bail!(
+                    "lz4 chunk size mismatch at {off:#x}: expected {raw_len}, got {got}"
+                );
+            }
+        } else {
+            let mut cursor_slice: &mut [u8] = mem_slice;
+            let mut cursor_pos = 0usize;
+            let mut jobs: Vec<(usize, Vec<u8>, &mut [u8])> = Vec::with_capacity(batch.len());
+            for (off, raw_len, comp) in batch {
+                let skip = off - cursor_pos;
+                let (_, rest) = cursor_slice.split_at_mut(skip);
+                let (dst, tail) = rest.split_at_mut(raw_len);
+                cursor_slice = tail;
+                cursor_pos = off + raw_len;
+                jobs.push((off, comp, dst));
+            }
+            std::thread::scope(|s| -> Result<()> {
+                let handles: Vec<_> = jobs
+                    .into_iter()
+                    .map(|(off, comp, dst)| {
+                        s.spawn(move || -> Result<()> {
+                            let expected = dst.len();
+                            let got = lz4_flex::block::decompress_into(&comp, dst).map_err(|e| {
+                                anyhow::anyhow!("lz4 decompress chunk at {off:#x}: {e}")
+                            })?;
+                            if got != expected {
+                                anyhow::bail!(
+                                    "lz4 chunk size mismatch at {off:#x}: expected {expected}, got {got}"
+                                );
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    h.join().unwrap()?;
+                }
+                Ok(())
+            })?;
         }
-        r.read_exact(&mut mem_slice[off..off + len])?;
-        restored_bytes += len;
     }
 
     // Clear volatile host-reserved pages (`$idxOf` cache + `HOST_FLAGS_ADDR`) so restored
@@ -396,9 +620,10 @@ pub fn try_load_warm_snapshot(
         .map_err(|e| anyhow::anyhow!("kernel.restore_snapshot: {e}"))?;
 
     println!(
-        "[snapshot] RESTORED {} ({:.2} MiB RAM, {} threads, mono={:.1}ms) in {:.2?}",
+        "[snapshot] RESTORED {} ({:.2} MiB RAM via {} LZ4 threads, {} threads, mono={:.1}ms) in {:.2?}",
         path.display(),
         restored_bytes as f64 / 1_048_576.0,
+        workers,
         header.threads.len(),
         header.mono_ms,
         t0.elapsed()
@@ -515,6 +740,257 @@ mod tests {
         assert_eq!(mem2.read_u32(HOST_FLAGS_ADDR + 4).unwrap(), 0);
         assert_eq!(mem2.read_u32(HOST_FLAGS_ADDR + 8).unwrap(), 0);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_sms1_frame(meta_json: &str, data: &[u8]) -> Vec<u8> {
+        let meta = meta_json.as_bytes();
+        let mut payload = Vec::with_capacity(meta.len() + data.len());
+        payload.extend_from_slice(meta);
+        payload.extend_from_slice(data);
+        let crc = crc32fast::hash(&payload);
+        let mut out = Vec::with_capacity(16 + payload.len());
+        out.extend_from_slice(&SMS1_MAGIC.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn lz4_multicore_roundtrip_bit_exact() {
+        let dir = std::env::temp_dir().join(format!(
+            "sims1_snap_lz4_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("lz4.snap");
+
+        // Allocate 24 MiB and fill a 6.5 MiB contiguous region (> 3x MAX_CHUNK_BYTES)
+        // above the volatile IDX_CACHE/HOST_FLAGS pages (0x00a2_0000..0x00a2_5000),
+        // plus a separate scattered run, leaving zero gaps between them.
+        let shared_mem = SharedGuestMemory::new(32 * 1024 * 1024).unwrap();
+        let committed = 24 * 1024 * 1024usize;
+        shared_mem.ensure_bytes(committed as u64).unwrap();
+        let raw = unsafe { std::slice::from_raw_parts_mut(shared_mem.as_ptr(), committed) };
+        let run1_start = 0x00c0_0000usize;
+        let run1_len = 6 * 1024 * 1024 + 512 * 1024;
+        for (i, b) in raw[run1_start..run1_start + run1_len].iter_mut().enumerate() {
+            // Mix compressible patterns and pseudo-random bytes across chunk boundaries.
+            *b = if (i & 0x1ff) < 0x180 {
+                ((i >> 9) & 0xff) as u8
+            } else {
+                ((i.wrapping_mul(1103515245).wrapping_add(12345)) >> 16) as u8
+            };
+        }
+        let run2_start = 0x0150_0000usize;
+        let run2_len = 128 * 1024;
+        for (i, b) in raw[run2_start..run2_start + run2_len].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        let expected_run1 = raw[run1_start..run1_start + run1_len].to_vec();
+        let expected_run2 = raw[run2_start..run2_start + run2_len].to_vec();
+
+        let process = Process::new(
+            HostMemory::new(Arc::clone(&shared_mem)),
+            ALLOCATION_START,
+            ADDRESS_LIMIT,
+        )
+        .unwrap();
+        let kernel = Kernel::default();
+        let cursor = CursorSnapshot {
+            path_handles: Vec::new(),
+            next_handle: 1,
+            active_handle: 0,
+            visible: true,
+            ever_set: false,
+        };
+
+        save_warm_snapshot(
+            &snap_path,
+            &dir,
+            "Thai",
+            0x0063_8274,
+            25530,
+            0xabcd_1234,
+            250.5,
+            Vec::new(),
+            cursor,
+            &shared_mem,
+            &process,
+            &kernel,
+        )
+        .unwrap();
+
+        // File must be significantly smaller than 6.6 MiB raw due to LZ4 compression.
+        let file_len = fs::metadata(&snap_path).unwrap().len() as usize;
+        assert!(
+            file_len < run1_len / 2,
+            "expected LZ4 compression, got {file_len} bytes for {} raw",
+            run1_len + run2_len
+        );
+
+        let mem2 = SharedGuestMemory::new(32 * 1024 * 1024).unwrap();
+        let mut proc2 = Process::new(
+            HostMemory::new(Arc::clone(&mem2)),
+            ALLOCATION_START,
+            ADDRESS_LIMIT,
+        )
+        .unwrap();
+        let mut kern2 = Kernel::default();
+        let loaded = try_load_warm_snapshot(
+            &snap_path,
+            &dir,
+            "Thai",
+            0x0063_8274,
+            25530,
+            0xabcd_1234,
+            &mem2,
+            &mut proc2,
+            &mut kern2,
+        )
+        .unwrap();
+        assert!(loaded.is_some());
+
+        let restored = unsafe { std::slice::from_raw_parts(mem2.as_ptr(), committed) };
+        if let Some((idx, (&got, &exp))) = restored[run1_start..run1_start + run1_len]
+            .iter()
+            .zip(expected_run1.iter())
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
+            panic!(
+                "run1 mismatch at offset +{idx:#x} (VA {:#x}): got {got:#x}, expected {exp:#x}",
+                run1_start + idx
+            );
+        }
+        if let Some((idx, (&got, &exp))) = restored[run2_start..run2_start + run2_len]
+            .iter()
+            .zip(expected_run2.iter())
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
+            panic!(
+                "run2 mismatch at offset +{idx:#x} (VA {:#x}): got {got:#x}, expected {exp:#x}",
+                run2_start + idx
+            );
+        }
+        // Zero gap between runs stays strictly zero.
+        assert!(restored[run1_start + run1_len..run2_start].iter().all(|&b| b == 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_tail_create_then_delete_is_compatible() {
+        let dir = std::env::temp_dir().join(format!(
+            "sims1_journal_cas_cancel_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jp = dir.join("save_journal.sms1");
+
+        // Existing saved prefix (> 16 KiB so we exercise prefix + tail logic).
+        let prefix = make_sms1_frame(
+            r#"{"kind":"replace","path":"UserData/Neighborhood.iff"}"#,
+            &vec![0x11u8; 24_000],
+        );
+        fs::write(&jp, &prefix).unwrap();
+        let (exp_len, exp_crc) = save_journal_stamp(&dir);
+
+        // Simulate entering Create-A-Family (creates 40 KiB temp Sim + options.iff) then Cancel (deletes temp Sim).
+        let mut full = prefix.clone();
+        full.extend_from_slice(&make_sms1_frame(
+            r#"{"kind":"replace","path":"UserData\\Characters\\User00099.iff"}"#,
+            &vec![0x22u8; 40_000],
+        ));
+        full.extend_from_slice(&make_sms1_frame(
+            r#"{"kind":"write","path":"UserData/Options.iff","offset":0,"size":1024}"#,
+            &vec![0x33u8; 1024],
+        ));
+        full.extend_from_slice(&make_sms1_frame(
+            r#"{"kind":"delete","path":"userdata/characters/user00099.iff"}"#,
+            &[],
+        ));
+        fs::write(&jp, &full).unwrap();
+
+        assert!(journal_is_compatible(&dir, exp_len, exp_crc, 8_192));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_tail_real_save_and_preexisting_delete_are_not_compatible() {
+        let dir = std::env::temp_dir().join(format!(
+            "sims1_journal_real_save_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jp = dir.join("save_journal.sms1");
+
+        let prefix = make_sms1_frame(
+            r#"{"kind":"replace","path":"UserData/Neighborhood.iff"}"#,
+            &vec![0x11u8; 24_000],
+        );
+        fs::write(&jp, &prefix).unwrap();
+        let (exp_len, exp_crc) = save_journal_stamp(&dir);
+
+        // Case A: Real house save (> 8 KiB) without deletion -> NOT compatible.
+        let mut with_save = prefix.clone();
+        with_save.extend_from_slice(&make_sms1_frame(
+            r#"{"kind":"replace","path":"UserData/Houses/House01.iff"}"#,
+            &vec![0x44u8; 32_000],
+        ));
+        fs::write(&jp, &with_save).unwrap();
+        assert!(!journal_is_compatible(&dir, exp_len, exp_crc, 8_192));
+
+        // Case B: Deleting a pre-existing Sim file (+ options.iff > 8 KiB) -> NOT compatible.
+        let mut with_del = prefix.clone();
+        with_del.extend_from_slice(&make_sms1_frame(
+            r#"{"kind":"replace","path":"UserData/Options.iff"}"#,
+            &vec![0x55u8; 12_000],
+        ));
+        with_del.extend_from_slice(&make_sms1_frame(
+            r#"{"kind":"delete","path":"UserData/Characters/User00001.iff"}"#,
+            &[],
+        ));
+        fs::write(&jp, &with_del).unwrap();
+        assert!(!journal_is_compatible(&dir, exp_len, exp_crc, 8_192));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_tail_options_iff_only_is_compatible() {
+        let dir = std::env::temp_dir().join(format!(
+            "sims1_journal_options_only_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jp = dir.join("save_journal.sms1");
+
+        let prefix = make_sms1_frame(
+            r#"{"kind":"replace","path":"UserData/Neighborhood.iff"}"#,
+            &vec![0x11u8; 24_000],
+        );
+        fs::write(&jp, &prefix).unwrap();
+        let (exp_len, exp_crc) = save_journal_stamp(&dir);
+
+        // Repeated options.iff writes exceeding 8 KiB -> still compatible.
+        let mut full = prefix.clone();
+        for _ in 0..4 {
+            full.extend_from_slice(&make_sms1_frame(
+                r#"{"kind":"replace","path":"UserData/options.iff"}"#,
+                &vec![0x77u8; 4_000],
+            ));
+        }
+        fs::write(&jp, &full).unwrap();
+
+        assert!(journal_is_compatible(&dir, exp_len, exp_crc, 8_192));
         let _ = fs::remove_dir_all(&dir);
     }
 }

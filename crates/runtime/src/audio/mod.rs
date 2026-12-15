@@ -84,6 +84,7 @@ impl Audio {
                 write: 0,
                 pcm: Vec::new(),
                 read: 0.0,
+                mix_anchored: false,
             },
         );
         Ok(id)
@@ -94,13 +95,25 @@ impl Audio {
     pub fn play(&mut self, id: u32, looping: bool, now_ms: f64) -> Result<()> {
         valid_time(now_ms)?;
         let b = self.buffer(id)?;
+        let restarting = !b.playing || b.looping != looping;
         b.playing = true;
         b.looping = looping;
-        b.started = now_ms;
+        if restarting {
+            if b.bytes > 0 && !b.pcm.is_empty() {
+                let align = b.format.align.max(1);
+                let frames = u64::from((b.bytes / align).max(1));
+                let frame = (libm::floor(b.read.max(0.0)) as u64) % frames;
+                b.base = (frame as u32) * align;
+            }
+            b.started = now_ms;
+            b.mix_anchored = false;
+        }
         Ok(())
     }
     pub fn stop(&mut self, id: u32) -> Result<()> {
-        self.buffer(id)?.playing = false;
+        let b = self.buffer(id)?;
+        b.playing = false;
+        b.mix_anchored = false;
         Ok(())
     }
     pub fn seek(&mut self, id: u32, position: u32, now_ms: f64) -> Result<()> {
@@ -173,6 +186,14 @@ impl Audio {
         for buffer in self.buffers.values_mut() {
             if buffer.playing(now_ms) && !buffer.pcm.is_empty() {
                 mixer::mix(buffer, &mut block.left, &mut block.right, rate);
+                if buffer.looping {
+                    let align = buffer.format.align.max(1);
+                    let frames = u64::from((buffer.bytes / align).max(1));
+                    let frame = (libm::floor(buffer.read.max(0.0)) as u64) % frames;
+                    buffer.base = (frame as u32) * align;
+                    buffer.started = now_ms;
+                    buffer.mix_anchored = true;
+                }
             }
         }
         Ok(block)

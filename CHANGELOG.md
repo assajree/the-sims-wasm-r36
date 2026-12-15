@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to **The Sims 1: Complete Collection (R36H / R36S Native ARM64 Port)** are documented in this file.
+Entries are written in plain, player-friendly English for use in release notes.
+
+## [Unreleased]
+
+### Added
+- Manual warm-start snapshot hotkey (`Select + L2`) with minimalist `SAVING...` top-left OSD and automatic input lock during capture.
+
+### Improved
+- Multi-core LZ4 warm-start snapshots (`SNAP_VERSION = 6`), cutting `warmboot.snap` size from ~135 MiB to ~44 MiB and SD write time to ~1.8 s.
+- Lowered default `SIMS_FPS_CAP` from `30` to `20` in `sims.cfg` for steadier pacing and battery life.
+
+### Fixed
+- Deferred auto-refresh snapshots while transient modals (Create-A-Family, Select-A-Family, dialogs) are open via `gWinMgr` vtable inspection, with net no-op save-journal tail handling for cancelled family creation and clean `1.2 s` post-modal settle delay.
+- Prevented post-stall DirectSound looping music stutter/desync after snapshot saves or heavy modal loads by anchoring `GetCurrentPosition()` to the mixer read cursor and pausing the host virtual clock during snapshot writes.
+
+## [0.3.0] - 2026-12-12
+
+### Added
+- Configurable FPS cap (`10`, `15`, `20`, `30`, `60`, or unlimited) supporting both guest and host frame-pacing modes.
+- Thai language set as the default in `sims.cfg`.
+
+### Improved
+- Faster isometric rendering and camera panning via top-culling, empty-tile skipping, inline Wasm leaf kernels, and whole-function SPR2/floor lifting.
+
+## [0.2.0] - 2026-12-08
+
+### Added
+- On-Screen Keyboard (OSK) toggled with `R3` for naming Sims and entering text.
+- Quick zoom toggle via `Select + R3` and configurable analog pan inversion in `sims.cfg`.
+- Automatic `warmboot.snap` save migration.
+
+### Improved
+- Smoother camera panning and higher frame rates across gameplay and D3D rendering (Dynamic Pan LOD, multi-core D3D, and native AOT/compiler optimizations).
+- Faster ARM64 cross-compilation and AOT build times with parallel Wasmtime compilation and `release-fast` build profile.
+
+## [0.1.0] - 2026-12-03
+
+### Added
+- Initial R36H / R36S native ARM64 port (Phase 1 MVP) with SDL2/GLES2 KMSDRM display, ALSA audio, and isolated save overlay.
+- Native Thai localization (CP874 / `0x41e`) with pure-Rust GDI `DrawTextA` font rendering and Thai loading marquee.
+- R36H gamepad-to-mouse controls, OS-aware A/B button mapping, FPS OSD, and `Sims_Config.sh` TUI configurator.
+- GitHub Actions release workflow and cross-platform `sims-builder`.

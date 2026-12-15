@@ -303,3 +303,51 @@ fn duplicate_can_play_existing_pcm_without_another_unlock() {
         [0.125, 0.25, 0.5, 0.75, 0.125]
     );
 }
+
+#[test]
+fn looping_stream_cursor_stays_anchored_to_mixer_read_across_stall() {
+    let mut p = process();
+    let mut audio = Audio::default();
+    // 1 second of 48000 Hz stereo 16-bit PCM = 192,000 bytes.
+    let buf_bytes = 48_000 * 4;
+    let id = audio.create_buffer(&mut p, buf_bytes, format(), 0).unwrap();
+    let locked = audio.lock(id, 0, buf_bytes, 0).unwrap();
+    p.write(locked.first_address, &vec![0u8; buf_bytes as usize])
+        .unwrap();
+    audio
+        .unlock(&p, id, (locked.first_address, buf_bytes), (0, 0))
+        .unwrap();
+
+    audio.play(id, true, 0.0).unwrap();
+    // Mix 50 ms (2400 frames = 9600 bytes).
+    audio.mix(2400, 48000.0, 50.0).unwrap();
+    assert_eq!(audio.status(id, 50.0).unwrap().1, 9_600);
+
+    // Simulate a 3,000 ms stall without mix_audio(): position must clamp within <= 120 ms
+    // of base (9600 + 23040 = 32640), never jumping by 3s.
+    let (_playing, stalled_pos, _write) = audio.status(id, 3050.0).unwrap();
+    assert!(
+        stalled_pos >= 9_600 && stalled_pos <= 9_600 + 23_040,
+        "stalled position {stalled_pos} drifted beyond 120 ms clamp"
+    );
+
+    // Resuming mix() re-anchors base/started strictly to mixer's b.read (4800 frames = 19200 bytes).
+    audio.mix(2400, 48000.0, 3050.0).unwrap();
+    assert_eq!(audio.status(id, 3050.0).unwrap().1, 19_200);
+
+    // Re-calling play(id, true, ...) on an already-looping buffer preserves current cursor.
+    audio.play(id, true, 3060.0).unwrap();
+    let pos_after_replay = audio.status(id, 3060.0).unwrap().1;
+    assert!(
+        pos_after_replay >= 19_200,
+        "redundant looping play reset position to {pos_after_replay}"
+    );
+
+    // Verify #[serde(skip)] preserves serde serialize/deserialize layout and resets mix_anchored.
+    let encoded = serde_json::to_string(&audio).unwrap();
+    let mut restored: Audio = serde_json::from_str(&encoded).unwrap();
+    assert!(restored.status(id, 3060.0).unwrap().0);
+    // After deserialize (mix_anchored == false), mix() re-anchors cleanly.
+    restored.mix(2400, 48000.0, 3110.0).unwrap();
+    assert_eq!(restored.status(id, 3110.0).unwrap().1, 28_800);
+}

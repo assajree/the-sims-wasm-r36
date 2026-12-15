@@ -14,7 +14,7 @@ This document is the authoritative operational and development reference for AI 
 * This repository preserves the full git history of `NickStarlight/the-sims-wasm` under remote **`upstream`** (push disabled via `no_push`), while R36H port work lives on branch **`r36h-port`** (to be pushed to your personal `origin` remote).
 * **Do NOT modify upstream files unless strictly required** (e.g., Phase 2 Thai locale/CP874/GDI hooks in `crates/runtime`, or Phase 3 NEON kernels).
 * Keep all R36H-specific code and docs cleanly separated from upstream root config (`Cargo.toml` / `Cargo.lock` / `.gitignore`):
-  * `AGENTS.md`, `KNOWLEDGE.md`, `PLAN.md` (tracked on `r36h-port`)
+  * `AGENTS.md`, `KNOWLEDGE.md`, `PLAN.md`, `CHANGELOG.md` (tracked on `r36h-port`)
   * `crates/native-host/` (standalone Cargo workspace with its own `[workspace]`, `Cargo.lock`, and `.gitignore` — **never** edit root `Cargo.toml` / `Cargo.lock`)
   * `ports/` (mirrored `/roms/ports/` launcher & assets, with `ports/.gitignore` blocking `gamedata/`, `saves/`, `*.wasm`, `*.cwasm`)
   * `docker/` (cross-compilation Dockerfiles/scripts)
@@ -34,6 +34,7 @@ This document is the authoritative operational and development reference for AI 
 4. **Frontend Restart Ban**: **NEVER** run `systemctl restart playfe.service` or `emulationstation.service` from any menu-launched script (causes 90s systemd cgroup deadlock).
 5. **On-Demand Hardware Testing & Safe R36H Deploy Check**: Do **NOT** SSH/SFTP deploy to the physical R36H automatically on every edit; deploy and test on hardware when requested or at phase milestones. Before `scp`-ing binaries or `.cwasm` to R36H, always verify the game is not running using **`pidof sims-r36h.aarch64`** (never `pgrep -f`, which matches the SSH `bash -c` command itself, and never `pgrep -x` on >15-char names), and follow `.agents/skills/r36h-wasm-aot-porting/SKILL.md` §6.
 6. **User FPS Report Format**: The user reports live R36H FPS as `<low>-<normal>-<high>` (e.g., `12-32-36` = min `12`, typical `32`, max `36`), or `<low>-<high>` (e.g., `12-36`) when fluctuating without a steady typical value.
+7. **Changelog Maintenance (`CHANGELOG.md`)**: Whenever you finish a user-facing feature, bug fix, or performance improvement, add a concise 1-line English bullet under `## [Unreleased]` (`Added` / `Improved` / `Fixed`) in `CHANGELOG.md`. Before tagging a release, verify `[Unreleased]` against `git log <last-tag>..HEAD` and move the entries under `## [<version>] - <YYYY-MM-DD>`.
 
 ---
 
