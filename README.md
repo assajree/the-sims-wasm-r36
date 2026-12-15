@@ -2,14 +2,19 @@
   <img src="ports/images/sims-thumb.png" alt="The Sims 1 R36H/R36S Native ARM64 Port" width="220" />
   <h1>The Sims 1: The Complete Collection — R36H / R36S Native ARM64 Port</h1>
   <p>
-    <strong>Native ARM64 AOT port of <em>The Sims 1: The Complete Collection (v1.9.1.0)</em> for RK3326 handheld consoles (R36H / R36S running dArkOS / ArkOS / PlayOS)</strong><br />
+    <strong>Native ARM64 dual-backend port of <em>The Sims 1: The Complete Collection (v1.9.1.0)</em> for RK3326 handheld consoles (R36H / R36S running dArkOS / ArkOS / PlayOS)</strong><br />
     Built on top of <a href="https://github.com/NickStarlight/the-sims-wasm">NickStarlight/the-sims-wasm</a> (WTFPL)
   </p>
 </div>
 
 ---
 
-Instead of emulating x86 at runtime (Box86/Wine) or running a heavy browser engine on a 1 GB RAM handheld, this port statically translates the original `Sims.exe`, `gimex.dll`, and `ijl10.dll` into WebAssembly 1.0 and ahead-of-time (AOT) compiles them into native **ARM64 machine code** via **Wasmtime 51** (runtime-only, zero Cranelift JIT on device), driven by a lightweight native Rust host (`SDL2` KMSDRM + `OpenGL ES 2.0` + `ALSA`).
+Instead of emulating x86 at runtime (Box86/Wine) or running a heavy browser engine on a 1 GB RAM handheld, this port statically translates the original `Sims.exe`, `gimex.dll`, and `ijl10.dll` into WebAssembly 1.0 and executes them natively on **ARM64** via either:
+
+1. **Sharded `wasm2c` Native Shared Library (`sims_guest.aarch64.so`, `42 MiB`)** *(Recommended)* — 256-shard `clang -O2` output with hardware guard-page bounds checking, 0-FFI `KernelHost` calls, and a **host-side editable C override layer (`overrides/`)**; or
+2. **Wasmtime 51 AOT (`sims_guest.aarch64.cwasm`, `78.5 MiB`)** *(No-Docker fallback)* — runtime-only Wasmtime engine with zero Cranelift JIT on device,
+
+driven by a zero-sysroot native Rust host (`SDL2` KMSDRM + `OpenGL ES 2.0` + `ALSA`).
 
 > *Screenshots from physical R36H hardware will be added here soon.*
 
@@ -19,25 +24,25 @@ Instead of emulating x86 at runtime (Box86/Wine) or running a heavy browser engi
 
 Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G31 MP2, 1 GB DDR3L, PlayOS Kernel 4.4.189)**:
 
-| Metric | Cold Boot (Initial) | Warm-Start Snapshot (Subsequent Launches) |
-| :--- | :---: | :---: |
-| **Boot to Neighborhood** | ~235 s | **~3–4.5 s** (~52× faster) |
-| **Resident Memory (RSS)** | ~352 MiB | **~293–322 MiB** (`0 MB` swap) |
-| **Native Host Binary** | `6.6 MiB` (`aarch64`, 0 Cranelift symbols) | `6.6 MiB` |
-| **Precompiled Guest AOT** | `78.5 MiB` (`OptLevel::Speed`, no addrmap) | `78.5 MiB` (mmap-loaded) |
-| **Live Gameplay FPS** | Neighborhood **`52–57`**, Live Play **`43–60`**, Dense Pan **`8–16`** (Play) / **`10–16`** (Pause) / **`16–24`** (Buy) | `SIMS_LANG="Thai"`, `SIMS_PAN_LOD="auto"`, `SIMS_ISO_CULL="1"` |
+| Metric | Cold Boot (Initial) | Warm-Start Snapshot v6 (Subsequent Launches) |
+| :--- | :---: | :--- |
+| **Boot to Neighborhood** | ~235 s | **~1.66 s** RAM restore (~3–4.5 s total launch) |
+| **Resident Memory (RSS)** | ~352 MiB | **223.9–319.9 MiB** (`~305 MiB` steady in-Lot, `180–192 MiB` headless smoke, `0 MB` swap) |
+| **Native Host Binary** | `6.9 MiB` (`aarch64`, `GLIBC <= 2.34`, 0 Cranelift) | Includes host-linked C overrides (`overrides/src/*.c`) |
+| **Compiled Guest Binary** | **`42 MiB`** (`sims_guest.aarch64.so`, ~68 ms `dlopen`) | Or `78.5 MiB` (`sims_guest.aarch64.cwasm` Wasmtime AOT fallback) |
+| **Live Gameplay FPS (`wasm2c` `.so`)** | **Pause `57–59–60`**, **Buy `59–60`**, **Live Play `42–48–54`** (`52.7–54.1` log) | **Pause Pan `12–16–20`**, **Buy Pan `12–16–22`**, **Play Dense Pan `8–12–16`** (`SIMS_LANG="Thai"`, `SIMS_PAN_LOD="auto"`, `SIMS_ISO_CULL="1"`) |
 | **Cursor & OSK Overlay** | Hardware-composited **60 FPS** GLES2 `.cur` + OSK | All 46 Win32 `.cur` handles preserved |
 
 ### Notable Port Features
-* **Architecture-Independent Warm-Start Snapshot (`x86_64` ↔ `ARM64`)**: Serializes 32-bit guest RAM (coalesced non-zero 4 KiB runs), 16 Wasm register globals, `sims_runtime::{Process, Kernel}`, and all loaded `.cur` handles. Resumes mid-function via `sims_guest.blocks.bin` + `runAt` with no Wasm stack serialization.
-* **Zero-Cold-Boot After Saving**: Tolerates the ~3.6 KiB `UserData/options.iff` tail that `Sims.exe` appends on in-game Exit (via append-only prefix CRC32) and automatically refreshes `warmboot.snap` ~2.5 s after real house saves (automatically migrates legacy `warmboot_v1.snap`).
-* **Configurable Nostalgic Splash**: During warm-start, plays the classic `800×600` *Makin' Magic* loading screen (`setup.bmp` / `setupth.bmp`) with `Music/Modes/Load/loadloop.wav` and cycling classic captions for `SIMS_SPLASH_SECONDS` (default `30 s`, press `Start` to skip immediately, or set `0` for instant entry).
+* **Dual-Backend Sharded `wasm2c` (`.so`) & Host-Side C Overrides (`overrides/`)**: Dynamically loads `sims_guest.aarch64.so` via `dlopen` with `WASM_RT_MEMCHECK_GUARD_PAGES=1` backed by `SharedGuestMemory` (4 GiB + 64 MiB `mmap`), while keeping Wasmtime `.cwasm` intact (`SIMS_BACKEND="auto"` or `--no-c-overrides` for A/B differential testing). Host-side C overrides (`overrides/src/*.c`) compile directly into `sims-r36h.aarch64`, so updating existing override functions never requires rebuilding `.so`.
+* **Architecture-Independent Multi-Core LZ4 Warm-Start Snapshot (`SNAP_VERSION = 6`)**: Compresses 32-bit guest RAM, 16 register globals, `sims_runtime::{Process, Kernel}`, and `.cur` handles into ~44 MiB (`~1.8 s` write) and restores cleanly across both `x86_64 ↔ ARM64` and `wasmtime ↔ wasm2c`.
+* **Manual Hotkey (`Select + L2`) & Modal-Guarded Post-Save Auto-Refresh**: Press `Select + L2` anytime to save `warmboot.snap` immediately with a minimalist `SAVING...` OSD; post-save auto-refresh tolerates `UserData/options.iff` / cancelled temp writes via SMS1 tail analysis, defers cleanly while transient modals (Create/Select-A-Family, dialogs) are open via `gWinMgr` vtable inspection, and pauses the host virtual clock across saves so DirectSound music never stutters.
+* **Configurable Nostalgic Splash**: During warm-start, plays the classic `800×600` *Makin' Magic* loading screen (`setup.bmp` / `setupth.bmp`) with `Music/Modes/Load/loadloop.wav` and scrolling classic captions for `SIMS_SPLASH_SECONDS` (default `30 s`, press `Start` to skip immediately, or set `0` for instant entry).
 * **60 FPS Screen-Pixel 1:1 Cursor Overlay & GPU FPS OSD**: Intercepts `user32.dll!LoadCursorFromFileA` / `SetCursor` / `ShowCursor` and composites crisp `GL_NEAREST` `.cur` sprites on the GPU at 60 FPS independently of guest render rate, supporting both `0.8×` fit (`800×600 → 640×480`) and `1:1` pixel zoom (`Select + R3`), plus an optional top-right GPU FPS badge (`SIMS_SHOW_FPS="1"`).
-* **GPU-Composited On-Screen Keyboard (`R3`)**: Built-in handheld virtual keyboard (`QWERTY`, `0–9`, symbols, `Shift`, `Space`, `Del`, `OK`) toggled with `R3`, dockable at bottom or top (`L1`/`R1`), with OS-aware OK/Back buttons and near-zero CPU overhead (re-uploads texture only on selection changes).
-* **RK3326 Performance Suite (M3.14 & M3.15 E2)**: Whole-function ARM64 NEON SPR2 & Floor/Terrain rasterizers, 0-FFI inline Wasm leaf kernels, isometric top-cull & empty-tile fast-skip (`SIMS_ISO_CULL`), native MP3 offload (`symphonia`), 4-band area-gated multi-core D3D rasterizer, Analog Direct-Delta Smooth Pan, configurable `10/15/20/30/60` FPS cap (`SIMS_FPS_CAP`), and `SIMS_PAN_LOD="auto"` dynamic pan LOD.
+* **GPU-Composited On-Screen Keyboard (`R3`)**: Built-in handheld virtual keyboard (`QWERTY`, `0–9`, symbols, `Shift`, `Space`, `Del`, `OK`) toggled with `R3`, dockable at bottom or top (`L1`/`R1`), with OS-aware OK/Back buttons and near-zero CPU overhead.
+* **RK3326 Performance Suite**: 0-FFI `KernelHost` across all 45 native kernels (`op = 1..=45`), whole-function ARM64 NEON SPR2 & Floor/Terrain rasterizers, inline Wasm leaf kernels, isometric top-cull & empty-tile fast-skip (`SIMS_ISO_CULL`), native MP3 offload (`symphonia`), 4-band area-gated multi-core D3D rasterizer, Analog Direct-Delta Smooth Pan, configurable `10/15/20/30/60` FPS cap (`SIMS_FPS_CAP`), and `SIMS_PAN_LOD="auto"` dynamic pan LOD.
 * **Native Thai Localization (`SIMS_LANGUAGE=Thai`)**: Full `CP874` (TIS-620) & Thai locale (`0x41e`) support with a zero-sysroot pure-Rust GDI `DrawTextA` shaper/rasterizer (`rustybuzz` + `ab_glyph_rasterizer` + `NotoLoopedThai`), rendering Thai vowels and tone marks cleanly without C FreeType dependencies.
-* **On-Device Config TUI (`Sims_Config.sh`)**: Native `/dev/tty1` `dialog` + `gptokeyb` configurator sitting beside `sims.sh` for switching presets, remapping any gamepad button (`controls.cfg`), tuning `sims.cfg`, and clearing snapshots.
-* **Zero-Sysroot Native Host**: Dynamically loads `libSDL2-2.0.so.0` via `dlopen` and GLES 2.0 via `SDL_GL_GetProcAddress`, keeping `NEEDED` libraries minimal (`libc`, `libm`, `libgcc_s`).
+* **On-Device Config TUI (`Sims_Config.sh`) & Zero-Sysroot Host**: Native `/dev/tty1` `dialog` + `gptokeyb` configurator (`controls.cfg`, `sims.cfg`, snapshot reset), dynamically loading `libSDL2-2.0.so.0` + GLES 2.0 via `dlopen` (`NEEDED`: `libc`, `libm`, `libgcc_s`).
 * **Strict Read-Only Game Data**: Original game files are never modified; all saves, registry writes, VFS caches, and snapshots are isolated inside `saves/`. Loose 1080p widescreen patch overrides under `UIGraphics/` are automatically ignored so the engine uses clean native `800×600` assets from `UIGraphics.far`.
 
 ---
@@ -59,18 +64,28 @@ Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G3
 ## Installation & Setup (R36H / R36S)
 
 ### Requirements
-You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This repository does **not** distribute `Sims.exe`, game DLLs, asset archives, or precompiled `.wasm` / `.cwasm` binaries derived from copyrighted executables.
+You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This repository does **not** distribute `Sims.exe`, game DLLs, asset archives, or compiled `.wasm` / `.cwasm` / `.so` binaries derived from copyrighted executables.
 
 > *The Sims: Legacy Collection* (Steam) and SafeDisc-encrypted executables are not supported.
 
-### Quick Start (Using GitHub Releases — No Docker or Rust Required)
-1. Download `sims-r36h-v*.zip` and your PC's builder (`sims-builder-win-x86_64.exe` for Windows or `sims-builder-linux-x86_64` for Linux) from **[Releases](https://github.com/assajree/the-sims-wasm-r36/releases)**.
+### Option 1 (Recommended): Native `wasm2c` (`.so`) via Docker
+
+Provides faster Pause/Buy (`60 FPS`), higher Pause Pan (`12–20 FPS`), smaller guest binary (`42 MiB` vs `78.5 MiB`), and host-linked C overrides (`overrides/src/*.c`):
+
+1. Download `sims-r36h-v*.zip` from **[Releases](https://github.com/assajree/the-sims-wasm-r36/releases)** and extract it into `/roms/ports/` on your SD card (or copy `ports/` + your built `build_cache/sims-r36h.aarch64` when building from source).
+2. On your PC with Docker, follow **[Building from Source](#building-from-source-docker)** below to generate `sims_guest.aarch64.so`, `sims_guest.meta.json`, and `sims_guest.blocks.bin` in `build_cache/`.
+3. Copy those 3 generated files into `/roms/ports/sims/`.
+4. Copy your original game data into `/roms/ports/sims/gamedata/` and launch **sims** from the **Ports** menu (`SIMS_BACKEND="auto"` automatically selects `sims_guest.aarch64.so`).
+
+### Option 2 (Alternative — No Docker Required): Wasmtime AOT (`.cwasm`) via `sims-builder`
+
+1. Download `sims-r36h-v*.zip` and your PC's standalone builder (`sims-builder-win-x86_64.exe` for Windows or `sims-builder-linux-x86_64` for Linux) from **[Releases](https://github.com/assajree/the-sims-wasm-r36/releases)**.
 2. Extract `sims-r36h-v*.zip` into `/roms/ports/` on your R36H/R36S SD card.
 3. Compile your local copy of *The Sims: Complete Collection* into the 3 ARM64 AOT artifacts:
    * **Windows**: Drag & drop your `The Sims` folder onto `sims-builder-win-x86_64.exe` (or run `sims-builder-win-x86_64.exe "C:\Path\To\The Sims" .\out`).
    * **Linux**: `./sims-builder-linux-x86_64 "/path/to/The Sims" ./out`
 4. Copy the 3 generated files (`sims_guest.aarch64.cwasm`, `sims_guest.meta.json`, `sims_guest.blocks.bin`) into `/roms/ports/sims/`.
-5. Copy your original game data into `/roms/ports/sims/gamedata/` and launch **sims** from the **Ports** menu.
+5. Copy your original game data into `/roms/ports/sims/gamedata/` and launch **sims** (`SIMS_BACKEND="auto"` automatically falls back to `.cwasm` when `.so` is absent).
 
 ### Directory Layout on SD Card (`/roms/ports/`)
 
@@ -82,14 +97,15 @@ You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This 
 │   ├── sims-thumb.png                  # 512x512 Cover Art for the Ports menu
 │   └── Sims_Config-thumb.png           # 512x512 Cover Art for Sims_Config
 └── sims/
-    ├── sims-r36h.aarch64               # Native ARM64 Rust host (Wasmtime 51 runtime-only)
-    ├── sims_guest.aarch64.cwasm        # Precompiled AOT ARM64 guest binary
+    ├── sims-r36h.aarch64               # Native ARM64 Rust host (+ host-linked C overrides)
+    ├── sims_guest.aarch64.so           # Primary sharded wasm2c shared library (Option 1)
+    ├── sims_guest.aarch64.cwasm        # Optional Wasmtime AOT fallback (Option 2)
     ├── sims_guest.meta.json            # Compact linker & module metadata
     ├── sims_guest.blocks.bin           # Compact function block table for Warm-Start resume
     ├── sims.cfg                        # User configuration
     ├── controls.cfg                    # Optional custom gamepad bindings (from Sims_Config.sh)
     ├── fonts/                          # Optional NotoLoopedThai-{Regular,Bold}.ttf for Thai UI
-    ├── saves/                          # Auto-created isolated writable overlay & snapshots
+    ├── saves/                          # Auto-created isolated writable overlay & warmboot.snap
     └── gamedata/                       # Your copy of The Sims: Complete Collection (read-only)
         ├── Sims.exe
         ├── gimex.dll
@@ -108,6 +124,7 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
+| `SIMS_BACKEND` | `auto` | Guest backend: `auto` (prefers `sims_guest.aarch64.so` if present, else `.cwasm`), `wasm2c`, or `wasmtime` |
 | `SIMS_LANG` | `Thai` | Game language (`Thai` or `USEnglish`) |
 | `SIMS_FILTER` | `linear` | GLES2 scaling filter for `800×600 → 640×480` (`linear` or `nearest`) |
 | `SIMS_AUDIO_RATE` | `44100` | ALSA audio output sample rate (Hz) |
@@ -148,6 +165,7 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 | **R3** (`b15`) | Toggle **On-Screen Keyboard (OSK)** |
 | **Select** (`b12`) | `Space` (Switch Sim / Rotate object) |
 | **Start** (`b13`) | Smart Play/Pause (`P` ↔ last speed; returns to Live from Buy/Build) & Skip Splash |
+| **Select + L2** | Manual Warm-Start Snapshot (`warmboot.snap` + `SAVING...` OSD) |
 | **Select + R3** | Toggle **1:1 Pixel Zoom** centered on cursor |
 | **Select + Start** | Clean quit |
 
@@ -163,79 +181,125 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 ## Architecture
 
 ```text
-Offline Build (x86_64 Linux Host + Docker)
+Offline Build (x86_64 Linux Host + Docker `sims1-r36h-aarch64-build:latest`)
   Sims.exe + gimex.dll + ijl10.dll (v1.9.1.0)
                     │
-                    ▼  crates/compiler (compile_guest)
-             sims_guest.wasm  (62.2 MiB, WASM 1.0 MVP)
+                    ▼  crates/compiler (compile_guest --keep-wasm)
+             sims_guest.wasm  (42.2 MiB, WASM 1.0 MVP) + .meta.json + .blocks.bin
                     │
-                    ▼  Wasmtime 51 AOT (--target aarch64-unknown-linux-gnu, -O2)
-      sims_guest.aarch64.cwasm (113.5 MiB) + sims_guest.meta.json + sims_guest.blocks.bin
+        ┌───────────┴───────────────────────────────────┐
+        ▼  Option 1: Sharded wasm2c (clang -O2 + lld)   ▼  Option 2: Wasmtime 51 AOT (-O2)
+  sims_guest.aarch64.so (42 MiB, 256 shards)      sims_guest.aarch64.cwasm (78.5 MiB)
 
 Runtime on R36H (ARM64 / dArkOS, ArkOS, PlayOS — 1 GB RAM)
-      sims-r36h.aarch64 (5.4 MiB, Wasmtime 51 runtime-only, 0 Cranelift)
-         ├── SharedGuestMemory (single 4 GiB mmap shared across cooperative guest threads)
-         ├── sims_runtime (native Rust Win32 / DirectDraw / D3D3 / DirectSound / Registry / VFS)
-         ├── Read-only mmap FdPool + Persistent VFS Index + Isolated Save Journal
-         ├── Warm-Start Snapshot Manager + Nostalgic Splash Player
-         └── SDL2 KMSDRM + Mali-G31 GLES2 (RGB565 + 60 FPS .cur overlay) + ALSA + Gamepad
+  sims-r36h.aarch64 (6.9 MiB, runtime-only, 0 Cranelift, hosts overrides/src/*.c)
+     ├── dlopen(sims_guest.aarch64.so) [or Wasmtime .cwasm fallback]
+     ├── SharedGuestMemory (single 4 GiB+64 MiB mmap, guard-page SIGSEGV, cooperative threads)
+     ├── KernelHost (`op = 1..=45` 0-FFI kernels) + Host-Linked C Overrides (`overrides/`)
+     ├── sims_runtime (Win32 / DirectDraw / D3D3 / DirectSound / Registry / CP874 + rustybuzz)
+     ├── Read-only mmap FdPool + Persistent VFS Index + Multi-Core LZ4 Snapshot v6
+     └── SDL2 KMSDRM + Mali-G31 GLES2 (RGB565 + 60 FPS .cur / OSK) + ALSA + Gamepad
 ```
 
 ### Repository Layout
 
 | Path | Description |
 | :--- | :--- |
-| `crates/compiler` | Upstream Rust x86 PE → WebAssembly static translator (coarser yield intervals tuned for AOT) |
+| `crates/compiler` | Upstream Rust x86 PE → WebAssembly static translator (opt-in `native_mode` optimizations) |
 | `crates/runtime` | Upstream Rust Win32/DDraw/D3D3/Audio runtime + snapshot serialization & zero-copy I/O |
 | `crates/native-host` | Standalone R36H native Linux/ARM64 host crate (`[workspace]` isolated from upstream root `Cargo.toml`) |
+| `overrides/` | Host-side editable C override layer (`overrides.txt`, `sims_guest_api.h`, `src/*.c`) & `wasm2c` runtime glue |
+| `scripts/` | Sharded `wasm2c` builder (`build_wasm2c_so.sh`, `patch_wasm2c_overrides.py`) with 256 `.o` incremental caching |
 | `ports/` | R36H / PortMaster launcher scripts (`sims.sh`, `Sims_Config.sh`), default `sims.cfg`, and Ports menu cover art |
-| `docker/` | Debian 12 Bookworm (`rust:1.88-slim` + `lld`) ARM64 cross-compilation Dockerfile and build script |
-| `PLAN.md` / `KNOWLEDGE.md` | Phased engineering roadmap and reverse-engineering / empirical findings |
+| `docker/` | Debian 12 Bookworm (`rust:1.88-slim` + `clang` + `lld` + `WABT 1.0.42`) ARM64 cross-compile Dockerfile & script |
+| `PLAN.md` / `plans/` / `KNOWLEDGE.md` | Concise active roadmap (`< 10 KB`), archived Phase 1–4 logs (`plans/archive-phase1-4.md`), and RE findings |
 
 ---
 
-## Building from Source
+## Building from Source (Docker)
 
-Builds are self-contained inside Docker (`sims1-r36h-aarch64-build:latest` based on `rust:1.88-slim`, glibc 2.36 + `lld` — compatible with ARM64 Linux distributions using glibc ≥ 2.36).
+All cross-compilation and `wasm2c` tooling runs inside a self-contained Debian 12 Bookworm Docker image (`sims1-r36h-aarch64-build:latest` with `rust:1.88-slim`, glibc 2.36, `gcc-aarch64-linux-gnu`, `clang`, `lld`, `python3`, and **WABT `1.0.42`**). Always use this image consistently when mounting `sims1-cargo-cache` so `RUSTFLAGS` stays identical across builds.
 
-### 1. Cross-Compile Native ARM64 Host (`sims-r36h.aarch64`)
+### 1. Build the Cross-Compile Docker Image
 
 ```bash
-./docker/build-aarch64.sh
+docker build -f docker/Dockerfile.aarch64 -t sims1-r36h-aarch64-build:latest docker
 ```
 
-This builds the `sims1-r36h-aarch64-build:latest` Docker image (with `gcc-aarch64-linux-gnu` + `lld`) and outputs the stripped binary (`build_cache/sims-r36h.aarch64`, ~6.5 MiB) compiled with `--no-default-features --target aarch64-unknown-linux-gnu` so Cranelift is completely excluded from the handheld executable.
+### 2. Cross-Compile Native ARM64 Host (`sims-r36h.aarch64`)
 
-### 2. Translate Game Binaries & Parallel Cross-AOT to ARM64
+```bash
+./docker/build-aarch64.sh        # Release build (lto=thin) — required for FPS benchmarks & releases
+./docker/build-aarch64.sh --fast # Optional release-fast (lto=false) for quick dev iteration
+```
 
-Provide a read-only mount to your copy of *The Sims: Complete Collection* using the same Docker image and Cargo cache (enables `wasmtime/parallel-compilation` across all CPU cores with `OptLevel::Speed` + `generate_address_map(false)`; avoid `OptLevel::SpeedAndSize` / `-Os`, which is ~1.5× slower on translated x86→WASM):
+This builds `sims1-r36h-aarch64-build:latest` if needed, compiles `overrides/src/*.c` (Linux-only via `build.rs`), excludes Cranelift (`--no-default-features`), and verifies `ELF64 AArch64`, `GLIBC <= 2.34`, and `0` Cranelift symbols → `build_cache/sims-r36h.aarch64`.
+
+> **Tip (Editing C Overrides):** When you edit an already-registered C function in `overrides/src/*.c`, you only need to re-run `./docker/build-aarch64.sh` and copy `sims-r36h.aarch64` — **you do not need to rebuild `sims_guest.aarch64.so`**.
+
+### 3. Translate Game Binaries (`sims_guest.wasm` + Metadata + Block Table)
+
+Mount your legal copy of *The Sims: Complete Collection* **read-only (`:ro`)**:
 
 ```bash
 docker run --rm \
   -v "$PWD":/work -w /work/crates/native-host \
   -v "/path/to/The Sims":/gamedata:ro \
   -v sims1-cargo-cache:/cargo-cache \
+  -e CARGO_HOME=/cargo-cache/cargo \
   -e RUSTUP_HOME=/cargo-cache/rustup \
   -e CARGO_TARGET_DIR=/cargo-cache/target \
   sims1-r36h-aarch64-build:latest bash -c '
     export PATH="/usr/local/cargo/bin:$PATH"
-    cargo run --release --features jit --bin compile_guest -- /gamedata /work/build_cache
+    cargo run --profile release-fast --features jit --bin compile_guest -- \
+      /gamedata /work/build_cache --keep-wasm --no-aot
   '
 ```
 
-This generates `sims_guest.aarch64.cwasm`, `sims_guest.meta.json`, and `sims_guest.blocks.bin` in one step (set `RAYON_NUM_THREADS` to cap parallel AOT threads if needed).
+*(Omit `--no-aot` if you also want `sims_guest.aarch64.cwasm` built in parallel via `OptLevel::Speed`; cap threads with `-e RAYON_NUM_THREADS=4` if needed.)*
+
+### 4. Build Sharded `wasm2c` Shared Library (`sims_guest.aarch64.so`)
+
+```bash
+./scripts/build_wasm2c_so.sh --arch aarch64
+# Optional x86_64 build for PC differential & headless tests:
+./scripts/build_wasm2c_so.sh --arch x86_64
+```
+
+This splits `build_cache/sims_guest.wasm` into 256 C shards, patches only the VA hooks listed in `overrides/overrides.txt`, caches all 256 `.o` files under `build_cache/wasm2c_obj/<arch>/` (`~8s` incremental rebuilds), compiles with `clang -O2 -mcpu=cortex-a35 -fPIC -fvisibility=hidden`, and links with `ld.lld -shared` → `build_cache/sims_guest.aarch64.so` (`42 MiB`).
+
+### 5. Run Unit & Differential Tests (Optional)
+
+```bash
+# Upstream runtime unit + integration tests
+docker run --rm -v "$PWD":/work -v sims1-cargo-cache:/cargo-cache \
+  -e CARGO_HOME=/cargo-cache/cargo -e RUSTUP_HOME=/cargo-cache/rustup -e CARGO_TARGET_DIR=/cargo-cache/target \
+  -w /work sims1-r36h-aarch64-build:latest bash -c \
+  'export PATH="/usr/local/cargo/bin:$PATH"; cargo test -p sims-runtime --profile release-fast'
+
+# Native-host unit + Wasmtime vs wasm2c differential tests (requires x86_64 .cwasm + .so in build_cache/)
+docker run --rm -v "$PWD":/work -v sims1-cargo-cache:/cargo-cache \
+  -e CARGO_HOME=/cargo-cache/cargo -e RUSTUP_HOME=/cargo-cache/rustup -e CARGO_TARGET_DIR=/cargo-cache/target \
+  -w /work/crates/native-host sims1-r36h-aarch64-build:latest bash -c \
+  'export PATH="/usr/local/cargo/bin:$PATH"; cargo test --profile release-fast --features jit --bin sims-native-host'
+```
 
 ---
 
 ## Roadmap
 
-See [`PLAN.md`](PLAN.md) and [`KNOWLEDGE.md`](KNOWLEDGE.md) for full engineering details.
+See [`PLAN.md`](PLAN.md), [`plans/archive-phase1-4.md`](plans/archive-phase1-4.md), and [`KNOWLEDGE.md`](KNOWLEDGE.md) for full engineering details.
 
-- [x] **Phase 0**: Validate x86 → WASM 1.0 → Wasmtime 51 ARM64 AOT pipeline on RK3326 Cortex-A35.
-- [x] **Phase 1**: Native ARM64 host MVP — KMSDRM GLES2, 44.1 kHz ALSA audio, 60 FPS `.cur` overlay, boot profiler, read-only `mmap` I/O, Warm-Start Snapshot (`~235s → 4.5s`), post-save auto-refresh, and Nostalgic Splash.
-- [x] **Phase 2**: Complete handheld gamepad controls (right-stick pan, D-Pad camera, OS A/B auto-swap, `Sims_Config.sh` TUI remapper, GPU FPS OSD) & **Native Thai (`CP874` + `rustybuzz` GDI `DrawTextA`)** rendering.
-- [x] **Phase 3**: RK3326 in-game FPS optimization — ARM64 NEON alpha/color-key blitters, zero-copy guest-RAM Blit/D3D, inline Wasm leaf kernels (`StringHash`, `_ftol`, bucket scan), native `symphonia` MP3 offload, and uncontended `CriticalSection` fast-path (Neighborhood **30 FPS**, Pause **22–24 FPS**, Buy/Build **22 FPS**, Play **2–16 FPS**, `~337 MiB` RSS).
-- [ ] **Phase 4**: Clean dArkOS / ArkOS / PlayOS (PortMaster) packaging & release polish.
+* **Foundations (Complete)**:
+  - [x] **Phase 0–1**: `sims_guest.wasm` → Wasmtime 51 ARM64 AOT + KMSDRM/GLES2 + ALSA + 60 FPS `.cur` overlay + read-only VFS (`3.4–7.0 FPS` baseline).
+  - [x] **Phase 2**: Complete `GO-Super Gamepad` controls (`SmoothPan`, `OSK`, `1:1` Zoom, `Sims_Config.sh`) & **Native Thai (`CP874` + `rustybuzz` GDI `DrawTextA`)**.
+  - [x] **Phase 3 (M3.1–M3.15)**: NEON blitters, `op = 1..=45` kernels, inline Wasm shims, multi-core D3D, `DynamicPanLOD`, `SNAP_VERSION = 6` LZ4 (`Select + L2`), pushing `.cwasm` to `43.5–60` Live / `8–12–16` Dense Pan.
+  - [x] **Phase 4**: `playfe` packaging, `lld` + `release-fast` + parallel AOT, `.github/workflows/release.yml`.
+* **Native C Recomp Era (Active)**:
+  - [x] **Milestone 1**: Dual-backend sharded `wasm2c` (`.so`) + host-side C override layer (`overrides/`) + `KernelHost` (`op = 1..=45`) verified live on R36H (**Pause `57–59–60`**, **Buy `59–60`**, **Play `42–48–54`**, **Pause Pan `12–16–20`**, **Dense Pan `8–12–16`**, RSS `223.9–319.9 MiB`).
+  - [ ] **Milestone 2**: Fix `op=43/44` `mask=0x4000` fallbacks & rewrite top post-M1 outer-loop hotspots (`0x004b7xxx` Sprite/Cutout cluster, `0x005db10b`, `0x0049fb09`, `0x004bcf*`) as C + ARM64 NEON overrides in `overrides/src/` (target **20–30+ true CPU Dense Pan FPS**).
+  - [ ] **Milestone 3 (E1)**: True Curved-HUD 60 FPS GPU Smooth Pan on Mali-G31.
+  - [ ] **Milestone 4**: Full `playfe` E2E & `v0.4.0` release verification.
 
 ---
 

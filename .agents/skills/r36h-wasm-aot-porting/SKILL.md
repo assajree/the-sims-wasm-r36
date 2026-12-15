@@ -2,7 +2,7 @@
 name: r36h-wasm-aot-porting
 description: >-
   Build, cross-compile, and deploy Rust x86-to-WASM projects as native ARM64 AOT
-  binaries for R36H/R36S (RK3326, 1 GB RAM, playOS Kernel 4.4.189) using Docker
+  binaries, sharded wasm2c .so dual-backends, and host-side C override layers for R36H/R36S (RK3326, 1 GB RAM, playOS Kernel 4.4.189) using Docker
   (`rust:*-slim`) and Wasmtime 51. Use when compiling Rust in Docker, matching
   Wasmtime AOT runtime-only features without Cranelift, configuring zero-sysroot
   SDL2/GLES2 KMSDRM + ALSA launchers, sharing linear memory across guest threads,
@@ -29,7 +29,7 @@ description: >-
 - **Binary-Only Host Tests & Shared `wasm32` Verification**: Host crates without `src/lib.rs` fail `cargo test --lib` — run `cargo test --profile release-fast --features jit --bin <host>` instead, mounting the shared `/cargo-cache` volume (`RUSTUP_HOME=/cargo-cache/rustup`, `CARGO_TARGET_DIR=/cargo-cache/target`). Whenever editing shared runtime crates (e.g., adding `std::thread` worker pools), gate OS threads behind `#[cfg(not(target_arch = "wasm32"))]` and verify `cargo check -p <runtime-crate> --target wasm32-unknown-unknown`.
 
 ## 2. Large Game WASM -> ARM64 AOT (Wasmtime 51 Feature Parity)
-- **Avoid `wasm2c`** on statically translated PC game binaries (`>10 MiB` / `>10k` functions): it explodes into `>675 MiB` of C source.
+- **Unsharded vs Sharded `wasm2c`**: Never run single-file `wasm2c` on `>10 MiB` translated PC games (explodes into `>675 MiB` of C in 1 TU). Use WABT `>= 1.0.34` (`1.0.42` on Debian 12) with `--num-outputs=256` + parallel `clang -O2 -fPIC -fvisibility=hidden` + `ld.lld -shared` (see §13).
 - **Cross-compile via Wasmtime AOT**:
   1. Validate: `wasm-validate guest.wasm`.
   2. Compile: `wasmtime compile --target aarch64-unknown-linux-gnu -O opt-level=2 guest.wasm -o guest.aarch64.cwasm` (or in-process via `Config::cranelift_opt_level(OptLevel::Speed)` + `generate_address_map(false)` to shed ~23.5 MiB of `.wasmtime.addrmap`, e.g. `137 MiB -> 113.5 MiB`). **Never use `OptLevel::SpeedAndSize` (`-Os`)** — empirical benchmarks show translated x86→WASM runs **~1.5× slower** under `-Os`.
@@ -75,6 +75,7 @@ description: >-
 - **Without `sshpass`**: Use a temporary `0700` `SSH_ASKPASS` script with `SSH_ASKPASS_REQUIRE=force` and **`setsid -w`** (`-w` is mandatory so `setsid` waits for exit and captures stdout).
 - **Fail-fast multi-step SSH/SCP scripts**: Always start multi-step deploy commands (`ssh` pre-check/backup -> `scp` -> `ssh` verify) with `set -euo pipefail` in the outer shell so transient Wi-Fi drops (`No route to host`) abort immediately instead of skipping backup/config steps.
 - **Stale Static-IP `~/.ssh/config` Fallback**: If `ssh r36h` fails with `No route to host` after a router DHCP change, bypass the stale config entry via `ssh -F /dev/null -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i ~/.ssh/id_ed25519 ark@playos.local`.
+- **Transient mDNS Miss (`playos.local`)**: If `ssh ark@playos.local` fails with `Name or service not known`, resolve via `getent hosts playos.local` (or fallback `svvv.local`) and connect by resolved LAN IP before retrying.
 
 ## 7. Hardware-Composited Win32 `.cur` Overlay on KMSDRM
 - **Root cause**: Win32 DirectDraw games (e.g., *The Sims 1*) rely on OS cursors (`LoadCursorFromFileA` -> `SetCursor` -> `ShowCursor`) and never draw the cursor into the framebuffer, leaving it invisible under KMSDRM (`SDL_ShowCursor(0)`).
@@ -117,3 +118,8 @@ description: >-
 - Keep all compiler optimizations (`native_mode`) and runtime fast-paths (`lazy_unlock`) **opt-in** so upstream tests stay green; prefer **whole-function native lifting** or **0-FFI inline Wasm** over per-span/per-row FFI calls.
 - Profile active gameplay (`--profile-boot` + `tid=1` wall-time + `[ESP]` caller histograms) and verify every kernel in `.cwasm` (`aarch64-linux-gnu-objdump`) + real-`Sims.exe` Wasmtime differential tests + on-device ARM64 NEON tests.
 - **Full AOT/NEON/Soundness Reference**: See [references/aot-kernel-tuning.md](./references/aot-kernel-tuning.md) for the complete runbook (register promotion, dead-flag elimination, zero-copy Guest-RAM D3D/DDraw & `Surface_Blt` self-blit, multi-core rasterizer RAII safety, `HOST_FLAGS_ADDR`, `build_segments` fallthrough traps, and whole-function lifting aliasing/signed-index/`_ftol`/non-masking test invariants).
+
+## 13. Dual-Backend Sharded `wasm2c` (`.so`) & Host-Side C Overrides
+- Keep Wasmtime `.cwasm` intact alongside `dlopen`-loaded `sims_guest.<arch>.so` for differential tests and backward compatibility; compile 256 shards strictly with `clang -O2` (`-mcpu=cortex-a35`, never `-O3`) and `-fvisibility=hidden` so `.dynsym` exports only the host ABI (`<10 ms` `dlopen`) and `.so` stays ~half the `.cwasm` size (`42 MiB` vs `79 MiB`).
+- Link `overrides/src/*.c` into the open-source host binary (`build.rs` gated to `CARGO_CFG_TARGET_OS == "linux"` so Windows MSVC builders stay unaffected) and push function pointers into `.so` at load time so C edits never require rebuilding `.so`.
+- **Full `wasm2c` Glue & Override Pitfalls Reference**: See [references/wasm2c-overrides.md](./references/wasm2c-overrides.md) (Debian 12 WABT `1.0.42` OpenSSL 3, `SA_SIGINFO | SA_NODEFER` + `RTLD_NODELETE` signal chaining, `SIMS_LONGJMP_HOST_ERROR` nested unwind safety, `t_unwind_buf` suspension across Rust callbacks, atomic `mem_committed` in `wasm_rt_grow_memory`, `resume_next == 0` snapshot guard, and incremental `.patch.stamp` invalidation).

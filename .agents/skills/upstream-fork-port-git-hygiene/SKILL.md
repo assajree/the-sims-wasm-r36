@@ -37,6 +37,8 @@ description: >-
   ```
 - For top-level docs matched by an upstream wildcard (`*.[mM][dD]`), use `git add -f <files>` rather than editing upstream's root `.gitignore` (once tracked, future edits are tracked automatically).
 - For `.agents/skills/`, add `.agents/.gitignore` containing `!*.md` and `!*.MD` so workspace skills are tracked cleanly on every machine without modifying upstream `.gitignore`.
+- Upstream `.gitignore` may also ignore helper folders (e.g., `/scripts`) and compiled shared libs (`*.so`): add `*.so` to subfolder `ports/.gitignore`, and stage port scripts under `/scripts` via `git add -f scripts/<file>` without editing upstream's root `.gitignore`.
+- To keep active roadmaps (`PLAN.md`) concise (`< 10 KB`) while preserving historical logs, archive completed phases in `plans/` with a local `plans/.gitignore` containing `!*.md` and `!*.MD`.
 
 ## 4. Concurrent Session Guardrail
 - If **another agent/session is actively working** in the same repository directory, **immediately stop all Git index/HEAD mutations** (`git add`, `git commit`, `git checkout`, `git reset`) and overlapping file edits from this session to prevent `.git/index.lock` races and partial/corrupted commits. Hand off staging, committing, and pushing to the active session once it reaches a clean checkpoint.
