@@ -101,6 +101,12 @@ impl SharedGuestMemory {
         self.committed.load(Ordering::Acquire)
     }
 
+    /// Direct pointer to the live committed-bytes counter for `wasm2c` glue & C overrides.
+    #[inline]
+    pub fn committed_ptr(&self) -> *const usize {
+        self.committed.as_ptr() as *const usize
+    }
+
     #[inline]
     pub fn reserved_total(&self) -> usize {
         self.reserved_total

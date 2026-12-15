@@ -44,6 +44,9 @@ wasmtime = { version = "51", default-features = false, features = [
     "stack-switching",
 ] }
 
+[build-dependencies]
+cc = "1"
+
 [profile.release]
 lto = "thin"
 opt-level = 3

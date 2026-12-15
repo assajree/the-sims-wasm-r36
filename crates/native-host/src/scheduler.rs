@@ -24,13 +24,18 @@ use crate::snapshot::{
     journal_is_compatible, save_journal_stamp, save_warm_snapshot, PendingWaitSnapshot, ResumeMap,
     ThreadSnapshot,
 };
+use crate::wasm2c_backend::{
+    SimsGuestCtx, SimsGuestThread, SimsHostCallbacks, Wasm2cGuestLib, Wasm2cKernelHost,
+    SIMS_EXEC_HOST_ERROR, SIMS_EXEC_OK,
+};
 use anyhow::Result;
 use sims_compiler::ModuleMetadata;
 use sims_runtime::kernel::{ExceptionAction, ExecutionDescriptor, Kernel, ScheduleOutcome};
 use sims_runtime::{CallOutcome, Process};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::os::raw::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -38,7 +43,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::{
     AsContextMut, Caller, Engine, Func, Global, GlobalType, Instance, Linker, Memory, MemoryType,
-    Module, Mutability, Ref, RefType, Store, StoreContextMut, Table, TableType, TypedFunc, Val,
+    Module, Mutability, Ref, RefType, Store, Table, TableType, TypedFunc, Val,
     ValType,
 };
 
@@ -224,10 +229,44 @@ struct TurnState {
     abort_reason: Option<String>,
 }
 
-/// Shared host state accessible by all guest thread `Store`s.
+/// Guest execution backend selected at startup (`.cwasm`/`.wasm` via Wasmtime, or `.so` via sharded `wasm2c`).
+pub enum GuestBackend {
+    Wasmtime { engine: Engine, module: Module },
+    Wasm2c(Arc<Wasm2cGuestLib>),
+}
+
+#[derive(Debug)]
+enum ExecError {
+    Exit(u32),
+    Aborted(String),
+    Other(String),
+}
+
+type ExecResult<T> = std::result::Result<T, ExecError>;
+
+impl ExecError {
+    fn into_wasmtime(self) -> wasmtime::Error {
+        match self {
+            Self::Exit(code) => wasmtime::Error::new(GuestThreadExit(code)),
+            Self::Aborted(reason) => wasmtime::Error::new(GuestAborted(reason)),
+            Self::Other(msg) => wasmtime::Error::msg(msg),
+        }
+    }
+
+    fn from_wasmtime(err: wasmtime::Error) -> Self {
+        if let Some(exit) = err.downcast_ref::<GuestThreadExit>() {
+            Self::Exit(exit.0)
+        } else if let Some(abort) = err.downcast_ref::<GuestAborted>() {
+            Self::Aborted(abort.0.clone())
+        } else {
+            Self::Other(format!("{err:?}"))
+        }
+    }
+}
+
+/// Shared host state accessible by all guest thread `Store`s / `wasm2c` instances.
 pub struct SharedHost {
-    pub engine: Engine,
-    pub module: Module,
+    pub backend: GuestBackend,
     pub metadata: RuntimeMetadata,
     pub imports: PreparedImports,
     pub shared_mem: Arc<SharedGuestMemory>,
@@ -263,8 +302,7 @@ unsafe impl Sync for SharedHost {}
 impl SharedHost {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        engine: Engine,
-        module: Module,
+        backend: GuestBackend,
         metadata: RuntimeMetadata,
         imports: PreparedImports,
         shared_mem: Arc<SharedGuestMemory>,
@@ -290,8 +328,7 @@ impl SharedHost {
             .filter(|&hz| hz > 0)
             .map(|hz| Duration::from_secs_f64(1.0 / f64::from(hz)));
         Arc::new(Self {
-            engine,
-            module,
+            backend,
             metadata,
             imports,
             shared_mem,
@@ -389,7 +426,7 @@ impl SharedHost {
     /// streaming) run freely while `tid=1` waits without resetting or aborting the frame deadline,
     /// wakes immediately on abort, and reports sleep time to `SmoothPanState` so `DynamicPanLOD`
     /// measures real render cost rather than intentional cap sleep.
-    unsafe fn pace_guest_frame(self: &Arc<Self>, tid: u32) -> wasmtime::Result<()> {
+    unsafe fn pace_guest_frame(self: &Arc<Self>, tid: u32) -> ExecResult<()> {
         let Some(interval) = self.fps_cap_interval else {
             return Ok(());
         };
@@ -442,7 +479,7 @@ impl SharedHost {
         self.aborted.load(Ordering::Acquire)
     }
 
-    pub fn check_abort(&self) -> wasmtime::Result<()> {
+    fn check_abort(&self) -> ExecResult<()> {
         if self.is_aborted() {
             let reason = self
                 .turn_lock
@@ -451,13 +488,13 @@ impl SharedHost {
                 .abort_reason
                 .clone()
                 .unwrap_or_else(|| "shutdown".into());
-            return Err(wasmtime::Error::new(GuestAborted(reason)));
+            return Err(ExecError::Aborted(reason));
         }
         Ok(())
     }
 
     /// Acquire exclusive cooperative turn for `thread_id`.
-    pub fn acquire_turn(&self, thread_id: u32) -> wasmtime::Result<()> {
+    fn acquire_turn(&self, thread_id: u32) -> ExecResult<()> {
         let mut st = self.turn_lock.lock().unwrap();
         if st.active_thread == Some(thread_id) {
             return Ok(());
@@ -484,7 +521,7 @@ impl SharedHost {
                     .abort_reason
                     .clone()
                     .unwrap_or_else(|| "shutdown".into());
-                return Err(wasmtime::Error::new(GuestAborted(reason)));
+                return Err(ExecError::Aborted(reason));
             }
             st = self.turn_cv.wait(st).unwrap();
         }
@@ -523,7 +560,7 @@ impl SharedHost {
 
     /// Perform periodic host housekeeping while holding the cooperative turn:
     /// drain input events, pump audio mixer, advance wait deadlines, spawn new threads.
-    unsafe fn service_host_locked(self: &Arc<Self>, current_tid: u32) -> wasmtime::Result<()> {
+    unsafe fn service_host_locked(self: &Arc<Self>, current_tid: u32) -> ExecResult<()> {
         let svc_t0 = self.profiler.is_enabled().then(Instant::now);
         let core = self.core_mut();
 
@@ -709,39 +746,558 @@ impl ThreadStoreData {
     }
 }
 
-fn get_reg(regs: &[Global; 16], ctx: &mut StoreContextMut<'_, ThreadStoreData>, idx: usize) -> i32 {
-    match regs[idx].get(ctx) {
-        Val::I32(v) => v,
-        _ => 0,
+/// Backend-agnostic guest thread execution context shared by Wasmtime and `wasm2c`.
+trait GuestThreadCtx {
+    fn host(&self) -> Arc<SharedHost>;
+    fn thread_id(&self) -> u32;
+    fn teb(&self) -> u32;
+    fn stack_base(&self) -> u32;
+    fn slice_deadline(&self) -> Instant;
+    fn set_slice_deadline(&mut self, deadline: Instant);
+    fn last_call_slot(&self) -> u32;
+    fn set_last_call_slot(&mut self, slot: u32);
+    fn synced_committed(&self) -> usize;
+    fn get_reg(&mut self, idx: usize) -> i32;
+    fn set_reg(&mut self, idx: usize, val: i32);
+    fn get_fpu_control(&mut self) -> Option<i32>;
+    fn set_fpu_control(&mut self, val: i32);
+    fn sync_memory(&mut self) -> ExecResult<()>;
+    fn run_at(&mut self, func_va: u32) -> ExecResult<()>;
+
+    fn snapshot_regs_i32(&mut self) -> [i32; 16] {
+        let mut out = [0i32; 16];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.get_reg(i);
+        }
+        out
+    }
+
+    fn snapshot_regs_u32(&mut self) -> [u32; 16] {
+        let mut out = [0u32; 16];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.get_reg(i) as u32;
+        }
+        out
     }
 }
 
-fn snapshot_regs_i32(
-    regs: &[Global; 16],
-    ctx: &mut StoreContextMut<'_, ThreadStoreData>,
-) -> [i32; 16] {
-    let mut out = [0i32; 16];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = get_reg(regs, ctx, i);
+impl GuestThreadCtx for Caller<'_, ThreadStoreData> {
+    #[inline]
+    fn host(&self) -> Arc<SharedHost> {
+        Arc::clone(&self.data().host)
     }
-    out
+    #[inline]
+    fn thread_id(&self) -> u32 {
+        self.data().thread_id
+    }
+    #[inline]
+    fn teb(&self) -> u32 {
+        self.data().teb
+    }
+    #[inline]
+    fn stack_base(&self) -> u32 {
+        self.data().stack_base
+    }
+    #[inline]
+    fn slice_deadline(&self) -> Instant {
+        self.data().slice_deadline
+    }
+    #[inline]
+    fn set_slice_deadline(&mut self, deadline: Instant) {
+        self.data_mut().slice_deadline = deadline;
+    }
+    #[inline]
+    fn last_call_slot(&self) -> u32 {
+        self.data().last_call_slot
+    }
+    #[inline]
+    fn set_last_call_slot(&mut self, slot: u32) {
+        self.data_mut().last_call_slot = slot;
+    }
+    #[inline]
+    fn synced_committed(&self) -> usize {
+        self.data().synced_committed
+    }
+    #[inline]
+    fn get_reg(&mut self, idx: usize) -> i32 {
+        let g = self.data().regs()[idx];
+        match g.get(self.as_context_mut()) {
+            Val::I32(v) => v,
+            _ => 0,
+        }
+    }
+    #[inline]
+    fn set_reg(&mut self, idx: usize, val: i32) {
+        let g = self.data().regs()[idx];
+        let _ = g.set(self.as_context_mut(), Val::I32(val));
+    }
+    #[inline]
+    fn get_fpu_control(&mut self) -> Option<i32> {
+        let g = self.data().fpu_control?;
+        match g.get(self.as_context_mut()) {
+            Val::I32(v) => Some(v),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn set_fpu_control(&mut self, val: i32) {
+        if let Some(g) = self.data().fpu_control {
+            let _ = g.set(self.as_context_mut(), Val::I32(val));
+        }
+    }
+    fn sync_memory(&mut self) -> ExecResult<()> {
+        let host = Arc::clone(&self.data().host);
+        let mem = self.data().memory();
+        host.shared_mem
+            .sync_store_memory(self.as_context_mut(), &mem)
+            .map_err(|e| ExecError::Other(e.to_string()))?;
+        self.data_mut().synced_committed = host.shared_mem.committed_bytes();
+        Ok(())
+    }
+    fn run_at(&mut self, func_va: u32) -> ExecResult<()> {
+        let run_at = self
+            .data()
+            .run_at
+            .clone()
+            .expect("runAt initialized before guest execution");
+        run_at
+            .call(self.as_context_mut(), func_va as i32)
+            .map_err(ExecError::from_wasmtime)
+    }
 }
 
-fn snapshot_regs_u32(
-    regs: &[Global; 16],
-    ctx: &mut StoreContextMut<'_, ThreadStoreData>,
-) -> [u32; 16] {
-    let mut out = [0u32; 16];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = get_reg(regs, ctx, i) as u32;
-    }
-    out
-}
-
-struct ThreadExecution {
-    store: Store<ThreadStoreData>,
-    run: TypedFunc<i32, ()>,
+struct StoreThreadCtx<'a> {
+    store: &'a mut Store<ThreadStoreData>,
     run_at: TypedFunc<i32, ()>,
+}
+
+impl GuestThreadCtx for StoreThreadCtx<'_> {
+    #[inline]
+    fn host(&self) -> Arc<SharedHost> {
+        Arc::clone(&self.store.data().host)
+    }
+    #[inline]
+    fn thread_id(&self) -> u32 {
+        self.store.data().thread_id
+    }
+    #[inline]
+    fn teb(&self) -> u32 {
+        self.store.data().teb
+    }
+    #[inline]
+    fn stack_base(&self) -> u32 {
+        self.store.data().stack_base
+    }
+    #[inline]
+    fn slice_deadline(&self) -> Instant {
+        self.store.data().slice_deadline
+    }
+    #[inline]
+    fn set_slice_deadline(&mut self, deadline: Instant) {
+        self.store.data_mut().slice_deadline = deadline;
+    }
+    #[inline]
+    fn last_call_slot(&self) -> u32 {
+        self.store.data().last_call_slot
+    }
+    #[inline]
+    fn set_last_call_slot(&mut self, slot: u32) {
+        self.store.data_mut().last_call_slot = slot;
+    }
+    #[inline]
+    fn synced_committed(&self) -> usize {
+        self.store.data().synced_committed
+    }
+    #[inline]
+    fn get_reg(&mut self, idx: usize) -> i32 {
+        let g = self.store.data().regs()[idx];
+        match g.get(self.store.as_context_mut()) {
+            Val::I32(v) => v,
+            _ => 0,
+        }
+    }
+    #[inline]
+    fn set_reg(&mut self, idx: usize, val: i32) {
+        let g = self.store.data().regs()[idx];
+        let _ = g.set(self.store.as_context_mut(), Val::I32(val));
+    }
+    #[inline]
+    fn get_fpu_control(&mut self) -> Option<i32> {
+        let g = self.store.data().fpu_control?;
+        match g.get(self.store.as_context_mut()) {
+            Val::I32(v) => Some(v),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn set_fpu_control(&mut self, val: i32) {
+        if let Some(g) = self.store.data().fpu_control {
+            let _ = g.set(self.store.as_context_mut(), Val::I32(val));
+        }
+    }
+    fn sync_memory(&mut self) -> ExecResult<()> {
+        let host = Arc::clone(&self.store.data().host);
+        let mem = self.store.data().memory();
+        host.shared_mem
+            .sync_store_memory(self.store.as_context_mut(), &mem)
+            .map_err(|e| ExecError::Other(e.to_string()))?;
+        self.store.data_mut().synced_committed = host.shared_mem.committed_bytes();
+        Ok(())
+    }
+    fn run_at(&mut self, func_va: u32) -> ExecResult<()> {
+        self.run_at
+            .call(&mut *self.store, func_va as i32)
+            .map_err(ExecError::from_wasmtime)
+    }
+}
+
+/// Per-thread state for a `wasm2c` guest thread, kept at a stable heap address (`Box`)
+/// and accessed via `Cell` / short-lived raw field borrows so re-entrant C callbacks
+/// (`WndProc`, `Enum*`, SEH) never create overlapping `&mut` aliases.
+struct Wasm2cThreadState {
+    host: Arc<SharedHost>,
+    lib: Arc<Wasm2cGuestLib>,
+    handle: Cell<*mut SimsGuestThread>,
+    ctx: Cell<*mut SimsGuestCtx>,
+    thread_id: u32,
+    teb: u32,
+    stack_base: u32,
+    slice_deadline: Cell<Instant>,
+    last_call_slot: Cell<u32>,
+    synced_committed: Cell<usize>,
+    pending_error: UnsafeCell<Option<ExecError>>,
+}
+
+struct Wasm2cThreadRef {
+    state: *mut Wasm2cThreadState,
+}
+
+impl Wasm2cThreadRef {
+    #[inline]
+    fn state(&self) -> &Wasm2cThreadState {
+        unsafe { &*self.state }
+    }
+
+    fn take_pending_error(&self) -> Option<ExecError> {
+        unsafe { (*self.state().pending_error.get()).take() }
+    }
+
+    fn set_pending_error(&self, err: ExecError) {
+        unsafe {
+            *self.state().pending_error.get() = Some(err);
+        }
+    }
+
+    fn run(&mut self, entry_va: u32) -> ExecResult<()> {
+        let st = self.state();
+        let lib = Arc::clone(&st.lib);
+        let handle = st.handle.get();
+        let rc = unsafe { lib.run(handle, entry_va) };
+        self.decode_exec_rc(&lib, rc)
+    }
+
+    fn decode_exec_rc(&self, lib: &Wasm2cGuestLib, rc: i32) -> ExecResult<()> {
+        if rc == SIMS_EXEC_OK {
+            return Ok(());
+        }
+        if rc == SIMS_EXEC_HOST_ERROR {
+            if let Some(err) = self.take_pending_error() {
+                return Err(err);
+            }
+            return Err(ExecError::Other("wasm2c host callback aborted without error".into()));
+        }
+        Err(ExecError::Other(format!(
+            "wasm2c trap ({rc}): {}",
+            lib.trap_str(rc)
+        )))
+    }
+}
+
+impl GuestThreadCtx for Wasm2cThreadRef {
+    #[inline]
+    fn host(&self) -> Arc<SharedHost> {
+        Arc::clone(&self.state().host)
+    }
+    #[inline]
+    fn thread_id(&self) -> u32 {
+        self.state().thread_id
+    }
+    #[inline]
+    fn teb(&self) -> u32 {
+        self.state().teb
+    }
+    #[inline]
+    fn stack_base(&self) -> u32 {
+        self.state().stack_base
+    }
+    #[inline]
+    fn slice_deadline(&self) -> Instant {
+        self.state().slice_deadline.get()
+    }
+    #[inline]
+    fn set_slice_deadline(&mut self, deadline: Instant) {
+        self.state().slice_deadline.set(deadline);
+    }
+    #[inline]
+    fn last_call_slot(&self) -> u32 {
+        self.state().last_call_slot.get()
+    }
+    #[inline]
+    fn set_last_call_slot(&mut self, slot: u32) {
+        self.state().last_call_slot.set(slot);
+    }
+    #[inline]
+    fn synced_committed(&self) -> usize {
+        self.state().synced_committed.get()
+    }
+    #[inline]
+    fn get_reg(&mut self, idx: usize) -> i32 {
+        unsafe { *(*self.state().ctx.get()).regs[idx] as i32 }
+    }
+    #[inline]
+    fn set_reg(&mut self, idx: usize, val: i32) {
+        unsafe {
+            *(*self.state().ctx.get()).regs[idx] = val as u32;
+        }
+    }
+    #[inline]
+    fn get_fpu_control(&mut self) -> Option<i32> {
+        unsafe {
+            let p = (*self.state().ctx.get()).fpu_control;
+            if p.is_null() {
+                None
+            } else {
+                Some(*p as i32)
+            }
+        }
+    }
+    #[inline]
+    fn set_fpu_control(&mut self, val: i32) {
+        unsafe {
+            let p = (*self.state().ctx.get()).fpu_control;
+            if !p.is_null() {
+                *p = val as u32;
+            }
+        }
+    }
+    fn sync_memory(&mut self) -> ExecResult<()> {
+        let st = self.state();
+        let committed = st.host.shared_mem.committed_bytes();
+        unsafe {
+            st.lib.sync_memory(st.handle.get(), committed);
+        }
+        st.synced_committed.set(committed);
+        Ok(())
+    }
+    fn run_at(&mut self, func_va: u32) -> ExecResult<()> {
+        let st = self.state();
+        let lib = Arc::clone(&st.lib);
+        let handle = st.handle.get();
+        let rc = unsafe { lib.run_at(handle, func_va) };
+        self.decode_exec_rc(&lib, rc)
+    }
+}
+
+struct Wasm2cThreadOwned {
+    state: Box<Wasm2cThreadState>,
+}
+
+impl Wasm2cThreadOwned {
+    fn as_ref(&mut self) -> Wasm2cThreadRef {
+        Wasm2cThreadRef {
+            state: &mut *self.state as *mut Wasm2cThreadState,
+        }
+    }
+}
+
+impl Drop for Wasm2cThreadOwned {
+    fn drop(&mut self) {
+        let handle = self.state.handle.get();
+        if !handle.is_null() {
+            unsafe {
+                self.state.lib.destroy_thread(handle);
+            }
+            self.state.handle.set(std::ptr::null_mut());
+            self.state.ctx.set(std::ptr::null_mut());
+        }
+    }
+}
+
+unsafe extern "C" fn w2c_dispatch_cb(user_data: *mut c_void, slot: u32) -> i32 {
+    let mut tref = Wasm2cThreadRef {
+        state: user_data as *mut Wasm2cThreadState,
+    };
+    match handle_dispatch(&mut tref, slot) {
+        Ok(()) => 0,
+        Err(err) => {
+            tref.set_pending_error(err);
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn w2c_block_trace_cb(user_data: *mut c_void, guest_va: u32) -> i32 {
+    let mut tref = Wasm2cThreadRef {
+        state: user_data as *mut Wasm2cThreadState,
+    };
+    match handle_checkpoint(&mut tref, guest_va) {
+        Ok(()) => 0,
+        Err(err) => {
+            tref.set_pending_error(err);
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn w2c_native_kernel_cb(
+    user_data: *mut c_void,
+    op: u32,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+) -> u32 {
+    let st = &*(user_data as *const Wasm2cThreadState);
+    let committed = st.host.shared_mem.committed_bytes();
+    let mut kh = Wasm2cKernelHost::new(st.ctx.get(), committed, Some(&st.host.smooth_pan));
+    crate::kernels::handle_native_kernel(&mut kh, op as i32, a0 as i32, a1 as i32, a2 as i32) as u32
+}
+
+unsafe extern "C" fn w2c_grow_memory_cb(user_data: *mut c_void, new_bytes: u64) -> i32 {
+    let st = &*(user_data as *const Wasm2cThreadState);
+    match st.host.shared_mem.ensure_bytes(new_bytes) {
+        Ok(()) => {
+            st.synced_committed.set(st.host.shared_mem.committed_bytes());
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
+enum ThreadExecution {
+    Wasmtime {
+        store: Store<ThreadStoreData>,
+        run: TypedFunc<i32, ()>,
+        run_at: TypedFunc<i32, ()>,
+    },
+    Wasm2c(Wasm2cThreadOwned),
+}
+
+impl ThreadExecution {
+    fn sync_memory(&mut self) -> ExecResult<()> {
+        match self {
+            Self::Wasmtime { store, run_at, .. } => {
+                let mut ctx = StoreThreadCtx {
+                    store,
+                    run_at: run_at.clone(),
+                };
+                ctx.sync_memory()
+            }
+            Self::Wasm2c(owned) => owned.as_ref().sync_memory(),
+        }
+    }
+
+    fn call_guest(&mut self, address: u32, args: &[u32]) -> ExecResult<u32> {
+        match self {
+            Self::Wasmtime { store, run_at, .. } => {
+                let mut ctx = StoreThreadCtx {
+                    store,
+                    run_at: run_at.clone(),
+                };
+                call_guest_inner(&mut ctx, address, args)
+            }
+            Self::Wasm2c(owned) => {
+                let mut ctx = owned.as_ref();
+                call_guest_inner(&mut ctx, address, args)
+            }
+        }
+    }
+
+    fn run_entry(&mut self, entry: u32) -> ExecResult<()> {
+        match self {
+            Self::Wasmtime { store, run, .. } => run
+                .call(store, entry as i32)
+                .map_err(ExecError::from_wasmtime),
+            Self::Wasm2c(owned) => owned.as_ref().run(entry),
+        }
+    }
+
+    fn restore_thread_regs(&mut self, snap: &ThreadSnapshot) {
+        match self {
+            Self::Wasmtime { store, run_at, .. } => {
+                let mut ctx = StoreThreadCtx {
+                    store,
+                    run_at: run_at.clone(),
+                };
+                restore_thread_regs_ctx(&mut ctx, snap);
+            }
+            Self::Wasm2c(owned) => {
+                let mut ctx = owned.as_ref();
+                restore_thread_regs_ctx(&mut ctx, snap);
+            }
+        }
+    }
+
+    fn finish_pending_wait(&mut self, wait_val: u32, resume_va: u32, new_esp: u32) {
+        match self {
+            Self::Wasmtime { store, run_at, .. } => {
+                let mut ctx = StoreThreadCtx {
+                    store,
+                    run_at: run_at.clone(),
+                };
+                ctx.set_reg(0, wait_val as i32);
+                ctx.set_reg(14, resume_va as i32);
+                ctx.set_reg(4, new_esp as i32);
+            }
+            Self::Wasm2c(owned) => {
+                let mut ctx = owned.as_ref();
+                ctx.set_reg(0, wait_val as i32);
+                ctx.set_reg(14, resume_va as i32);
+                ctx.set_reg(4, new_esp as i32);
+            }
+        }
+    }
+
+    fn run_resumed_loop(&mut self, resume_map: &ResumeMap, initial_va: u32) -> ExecResult<()> {
+        match self {
+            Self::Wasmtime { store, run_at, .. } => {
+                let mut ctx = StoreThreadCtx {
+                    store,
+                    run_at: run_at.clone(),
+                };
+                run_resumed_loop_ctx(resume_map, &mut ctx, initial_va)
+            }
+            Self::Wasm2c(owned) => {
+                let mut ctx = owned.as_ref();
+                run_resumed_loop_ctx(resume_map, &mut ctx, initial_va)
+            }
+        }
+    }
+
+    fn diagnostic_state(&mut self) -> (u32, u32, u32, u32) {
+        match self {
+            Self::Wasmtime { store, run_at, .. } => {
+                let mut ctx = StoreThreadCtx {
+                    store,
+                    run_at: run_at.clone(),
+                };
+                (
+                    ctx.get_reg(11) as u32,
+                    ctx.get_reg(12) as u32,
+                    ctx.get_reg(4) as u32,
+                    ctx.last_call_slot(),
+                )
+            }
+            Self::Wasm2c(owned) => {
+                let mut ctx = owned.as_ref();
+                (
+                    ctx.get_reg(11) as u32,
+                    ctx.get_reg(12) as u32,
+                    ctx.get_reg(4) as u32,
+                    ctx.last_call_slot(),
+                )
+            }
+        }
+    }
 }
 
 fn create_thread_execution(
@@ -750,130 +1306,180 @@ fn create_thread_execution(
     teb: u32,
     stack_base: u32,
 ) -> Result<ThreadExecution> {
-    let mut store = Store::new(
-        &host.engine,
-        ThreadStoreData {
-            host: Arc::clone(host),
-            thread_id,
-            teb,
-            stack_base,
-            memory: None,
-            regs: None,
-            fpu_control: None,
-            run_at: None,
-            slice_deadline: Instant::now() + Duration::from_millis(SLICE_MS),
-            last_call_slot: 0,
-            synced_committed: 0,
-        },
-    );
-
-    let mem_ty = MemoryType::new(INITIAL_PAGES, Some(MAX_PAGES))
-        .map_err(|e| anyhow::anyhow!("MemoryType::new: {e:?}"))?;
-    let memory = Memory::new(&mut store, mem_ty)
-        .map_err(|e| anyhow::anyhow!("Memory::new: {e:?}"))?;
-    host.shared_mem.sync_store_memory(store.as_context_mut(), &memory)?;
-
-    let table_len = host.metadata.tramp_base + TRAMPOLINE_CAPACITY;
-    let table_ty = TableType::new(RefType::FUNCREF, table_len, None)
-        .map_err(|e| anyhow::anyhow!("TableType::new: {e:?}"))?;
-    let table = Table::new(&mut store, table_ty, Ref::Func(None))
-        .map_err(|e| anyhow::anyhow!("Table::new({table_len}): {e:?}"))?;
-
     let mut init_values = [0i32; 16];
-    let mut regs_vec = Vec::with_capacity(16);
     for (i, &name) in REGISTER_NAMES.iter().enumerate() {
-        let init = match name {
+        init_values[i] = match name {
             "esp" => stack_base.wrapping_sub(16) as i32,
             "fp_top" => 7,
             "teb_base" => teb as i32,
             _ => 0,
         };
-        init_values[i] = init;
-        let g = Global::new(
-            &mut store,
-            GlobalType::new(ValType::I32, Mutability::Var),
-            Val::I32(init),
-        )
-        .map_err(|e| anyhow::anyhow!("Global::new({name}): {e:?}"))?;
-        regs_vec.push(g);
-    }
-    let regs: [Global; 16] = regs_vec.try_into().unwrap();
-
-    // Populate Store data before instantiation.
-    {
-        let data = store.data_mut();
-        data.memory = Some(memory);
-        data.regs = Some(regs);
     }
 
-    let mut linker = Linker::<ThreadStoreData>::new(&host.engine);
-    linker
-        .define(&store, "env", "memory", memory)
-        .map_err(|e| anyhow::anyhow!("define memory: {e:?}"))?;
-    linker
-        .define(&store, "env", "table", table)
-        .map_err(|e| anyhow::anyhow!("define table: {e:?}"))?;
-    for (i, &name) in REGISTER_NAMES.iter().enumerate() {
-        linker
-            .define(&store, "env", name, regs[i])
-            .map_err(|e| anyhow::anyhow!("define global {name}: {e:?}"))?;
+    match &host.backend {
+        GuestBackend::Wasm2c(lib) => {
+            let committed = host.shared_mem.committed_bytes();
+            let mut state = Box::new(Wasm2cThreadState {
+                host: Arc::clone(host),
+                lib: Arc::clone(lib),
+                handle: Cell::new(std::ptr::null_mut()),
+                ctx: Cell::new(std::ptr::null_mut()),
+                thread_id,
+                teb,
+                stack_base,
+                slice_deadline: Cell::new(Instant::now() + Duration::from_millis(SLICE_MS)),
+                last_call_slot: Cell::new(0),
+                synced_committed: Cell::new(committed),
+                pending_error: UnsafeCell::new(None),
+            });
+            let callbacks = SimsHostCallbacks {
+                dispatch: w2c_dispatch_cb,
+                block_trace: w2c_block_trace_cb,
+                native_kernel: w2c_native_kernel_cb,
+                grow_memory: w2c_grow_memory_cb,
+            };
+            let user_data = (&mut *state as *mut Wasm2cThreadState) as *mut c_void;
+            let (handle, ctx) = unsafe {
+                lib.create_thread(
+                    &host.shared_mem,
+                    &host.metadata,
+                    &host.imports,
+                    &init_values,
+                    thread_id,
+                    user_data,
+                    &callbacks,
+                )?
+            };
+            state.handle.set(handle);
+            state.ctx.set(ctx);
+            Ok(ThreadExecution::Wasm2c(Wasm2cThreadOwned { state }))
+        }
+        GuestBackend::Wasmtime { engine, module } => {
+            let mut store = Store::new(
+                engine,
+                ThreadStoreData {
+                    host: Arc::clone(host),
+                    thread_id,
+                    teb,
+                    stack_base,
+                    memory: None,
+                    regs: None,
+                    fpu_control: None,
+                    run_at: None,
+                    slice_deadline: Instant::now() + Duration::from_millis(SLICE_MS),
+                    last_call_slot: 0,
+                    synced_committed: 0,
+                },
+            );
+
+            let mem_ty = MemoryType::new(INITIAL_PAGES, Some(MAX_PAGES))
+                .map_err(|e| anyhow::anyhow!("MemoryType::new: {e:?}"))?;
+            let memory = Memory::new(&mut store, mem_ty)
+                .map_err(|e| anyhow::anyhow!("Memory::new: {e:?}"))?;
+            host.shared_mem
+                .sync_store_memory(store.as_context_mut(), &memory)?;
+
+            let table_len = host.metadata.tramp_base + TRAMPOLINE_CAPACITY;
+            let table_ty = TableType::new(RefType::FUNCREF, table_len, None)
+                .map_err(|e| anyhow::anyhow!("TableType::new: {e:?}"))?;
+            let table = Table::new(&mut store, table_ty, Ref::Func(None))
+                .map_err(|e| anyhow::anyhow!("Table::new({table_len}): {e:?}"))?;
+
+            let mut regs_vec = Vec::with_capacity(16);
+            for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+                let g = Global::new(
+                    &mut store,
+                    GlobalType::new(ValType::I32, Mutability::Var),
+                    Val::I32(init_values[i]),
+                )
+                .map_err(|e| anyhow::anyhow!("Global::new({name}): {e:?}"))?;
+                regs_vec.push(g);
+            }
+            let regs: [Global; 16] = regs_vec.try_into().unwrap();
+
+            {
+                let data = store.data_mut();
+                data.memory = Some(memory);
+                data.regs = Some(regs);
+            }
+
+            let mut linker = Linker::<ThreadStoreData>::new(engine);
+            linker
+                .define(&store, "env", "memory", memory)
+                .map_err(|e| anyhow::anyhow!("define memory: {e:?}"))?;
+            linker
+                .define(&store, "env", "table", table)
+                .map_err(|e| anyhow::anyhow!("define table: {e:?}"))?;
+            for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+                linker
+                    .define(&store, "env", name, regs[i])
+                    .map_err(|e| anyhow::anyhow!("define global {name}: {e:?}"))?;
+            }
+
+            let dispatch_fn = Func::wrap(
+                &mut store,
+                |mut caller: Caller<'_, ThreadStoreData>, slot: i32| -> wasmtime::Result<()> {
+                    handle_dispatch(&mut caller, slot as u32).map_err(ExecError::into_wasmtime)
+                },
+            );
+            let block_trace_fn = Func::wrap(
+                &mut store,
+                |mut caller: Caller<'_, ThreadStoreData>, guest_va: i32| -> wasmtime::Result<()> {
+                    handle_checkpoint(&mut caller, guest_va as u32)
+                        .map_err(ExecError::into_wasmtime)
+                },
+            );
+            let native_kernel_fn = Func::wrap(
+                &mut store,
+                |mut caller: Caller<'_, ThreadStoreData>,
+                 op: i32,
+                 a0: i32,
+                 a1: i32,
+                 a2: i32|
+                 -> i32 {
+                    crate::kernels::handle_native_kernel(&mut caller, op, a0, a1, a2)
+                },
+            );
+            linker
+                .define(&store, "env", "dispatch", dispatch_fn)
+                .map_err(|e| anyhow::anyhow!("define dispatch: {e:?}"))?;
+            linker
+                .define(&store, "env", "blockTrace", block_trace_fn)
+                .map_err(|e| anyhow::anyhow!("define blockTrace: {e:?}"))?;
+            linker
+                .define(&store, "env", "nativeKernel", native_kernel_fn)
+                .map_err(|e| anyhow::anyhow!("define nativeKernel: {e:?}"))?;
+
+            let instance: Instance = linker
+                .instantiate(&mut store, module)
+                .map_err(|e| anyhow::anyhow!("instantiate guest module: {e:?}"))?;
+
+            // Phase C2.1: prefer module-defined exported register globals (1-load inline VMContext),
+            // falling back seamlessly to imported `env.*` globals for legacy/upstream `.cwasm`.
+            let resolved_regs =
+                resolve_register_globals(store.as_context_mut(), &instance, regs, init_values)?;
+
+            attach_imports(store.as_context_mut(), &table, &host.imports)?;
+
+            let run = instance
+                .get_typed_func::<i32, ()>(&mut store, "run")
+                .map_err(|e| anyhow::anyhow!("missing export `run`: {e:?}"))?;
+            let run_at = instance
+                .get_typed_func::<i32, ()>(&mut store, "runAt")
+                .map_err(|e| anyhow::anyhow!("missing export `runAt`: {e:?}"))?;
+            let fpu_control = instance.get_global(&mut store, "fpuControl");
+
+            {
+                let data = store.data_mut();
+                data.regs = Some(resolved_regs);
+                data.fpu_control = fpu_control;
+                data.run_at = Some(run_at.clone());
+                data.synced_committed = host.shared_mem.committed_bytes();
+            }
+
+            Ok(ThreadExecution::Wasmtime { store, run, run_at })
+        }
     }
-
-    let dispatch_fn = Func::wrap(
-        &mut store,
-        |mut caller: Caller<'_, ThreadStoreData>, slot: i32| -> wasmtime::Result<()> {
-            handle_dispatch(&mut caller, slot as u32)
-        },
-    );
-    let block_trace_fn = Func::wrap(
-        &mut store,
-        |mut caller: Caller<'_, ThreadStoreData>, guest_va: i32| -> wasmtime::Result<()> {
-            handle_checkpoint(&mut caller, guest_va as u32)
-        },
-    );
-    let native_kernel_fn = Func::wrap(
-        &mut store,
-        |mut caller: Caller<'_, ThreadStoreData>, op: i32, a0: i32, a1: i32, a2: i32| -> i32 {
-            crate::kernels::handle_native_kernel(&mut caller, op, a0, a1, a2)
-        },
-    );
-    linker
-        .define(&store, "env", "dispatch", dispatch_fn)
-        .map_err(|e| anyhow::anyhow!("define dispatch: {e:?}"))?;
-    linker
-        .define(&store, "env", "blockTrace", block_trace_fn)
-        .map_err(|e| anyhow::anyhow!("define blockTrace: {e:?}"))?;
-    linker
-        .define(&store, "env", "nativeKernel", native_kernel_fn)
-        .map_err(|e| anyhow::anyhow!("define nativeKernel: {e:?}"))?;
-
-    let instance: Instance = linker
-        .instantiate(&mut store, &host.module)
-        .map_err(|e| anyhow::anyhow!("instantiate guest module: {e:?}"))?;
-
-    // Phase C2.1: prefer module-defined exported register globals (1-load inline VMContext),
-    // falling back seamlessly to imported `env.*` globals for legacy/upstream `.cwasm`.
-    let resolved_regs =
-        resolve_register_globals(store.as_context_mut(), &instance, regs, init_values)?;
-
-    attach_imports(store.as_context_mut(), &table, &host.imports)?;
-
-    let run = instance
-        .get_typed_func::<i32, ()>(&mut store, "run")
-        .map_err(|e| anyhow::anyhow!("missing export `run`: {e:?}"))?;
-    let run_at = instance
-        .get_typed_func::<i32, ()>(&mut store, "runAt")
-        .map_err(|e| anyhow::anyhow!("missing export `runAt`: {e:?}"))?;
-    let fpu_control = instance.get_global(&mut store, "fpuControl");
-
-    {
-        let data = store.data_mut();
-        data.regs = Some(resolved_regs);
-        data.fpu_control = fpu_control;
-        data.run_at = Some(run_at.clone());
-    }
-
-    Ok(ThreadExecution { store, run, run_at })
 }
 
 /// Execute main guest thread (thread 1): initialize DLLs (`gimex.dll`, `ijl10.dll`)
@@ -887,13 +1493,9 @@ pub fn run_main_thread(host: &Arc<SharedHost>, images: &[ModuleMetadata]) -> Res
     // 1. Initialize loaded DLLs in topological dependency order (`DllMain(base, DLL_PROCESS_ATTACH, 0)`).
     for (name, base, entry) in initialization_order(images) {
         println!("[boot] initializing {name} @ {entry:#010x} (base {base:#010x})...");
-        let ok = call_guest_on_store(
-            &mut exec.store,
-            exec.run_at.clone(),
-            entry,
-            &[base, 1, 0],
-        )
-        .map_err(|e| anyhow::anyhow!("DLL init {name} failed: {e:?}"))?;
+        let ok = exec
+            .call_guest(entry, &[base, 1, 0])
+            .map_err(|e| anyhow::anyhow!("DLL init {name} failed: {e:?}"))?;
         if ok == 0 {
             anyhow::bail!("DLL initialization returned FALSE for {name}");
         }
@@ -906,12 +1508,10 @@ pub fn run_main_thread(host: &Arc<SharedHost>, images: &[ModuleMetadata]) -> Res
         host.imports.bindings.len()
     );
 
-    let main_mem = exec.store.data().memory();
-    host.shared_mem
-        .sync_store_memory(exec.store.as_context_mut(), &main_mem)?;
+    exec.sync_memory()
+        .map_err(|e| anyhow::anyhow!("sync main memory: {e:?}"))?;
 
-    let entry = host.metadata.entry as i32;
-    let result = exec.run.call(&mut exec.store, entry);
+    let result = exec.run_entry(host.metadata.entry);
 
     host.release_turn(1, false);
 
@@ -920,28 +1520,23 @@ pub fn run_main_thread(host: &Arc<SharedHost>, images: &[ModuleMetadata]) -> Res
             println!("[guest] main entry returned cleanly.");
             Ok(())
         }
-        Err(err) => {
-            if let Some(exit) = err.downcast_ref::<GuestThreadExit>() {
-                println!("[guest] main thread exited cleanly with code {}", exit.0);
-                return Ok(());
-            }
-            if let Some(abort) = err.downcast_ref::<GuestAborted>() {
-                println!("[guest] stopped: {}", abort.0);
-                return Ok(());
-            }
-            let mut ctx = exec.store.as_context_mut();
-            let reg_handles = ctx.data().regs();
-            let trap_va = get_reg(&reg_handles, &mut ctx, 11) as u32;
-            let call_target = get_reg(&reg_handles, &mut ctx, 12) as u32;
-            let esp = get_reg(&reg_handles, &mut ctx, 4) as u32;
-            let last_slot = ctx.data().last_call_slot;
+        Err(ExecError::Exit(code)) => {
+            println!("[guest] main thread exited cleanly with code {code}");
+            Ok(())
+        }
+        Err(ExecError::Aborted(reason)) => {
+            println!("[guest] stopped: {reason}");
+            Ok(())
+        }
+        Err(ExecError::Other(msg)) => {
+            let (trap_va, call_target, esp, last_slot) = exec.diagnostic_state();
             let last = last_slot
                 .checked_sub(16)
                 .and_then(|i| host.imports.bindings.get(i as usize))
                 .map(|b| b.label.as_str())
                 .unwrap_or("<none>");
             Err(anyhow::anyhow!(
-                "guest execution failed: {err:?}; last={last}, trap_va={trap_va:#x}, target={call_target:#x}, esp={esp:#x}"
+                "guest execution failed: {msg}; last={last}, trap_va={trap_va:#x}, target={call_target:#x}, esp={esp:#x}"
             ))
         }
     }
@@ -951,24 +1546,13 @@ fn run_worker_thread(host: &Arc<SharedHost>, desc: ExecutionDescriptor) -> Resul
     host.acquire_turn(desc.id)
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let mut exec = create_thread_execution(host, desc.id, desc.teb, desc.stack_base)?;
-    let res = call_guest_on_store(
-        &mut exec.store,
-        exec.run_at,
-        desc.entry,
-        &[desc.parameter],
-    );
+    let res = exec.call_guest(desc.entry, &[desc.parameter]);
     host.release_turn(desc.id, false);
     match res {
         Ok(code) => Ok(code),
-        Err(err) => {
-            if let Some(exit) = err.downcast_ref::<GuestThreadExit>() {
-                Ok(exit.0)
-            } else if err.downcast_ref::<GuestAborted>().is_some() {
-                Ok(0)
-            } else {
-                Err(anyhow::anyhow!("{err:?}"))
-            }
-        }
+        Err(ExecError::Exit(code)) => Ok(code),
+        Err(ExecError::Aborted(_)) => Ok(0),
+        Err(ExecError::Other(msg)) => Err(anyhow::anyhow!("{msg}")),
     }
 }
 
@@ -1030,18 +1614,16 @@ pub fn run_resumed_main_thread(
     host.acquire_turn(1)
         .map_err(|e| anyhow::anyhow!("acquire main turn: {e:?}"))?;
     let mut exec = create_thread_execution(host, 1, main_snap.teb, main_snap.stack_base)?;
-    restore_thread_regs(&mut exec.store, &main_snap);
-    let main_mem = exec.store.data().memory();
-    host.shared_mem
-        .sync_store_memory(exec.store.as_context_mut(), &main_mem)?;
-    exec.store.data_mut().synced_committed = host.shared_mem.committed_bytes();
+    exec.restore_thread_regs(&main_snap);
+    exec.sync_memory()
+        .map_err(|e| anyhow::anyhow!("sync resumed main memory: {e:?}"))?;
 
     println!(
         "[snapshot] resuming main thread (tid=1) @ {:#010x} (esp={:#010x})...",
         main_snap.resume_va, main_snap.regs[4] as u32
     );
 
-    let result = run_resumed_loop(host, resume_map, &mut exec, main_snap.resume_va);
+    let result = exec.run_resumed_loop(resume_map, main_snap.resume_va);
     host.release_turn(1, false);
 
     match result {
@@ -1049,17 +1631,15 @@ pub fn run_resumed_main_thread(
             println!("[guest] resumed main thread returned cleanly.");
             Ok(())
         }
-        Err(err) => {
-            if let Some(exit) = err.downcast_ref::<GuestThreadExit>() {
-                println!("[guest] main thread exited cleanly with code {}", exit.0);
-                return Ok(());
-            }
-            if let Some(abort) = err.downcast_ref::<GuestAborted>() {
-                println!("[guest] stopped: {}", abort.0);
-                return Ok(());
-            }
-            Err(anyhow::anyhow!("resumed guest execution failed: {err:?}"))
+        Err(ExecError::Exit(code)) => {
+            println!("[guest] main thread exited cleanly with code {code}");
+            Ok(())
         }
+        Err(ExecError::Aborted(reason)) => {
+            println!("[guest] stopped: {reason}");
+            Ok(())
+        }
+        Err(ExecError::Other(msg)) => Err(anyhow::anyhow!("resumed guest execution failed: {msg}")),
     }
 }
 
@@ -1072,7 +1652,7 @@ fn run_resumed_worker_thread(
     host.acquire_turn(tid)
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let mut exec = create_thread_execution(host, tid, snap.teb, snap.stack_base)?;
-    restore_thread_regs(&mut exec.store, &snap);
+    exec.restore_thread_regs(&snap);
 
     // If this worker was parked in a Wait/Sleep, finish waiting before resuming guest code.
     if let Some(pw) = &snap.pending_wait {
@@ -1107,76 +1687,49 @@ fn run_resumed_worker_thread(
             host.acquire_turn(tid)
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         };
-        let mut ctx = exec.store.as_context_mut();
-        let regs = ctx.data().regs();
-        let _ = regs[0].set(&mut ctx, Val::I32(wait_val as i32));
-        let _ = regs[14].set(&mut ctx, Val::I32(snap.resume_va as i32));
         let new_esp = pw.stack.wrapping_add(4 + pw.stack_args * 4);
-        let _ = regs[4].set(&mut ctx, Val::I32(new_esp as i32));
+        exec.finish_pending_wait(wait_val, snap.resume_va, new_esp);
     }
 
-    let mem = exec.store.data().memory();
-    host.shared_mem
-        .sync_store_memory(exec.store.as_context_mut(), &mem)?;
-    exec.store.data_mut().synced_committed = host.shared_mem.committed_bytes();
+    exec.sync_memory()
+        .map_err(|e| anyhow::anyhow!("sync resumed worker memory: {e:?}"))?;
 
-    let res = run_resumed_loop(host, resume_map, &mut exec, snap.resume_va);
+    let res = exec.run_resumed_loop(resume_map, snap.resume_va);
     host.release_turn(tid, false);
     match res {
         Ok(()) => Ok(0),
-        Err(err) => {
-            if let Some(exit) = err.downcast_ref::<GuestThreadExit>() {
-                Ok(exit.0)
-            } else if err.downcast_ref::<GuestAborted>().is_some() {
-                Ok(0)
-            } else {
-                Err(anyhow::anyhow!("{err:?}"))
-            }
-        }
+        Err(ExecError::Exit(code)) => Ok(code),
+        Err(ExecError::Aborted(_)) => Ok(0),
+        Err(ExecError::Other(msg)) => Err(anyhow::anyhow!("{msg}")),
     }
 }
 
-fn restore_thread_regs(store: &mut Store<ThreadStoreData>, snap: &ThreadSnapshot) {
-    let mut ctx = store.as_context_mut();
-    let regs = ctx.data().regs();
+fn restore_thread_regs_ctx<C: GuestThreadCtx>(ctx: &mut C, snap: &ThreadSnapshot) {
     for (i, &val) in snap.regs.iter().enumerate() {
-        let _ = regs[i].set(&mut ctx, Val::I32(val));
+        ctx.set_reg(i, val);
     }
-    if let Some(g) = ctx.data().fpu_control {
-        let _ = g.set(&mut ctx, Val::I32(snap.fpu_control));
-    }
+    ctx.set_fpu_control(snap.fpu_control);
 }
 
-fn run_resumed_loop(
-    host: &Arc<SharedHost>,
+fn run_resumed_loop_ctx<C: GuestThreadCtx>(
     resume_map: &ResumeMap,
-    exec: &mut ThreadExecution,
+    ctx: &mut C,
     initial_va: u32,
-) -> wasmtime::Result<()> {
+) -> ExecResult<()> {
     let mut next_va = initial_va;
     while next_va != 0 {
         let Some((func_va, block_id)) = resume_map.lookup(next_va) else {
-            return Err(wasmtime::Error::msg(format!(
+            return Err(ExecError::Other(format!(
                 "ResumeMap missing target VA {next_va:#010x}"
             )));
         };
-        {
-            let mut ctx = exec.store.as_context_mut();
-            let regs = ctx.data().regs();
-            let _ = regs[13].set(&mut ctx, Val::I32(block_id)); // resume_next
-            let _ = regs[14].set(&mut ctx, Val::I32(0)); // actual_return
-        }
-        let mem = exec.store.data().memory();
-        host.shared_mem
-            .sync_store_memory(exec.store.as_context_mut(), &mem)
-            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
-        exec.store.data_mut().synced_committed = host.shared_mem.committed_bytes();
+        ctx.set_reg(13, block_id); // resume_next
+        ctx.set_reg(14, 0); // actual_return
+        ctx.sync_memory()?;
 
-        exec.run_at.call(&mut exec.store, func_va as i32)?;
+        ctx.run_at(func_va)?;
 
-        let mut ctx = exec.store.as_context_mut();
-        let regs = ctx.data().regs();
-        let ret = get_reg(&regs, &mut ctx, 14) as u32;
+        let ret = ctx.get_reg(14) as u32;
         if ret == u32::MAX || ret == 0 {
             break;
         }
@@ -1186,22 +1739,18 @@ fn run_resumed_loop(
 }
 
 /// Cooperative checkpoint invoked from translated guest code (`env.blockTrace`).
-fn handle_checkpoint(caller: &mut Caller<'_, ThreadStoreData>, guest_va: u32) -> wasmtime::Result<()> {
-    {
-        let data = caller.data();
-        data.host.profiler.record_checkpoint(data.thread_id, guest_va);
-    }
+fn handle_checkpoint<C: GuestThreadCtx>(ctx: &mut C, guest_va: u32) -> ExecResult<()> {
+    let host = ctx.host();
+    let tid = ctx.thread_id();
+    host.profiler.record_checkpoint(tid, guest_va);
     let now = Instant::now();
-    if now < caller.data().slice_deadline {
-        if caller.data().host.is_aborted() {
-            return caller.data().host.check_abort();
+    if now < ctx.slice_deadline() {
+        if host.is_aborted() {
+            return host.check_abort();
         }
         return Ok(());
     }
 
-    let host = Arc::clone(&caller.data().host);
-    let tid = caller.data().thread_id;
-    let mem = caller.data().memory();
     host.check_abort()?;
 
     unsafe {
@@ -1218,41 +1767,36 @@ fn handle_checkpoint(caller: &mut Caller<'_, ThreadStoreData>, guest_va: u32) ->
         host.release_turn(tid, true);
         host.acquire_turn(tid)?;
         host.check_abort()?;
-        host.shared_mem
-            .sync_store_memory(caller.as_context_mut(), &mem)
-            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        ctx.sync_memory()?;
         unsafe {
             let _ = host.core_mut().kernel.set_thread(tid);
         }
     }
 
     let slice_ms = if tid > 1 { 50 } else { SLICE_MS };
-    caller.data_mut().slice_deadline = Instant::now() + Duration::from_millis(slice_ms);
+    ctx.set_slice_deadline(Instant::now() + Duration::from_millis(slice_ms));
     Ok(())
 }
 
 /// Main Win32 / CPU-helper trampoline dispatcher (`env.dispatch`).
-fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmtime::Result<()> {
-    let host = Arc::clone(&caller.data().host);
-    let tid = caller.data().thread_id;
-    let mem = caller.data().memory();
+fn handle_dispatch<C: GuestThreadCtx>(ctx: &mut C, slot: u32) -> ExecResult<()> {
+    let host = ctx.host();
+    let tid = ctx.thread_id();
     host.check_abort()?;
 
     // Slots 1..=10: x87 FPU / RDTSC / CPUID helpers (`Process::cpu_helper`).
     if (1..=10).contains(&slot) {
-        let mut ctx = caller.as_context_mut();
-        let regs_handles = ctx.data().regs();
-        let regs = snapshot_regs_i32(&regs_handles, &mut ctx);
+        let regs = ctx.snapshot_regs_i32();
         let result = unsafe {
             let now_ms = host.monotonic_ms_locked();
             let core = host.core_mut();
             let _ = core.kernel.set_thread(tid);
             core.process
                 .cpu_helper(slot, regs, now_ms)
-                .map_err(|e| wasmtime::Error::msg(format!("cpu_helper({slot}): {e}")))?
+                .map_err(|e| ExecError::Other(format!("cpu_helper({slot}): {e}")))?
         };
         for (i, &val) in result.iter().enumerate() {
-            let _ = regs_handles[i].set(&mut ctx, Val::I32(val));
+            ctx.set_reg(i, val);
         }
         return Ok(());
     }
@@ -1261,51 +1805,43 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
         .checked_sub(16)
         .and_then(|i| host.imports.bindings.get(i as usize));
     let Some(binding) = binding_opt else {
-        let mut ctx = caller.as_context_mut();
-        let reg_handles = ctx.data().regs();
-        let target = get_reg(&reg_handles, &mut ctx, 12) as u32;
-        let trap = get_reg(&reg_handles, &mut ctx, 11) as u32;
-        let eax = get_reg(&reg_handles, &mut ctx, 0) as u32;
-        let esp = get_reg(&reg_handles, &mut ctx, 4) as u32;
-        return Err(wasmtime::Error::msg(format!(
+        let target = ctx.get_reg(12) as u32;
+        let trap = ctx.get_reg(11) as u32;
+        let eax = ctx.get_reg(0) as u32;
+        let esp = ctx.get_reg(4) as u32;
+        return Err(ExecError::Other(format!(
             "Unknown guest call slot={slot} target={target:#x} at {trap:#x} (eax={eax:#x}, esp={esp:#x})"
         )));
     };
 
     let Some(api) = binding.api else {
-        let mut ctx = caller.as_context_mut();
-        let reg_handles = ctx.data().regs();
-        let esp = get_reg(&reg_handles, &mut ctx, 4) as u32;
+        let esp = ctx.get_reg(4) as u32;
         let mut words = Vec::with_capacity(5);
         for i in 0..5u32 {
             if let Ok(w) = host.shared_mem.read_u32(esp.wrapping_add(i * 4)) {
                 words.push(format!("{w:#x}"));
             }
         }
-        return Err(wasmtime::Error::msg(format!(
+        return Err(ExecError::Other(format!(
             "Unimplemented import: {}; return/stack={}",
             binding.label,
             words.join(",")
         )));
     };
 
-    caller.data_mut().last_call_slot = slot;
+    ctx.set_last_call_slot(slot);
 
     // Pump due WinMM media timers before media-flagged APIs (`PeekMessageA`, `GetMessageA`, `mmio*`).
     if api.media {
-        pump_media_timers(caller, &host, tid)?;
+        pump_media_timers(ctx, &host, tid)?;
     }
 
     // Read guest stack frame: `[esp] = return_addr`, `[esp+4 + i*4] = arg[i]`.
-    let stack = {
-        let mut ctx = caller.as_context_mut();
-        let reg_handles = ctx.data().regs();
-        get_reg(&reg_handles, &mut ctx, 4) as u32
-    };
+    let stack = ctx.get_reg(4) as u32;
     let return_addr = host
         .shared_mem
         .read_u32(stack)
-        .map_err(|e| wasmtime::Error::msg(format!("read return addr @ {stack:#x}: {e}")))?;
+        .map_err(|e| ExecError::Other(format!("read return addr @ {stack:#x}: {e}")))?;
 
     let mut args_buf = [0u32; 16];
     let mut arg_len = api.arity as usize;
@@ -1313,7 +1849,7 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
         args_buf[i] = host
             .shared_mem
             .read_u32(stack.wrapping_add(4 + (i as u32) * 4))
-            .map_err(|e| wasmtime::Error::msg(format!("read arg[{i}] @ {stack:#x}: {e}")))?;
+            .map_err(|e| ExecError::Other(format!("read arg[{i}] @ {stack:#x}: {e}")))?;
     }
     if api.variadic {
         args_buf[arg_len] = stack.wrapping_add(4 + api.arity * 4);
@@ -1398,12 +1934,10 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
             _ => None,
         };
         if let Some(val) = fast_val {
-            let mut ctx = caller.as_context_mut();
-            let regs = ctx.data().regs();
-            let _ = regs[0].set(&mut ctx, Val::I32(val as i32));
-            let _ = regs[14].set(&mut ctx, Val::I32(return_addr as i32));
+            ctx.set_reg(0, val as i32);
+            ctx.set_reg(14, return_addr as i32);
             let new_esp = stack.wrapping_add(4 + api.stack_args * 4);
-            let _ = regs[4].set(&mut ctx, Val::I32(new_esp as i32));
+            ctx.set_reg(4, new_esp as i32);
             host.calls_count.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -1587,12 +2121,10 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
             _ => None,
         };
         if let Some(val) = fast_val {
-            let mut ctx = caller.as_context_mut();
-            let regs = ctx.data().regs();
-            let _ = regs[0].set(&mut ctx, Val::I32(val as i32));
-            let _ = regs[14].set(&mut ctx, Val::I32(return_addr as i32));
+            ctx.set_reg(0, val as i32);
+            ctx.set_reg(14, return_addr as i32);
             let new_esp = stack.wrapping_add(4 + api.stack_args * 4);
-            let _ = regs[4].set(&mut ctx, Val::I32(new_esp as i32));
+            ctx.set_reg(4, new_esp as i32);
             host.calls_count.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -1602,12 +2134,12 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
         let core = host.core_mut();
         core.kernel
             .set_thread(tid)
-            .map_err(|e| wasmtime::Error::msg(format!("set_thread({tid}): {e}")))?;
+            .map_err(|e| ExecError::Other(format!("set_thread({tid}): {e}")))?;
     }
 
     // 1. Exception APIs (`RaiseException`, `RtlUnwind`).
     if api.exception {
-        return dispatch_exception(caller, &host, tid, api.id, args);
+        return dispatch_exception(ctx, &host, tid, api.id, args);
     }
 
     // 2. Scheduled blocking/yielding APIs (`Sleep`, `WaitFor*`, `EnterCriticalSection`, `ExitThread`).
@@ -1616,22 +2148,25 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
         if api.name == "Sleep" && !args.is_empty() {
             host.profiler.record_sleep(args[0]);
         }
-        let (value, wait_ns) = dispatch_scheduled(caller, &host, tid, api.id, args, binding, stack, return_addr)?;
+        let (value, wait_ns) =
+            dispatch_scheduled(ctx, &host, tid, api.id, args, binding, stack, return_addr)?;
         if let Some(t) = prof_t0 {
             let total_ns = t.elapsed().as_nanos() as u64;
-            host.profiler.record_api(tid, &binding.label, total_ns.saturating_sub(wait_ns), wait_ns);
+            host.profiler
+                .record_api(tid, &binding.label, total_ns.saturating_sub(wait_ns), wait_ns);
         }
-        return finish_call(caller, &host, tid, &mem, binding, stack, return_addr, value);
+        return finish_call(ctx, &host, tid, binding, stack, return_addr, value);
     }
 
     // 3. Re-entrant callback APIs (`CreateWindowExA`, `DispatchMessageA`, `SendMessageA`, `_initterm`, `Enum*`, ...).
     if api.callback {
         let prof_t0 = host.profiler.is_enabled().then(Instant::now);
-        let value = dispatch_callback(caller, &host, tid, api.id, args, binding, return_addr)?;
+        let value = dispatch_callback(ctx, &host, tid, api.id, args, binding, return_addr)?;
         if let Some(t) = prof_t0 {
-            host.profiler.record_api(tid, &binding.label, t.elapsed().as_nanos() as u64, 0);
+            host.profiler
+                .record_api(tid, &binding.label, t.elapsed().as_nanos() as u64, 0);
         }
-        return finish_call(caller, &host, tid, &mem, binding, stack, return_addr, value);
+        return finish_call(ctx, &host, tid, binding, stack, return_addr, value);
     }
 
     // 4. Ordinary synchronous Win32 / DirectDraw / Direct3D / DirectSound / File / Registry call.
@@ -1653,13 +2188,13 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
                 let wall = wall_time_ms(kind);
                 core.kernel
                     .set_wall_time(wall)
-                    .map_err(|e| wasmtime::Error::msg(format!("{}: set_wall_time: {e}", binding.label)))?;
+                    .map_err(|e| ExecError::Other(format!("{}: set_wall_time: {e}", binding.label)))?;
             }
             if api.clock {
                 let now = host.monotonic_ms_locked();
                 core.kernel
                     .set_monotonic_time(now)
-                    .map_err(|e| wasmtime::Error::msg(format!("{}: set_monotonic_time: {e}", binding.label)))?;
+                    .map_err(|e| ExecError::Other(format!("{}: set_monotonic_time: {e}", binding.label)))?;
             }
             let out = core
                 .kernel
@@ -1763,20 +2298,19 @@ fn handle_dispatch(caller: &mut Caller<'_, ThreadStoreData>, slot: u32) -> wasmt
         host.profiler.record_api(tid, &binding.label, t.elapsed().as_nanos() as u64, 0);
     }
 
-    finish_call(caller, &host, tid, &mem, binding, stack, return_addr, value)
+    finish_call(ctx, &host, tid, binding, stack, return_addr, value)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_call(
-    caller: &mut Caller<'_, ThreadStoreData>,
+fn finish_call<C: GuestThreadCtx>(
+    ctx: &mut C,
     host: &Arc<SharedHost>,
     tid: u32,
-    mem: &Memory,
     binding: &Binding,
     stack: u32,
     return_addr: u32,
     value: u32,
-) -> wasmtime::Result<()> {
+) -> ExecResult<()> {
     let api = binding.api.unwrap();
 
     unsafe {
@@ -1882,22 +2416,17 @@ fn finish_call(
         }
     }
 
-    // Sync Wasmtime `Store` memory view only if linear memory actually grew (`VirtualAlloc`/`HeapAlloc`).
+    // Sync guest memory metadata only if linear memory actually grew (`VirtualAlloc`/`HeapAlloc`).
     let committed = host.shared_mem.committed_bytes();
-    if caller.data().synced_committed != committed {
-        host.shared_mem
-            .sync_store_memory(caller.as_context_mut(), mem)
-            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
-        caller.data_mut().synced_committed = committed;
+    if ctx.synced_committed() != committed {
+        ctx.sync_memory()?;
     }
 
     // Publish EAX, actual_return, and adjusted ESP (matching `web/runtime/dispatch.js:finish`).
-    let mut ctx = caller.as_context_mut();
-    let regs = ctx.data().regs();
-    let _ = regs[0].set(&mut ctx, Val::I32(value as i32)); // eax
-    let _ = regs[14].set(&mut ctx, Val::I32(return_addr as i32)); // actual_return
+    ctx.set_reg(0, value as i32); // eax
+    ctx.set_reg(14, return_addr as i32); // actual_return
     let new_esp = stack.wrapping_add(4 + api.stack_args * 4);
-    let _ = regs[4].set(&mut ctx, Val::I32(new_esp as i32)); // esp
+    ctx.set_reg(4, new_esp as i32); // esp
 
     // Warm-start snapshot capture:
     // (A) Manual hotkey (`Select + L2`): capture immediately regardless of screen.
@@ -1957,19 +2486,12 @@ fn finish_call(
                 let is_refresh = host.snapshot_saved.load(Ordering::Acquire);
                 let modal_vt = active_modal_vtable(&host.shared_mem);
                 host.snap_osd_state.store(SNAP_OSD_SAVING, Ordering::Release);
-                let main_regs = snapshot_regs_i32(&regs, &mut ctx);
-                let fpu_val = ctx
-                    .data()
-                    .fpu_control
-                    .and_then(|g| match g.get(&mut ctx) {
-                        Val::I32(v) => Some(v),
-                        _ => None,
-                    })
-                    .unwrap_or(0x027f);
+                let main_regs = ctx.snapshot_regs_i32();
+                let fpu_val = ctx.get_fpu_control().unwrap_or(0x027f);
                 let main_snap = ThreadSnapshot {
                     thread_id: 1,
-                    teb: ctx.data().teb,
-                    stack_base: ctx.data().stack_base,
+                    teb: ctx.teb(),
+                    stack_base: ctx.stack_base(),
                     regs: main_regs,
                     fpu_control: fpu_val,
                     resume_va: return_addr,
@@ -2061,8 +2583,9 @@ fn finish_call(
     Ok(())
 }
 
-fn dispatch_scheduled(
-    caller: &mut Caller<'_, ThreadStoreData>,
+#[allow(clippy::too_many_arguments)]
+fn dispatch_scheduled<C: GuestThreadCtx>(
+    ctx: &mut C,
     host: &Arc<SharedHost>,
     tid: u32,
     api_id: u32,
@@ -2070,7 +2593,7 @@ fn dispatch_scheduled(
     binding: &Binding,
     stack: u32,
     return_addr: u32,
-) -> wasmtime::Result<(u32, u64)> {
+) -> ExecResult<(u32, u64)> {
     let outcome = unsafe {
         let now_ms = host.monotonic_ms_locked();
         let core = host.core_mut();
@@ -2081,25 +2604,16 @@ fn dispatch_scheduled(
 
     match outcome {
         ScheduleOutcome::Return { value } => Ok((value, 0)),
-        ScheduleOutcome::Exit { code } => Err(wasmtime::Error::new(GuestThreadExit(code))),
+        ScheduleOutcome::Exit { code } => Err(ExecError::Exit(code)),
         ScheduleOutcome::Wait { token, deadline_ms } => {
             // Record parked thread snapshot for warm-start capture while sleeping.
             if tid > 1 && host.snapshot_cfg.is_some() {
-                let mut ctx = caller.as_context_mut();
-                let regs_handles = ctx.data().regs();
-                let regs = snapshot_regs_i32(&regs_handles, &mut ctx);
-                let fpu_val = ctx
-                    .data()
-                    .fpu_control
-                    .and_then(|g| match g.get(&mut ctx) {
-                        Val::I32(v) => Some(v),
-                        _ => None,
-                    })
-                    .unwrap_or(0x027f);
+                let regs = ctx.snapshot_regs_i32();
+                let fpu_val = ctx.get_fpu_control().unwrap_or(0x027f);
                 let snap = ThreadSnapshot {
                     thread_id: tid,
-                    teb: ctx.data().teb,
-                    stack_base: ctx.data().stack_base,
+                    teb: ctx.teb(),
+                    stack_base: ctx.stack_base(),
                     regs,
                     fpu_control: fpu_val,
                     resume_va: return_addr,
@@ -2162,24 +2676,21 @@ fn dispatch_scheduled(
                     return Err(abort_err);
                 }
 
-                let mem = caller.data().memory();
-                host.shared_mem
-                    .sync_store_memory(caller.as_context_mut(), &mem)
-                    .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+                ctx.sync_memory()?;
             }
         }
     }
 }
 
-fn dispatch_callback(
-    caller: &mut Caller<'_, ThreadStoreData>,
+fn dispatch_callback<C: GuestThreadCtx>(
+    ctx: &mut C,
     host: &Arc<SharedHost>,
     tid: u32,
     api_id: u32,
     args: &[u32],
     binding: &Binding,
     return_addr: u32,
-) -> wasmtime::Result<u32> {
+) -> ExecResult<u32> {
     let mut outcome = unsafe {
         let core = host.core_mut();
         core.kernel
@@ -2194,7 +2705,7 @@ fn dispatch_callback(
                 address,
                 args: cb_args,
                 token,
-            } => match call_guest_on_caller(caller, address, &cb_args) {
+            } => match call_guest_inner(ctx, address, &cb_args) {
                 Ok(cb_result) => {
                     outcome = unsafe {
                         let core = host.core_mut();
@@ -2217,39 +2728,26 @@ fn dispatch_callback(
     }
 }
 
-fn dispatch_exception(
-    caller: &mut Caller<'_, ThreadStoreData>,
+fn dispatch_exception<C: GuestThreadCtx>(
+    ctx: &mut C,
     host: &Arc<SharedHost>,
     tid: u32,
     api_id: u32,
     args: &[u32],
-) -> wasmtime::Result<()> {
-    let regs_u32 = {
-        let mut ctx = caller.as_context_mut();
-        let reg_handles = ctx.data().regs();
-        snapshot_regs_u32(&reg_handles, &mut ctx)
-    };
+) -> ExecResult<()> {
+    let regs_u32 = ctx.snapshot_regs_u32();
     let mut action = unsafe {
         let core = host.core_mut();
         core.kernel
             .begin_exception(&mut core.process, api_id, args, &regs_u32)
-            .map_err(|e| wasmtime::Error::msg(format!("begin_exception: {e}")))?
+            .map_err(|e| ExecError::Other(format!("begin_exception: {e}")))?
     };
-
-    let run_at = caller
-        .data()
-        .run_at
-        .clone()
-        .expect("runAt initialized before guest execution");
-    let mem = caller.data().memory();
 
     loop {
         match action {
             ExceptionAction::Complete { registers } => {
-                let mut ctx = caller.as_context_mut();
-                let reg_handles = ctx.data().regs();
                 for (i, &val) in registers.iter().enumerate() {
-                    let _ = reg_handles[i].set(&mut ctx, Val::I32(val as i32));
+                    ctx.set_reg(i, val as i32);
                 }
                 return Ok(());
             }
@@ -2258,30 +2756,20 @@ fn dispatch_exception(
                 address,
                 registers,
             } => {
-                {
-                    let mut ctx = caller.as_context_mut();
-                    let reg_handles = ctx.data().regs();
-                    for (i, &val) in registers.iter().enumerate() {
-                        let _ = reg_handles[i].set(&mut ctx, Val::I32(val as i32));
-                    }
+                for (i, &val) in registers.iter().enumerate() {
+                    ctx.set_reg(i, val as i32);
                 }
-                host.shared_mem
-                    .sync_store_memory(caller.as_context_mut(), &mem)
-                    .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+                ctx.sync_memory()?;
 
-                match run_at.call(&mut *caller, address as i32) {
+                match ctx.run_at(address) {
                     Ok(()) => {
-                        let next_regs = {
-                            let mut ctx = caller.as_context_mut();
-                            let reg_handles = ctx.data().regs();
-                            snapshot_regs_u32(&reg_handles, &mut ctx)
-                        };
+                        let next_regs = ctx.snapshot_regs_u32();
                         action = unsafe {
                             let core = host.core_mut();
                             let _ = core.kernel.set_thread(tid);
                             core.kernel
                                 .resume_exception(&mut core.process, token, &next_regs)
-                                .map_err(|e| wasmtime::Error::msg(format!("resume_exception: {e}")))?
+                                .map_err(|e| ExecError::Other(format!("resume_exception: {e}")))?
                         };
                     }
                     Err(err) => {
@@ -2298,11 +2786,11 @@ fn dispatch_exception(
     }
 }
 
-fn pump_media_timers(
-    caller: &mut Caller<'_, ThreadStoreData>,
+fn pump_media_timers<C: GuestThreadCtx>(
+    ctx: &mut C,
     host: &Arc<SharedHost>,
     tid: u32,
-) -> wasmtime::Result<()> {
+) -> ExecResult<()> {
     let now_ms = unsafe { host.monotonic_ms_locked() };
     loop {
         let cb_opt = unsafe {
@@ -2310,86 +2798,51 @@ fn pump_media_timers(
             let _ = core.kernel.set_thread(tid);
             core.kernel
                 .next_media_timer(now_ms)
-                .map_err(|e| wasmtime::Error::msg(format!("next_media_timer: {e}")))?
+                .map_err(|e| ExecError::Other(format!("next_media_timer: {e}")))?
         };
         let Some(cb) = cb_opt else {
             return Ok(());
         };
-        let _ = call_guest_on_caller(caller, cb.address, &cb.args)?;
+        let _ = call_guest_inner(ctx, cb.address, &cb.args)?;
     }
 }
 
-/// Re-entrantly invoke a guest stdcall function (`WndProc`, `Enum*`, WinMM timer)
-/// inside an active `Caller`, saving/restoring all 16 registers and `fpuControl`.
-fn call_guest_on_caller(
-    caller: &mut Caller<'_, ThreadStoreData>,
+/// Re-entrantly invoke a guest stdcall function (`WndProc`, `Enum*`, WinMM timer, `DllMain`)
+/// saving and restoring all 16 registers and `fpuControl`.
+fn call_guest_inner<C: GuestThreadCtx>(
+    ctx: &mut C,
     address: u32,
     args: &[u32],
-) -> wasmtime::Result<u32> {
-    let run_at = caller
-        .data()
-        .run_at
-        .clone()
-        .expect("runAt initialized before callback");
-    call_guest_inner(caller.as_context_mut(), run_at, address, args)
-}
+) -> ExecResult<u32> {
+    let host = ctx.host();
 
-fn call_guest_on_store(
-    store: &mut Store<ThreadStoreData>,
-    run_at: TypedFunc<i32, ()>,
-    address: u32,
-    args: &[u32],
-) -> wasmtime::Result<u32> {
-    call_guest_inner(store.as_context_mut(), run_at, address, args)
-}
-
-fn call_guest_inner(
-    mut ctx: StoreContextMut<'_, ThreadStoreData>,
-    run_at: TypedFunc<i32, ()>,
-    address: u32,
-    args: &[u32],
-) -> wasmtime::Result<u32> {
-    let host = Arc::clone(&ctx.data().host);
-    let mem = ctx.data().memory();
-    let reg_handles = ctx.data().regs();
-    let fpu_ctrl_handle = ctx.data().fpu_control;
-
-    let saved = snapshot_regs_i32(&reg_handles, &mut ctx);
-    let saved_fpu = fpu_ctrl_handle.map(|g| g.get(&mut ctx));
+    let saved = ctx.snapshot_regs_i32();
+    let saved_fpu = ctx.get_fpu_control();
     let original_stack = saved[4] as u32;
     let new_stack = original_stack.wrapping_sub((args.len() as u32 + 1) * 4);
 
     host.shared_mem
         .write_u32(new_stack, 0)
-        .map_err(|e| wasmtime::Error::msg(format!("callback push ret @ {new_stack:#x}: {e}")))?;
+        .map_err(|e| ExecError::Other(format!("callback push ret @ {new_stack:#x}: {e}")))?;
     for (i, &arg) in args.iter().enumerate() {
         host.shared_mem
             .write_u32(new_stack.wrapping_add((i as u32 + 1) * 4), arg)
-            .map_err(|e| wasmtime::Error::msg(format!("callback push arg[{i}]: {e}")))?;
+            .map_err(|e| ExecError::Other(format!("callback push arg[{i}]: {e}")))?;
     }
 
-    let _ = reg_handles[4].set(&mut ctx, Val::I32(new_stack as i32)); // esp
-    let _ = reg_handles[13].set(&mut ctx, Val::I32(0)); // resume_next
-    let _ = reg_handles[14].set(&mut ctx, Val::I32(0)); // actual_return
+    ctx.set_reg(4, new_stack as i32); // esp
+    ctx.set_reg(13, 0); // resume_next
+    ctx.set_reg(14, 0); // actual_return
+    ctx.sync_memory()?;
 
-    host.shared_mem
-        .sync_store_memory(ctx.as_context_mut(), &mem)
-        .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
-
-    let call_res = run_at.call(&mut ctx, address as i32);
+    let call_res = ctx.run_at(address);
 
     let result = match call_res {
         Ok(()) => {
-            let eax = match reg_handles[0].get(&mut ctx) {
-                Val::I32(v) => v as u32,
-                _ => 0,
-            };
-            let post_esp = match reg_handles[4].get(&mut ctx) {
-                Val::I32(v) => v as u32,
-                _ => 0,
-            };
+            let eax = ctx.get_reg(0) as u32;
+            let post_esp = ctx.get_reg(4) as u32;
             if post_esp != original_stack {
-                Err(wasmtime::Error::msg(format!(
+                Err(ExecError::Other(format!(
                     "Guest callback {address:#x} returned with unbalanced stack (got {post_esp:#x}, expected {original_stack:#x})"
                 )))
             } else {
@@ -2401,10 +2854,10 @@ fn call_guest_inner(
 
     // Always restore saved register frame and FPU control word.
     for (i, &val) in saved.iter().enumerate() {
-        let _ = reg_handles[i].set(&mut ctx, Val::I32(val));
+        ctx.set_reg(i, val);
     }
-    if let (Some(g), Some(val)) = (fpu_ctrl_handle, saved_fpu) {
-        let _ = g.set(&mut ctx, val);
+    if let Some(val) = saved_fpu {
+        ctx.set_fpu_control(val);
     }
 
     result
@@ -2415,13 +2868,13 @@ fn format_api_error(
     args: &[u32],
     return_addr: u32,
     error: sims_runtime::Error,
-) -> wasmtime::Error {
+) -> ExecError {
     let args_str = args
         .iter()
         .map(|v| format!("{v:#x}"))
         .collect::<Vec<_>>()
         .join(",");
-    wasmtime::Error::msg(format!(
+    ExecError::Other(format!(
         "{}: {error}; args={args_str} (caller {return_addr:#x})",
         binding.label
     ))

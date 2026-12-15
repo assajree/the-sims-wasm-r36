@@ -2,5 +2,6 @@ sims/gamedata/
 sims/saves/
 *.wasm
 *.cwasm
+*.so
 *.aarch64
 sims_guest.json

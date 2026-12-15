@@ -6,6 +6,8 @@ Entries are written in plain, player-friendly English for use in release notes.
 ## [Unreleased]
 
 ### Added
+- Dual-backend sharded `wasm2c` native guest loader (`sims_guest.{x86_64,aarch64}.so` via `dlopen`) alongside Wasmtime `.cwasm`, with `SIMS_BACKEND="auto"` selection in `sims.sh` and `--no-c-overrides` diagnostic flag.
+- Host-side editable C override layer (`overrides/overrides.txt`, `overrides/include/sims_guest_api.h`, `overrides/src/sample_override.c` for `0x005b8dba` `StringHash`) and incremental 256-shard builder (`scripts/build_wasm2c_so.sh`).
 - Manual warm-start snapshot hotkey (`Select + L2`) with minimalist `SAVING...` top-left OSD and automatic input lock during capture.
 
 ### Improved

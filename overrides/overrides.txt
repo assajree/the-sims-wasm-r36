@@ -1,0 +1,12 @@
+# The Sims 1: Complete Collection (v1.9.1.0) — Editable C Override Registry
+# Format: <GUEST_VA_HEX> = <c_override_function_name>
+#
+# Notes:
+# - Adding/removing a VA hook here requires regenerating/recompiling only the
+#   affected shard(s) of `sims_guest.{x86_64,aarch64}.so` via `scripts/build_wasm2c_so.sh`.
+# - Editing the C implementation of an ALREADY-REGISTERED override in `overrides/src/*.c`
+#   ONLY requires rebuilding `sims-r36h` (host-side linkage — users never need to rebuild `.so`).
+# - At runtime, `--no-c-overrides` disables all entries so `.so` runs original translated code.
+
+# Milestone 1 sample override: cdecl `uint32_t StringHash(const char* s)`
+0x005b8dba = sims_override_string_hash

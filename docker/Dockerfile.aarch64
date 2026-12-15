@@ -4,14 +4,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc-aarch64-linux-gnu \
         libc6-dev-arm64-cross \
         binutils-aarch64-linux-gnu \
+        clang \
         lld \
+        python3 \
+        curl \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# Install WABT 1.0.42 (supports `wasm2c --num-outputs=256` and links OpenSSL 3 on Debian 12).
+ARG WABT_VERSION=1.0.42
+RUN curl -fsSL "https://github.com/WebAssembly/wabt/releases/download/${WABT_VERSION}/wabt-${WABT_VERSION}-linux-x64.tar.gz" \
+        -o /tmp/wabt.tar.gz \
+    && mkdir -p /usr/local/wabt \
+    && tar -xzf /tmp/wabt.tar.gz --strip-components=1 -C /usr/local/wabt \
+    && rm -f /tmp/wabt.tar.gz \
+    && for bin in wasm2c wasm-objdump wasm-validate wat2wasm wasm2wat; do \
+        ln -sf "/usr/local/wabt/bin/${bin}" "/usr/local/bin/${bin}"; \
+    done
 
 # Cross GCC looks for aarch64-linux-gnu-ld.lld / /usr/aarch64-linux-gnu/bin/ld.lld when passed -fuse-ld=lld.
 RUN ln -sf /usr/bin/ld.lld /usr/bin/aarch64-linux-gnu-ld.lld \
     && ln -sf /usr/bin/ld.lld /usr/aarch64-linux-gnu/bin/ld.lld
 
+ENV WABT_ROOT=/usr/local/wabt
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"

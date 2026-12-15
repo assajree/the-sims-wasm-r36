@@ -6,9 +6,10 @@
 //! the kernel returns `0` without mutating any guest state so Wasm falls back safely.
 
 use crate::scheduler::ThreadStoreData;
+use crate::smooth_pan::SmoothPanState;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use symphonia::core::codecs::audio::{
     well_known::CODEC_ID_MP3, AudioCodecParameters, AudioDecoder,
@@ -19,6 +20,10 @@ use wasmtime::{AsContextMut, Caller, Global, Memory, Val};
 pub(crate) trait KernelStore {
     fn k_regs(&self) -> [Global; 16];
     fn k_memory(&self) -> Memory;
+    #[inline(always)]
+    fn k_smooth_pan(&self) -> Option<Arc<SmoothPanState>> {
+        None
+    }
 }
 
 impl KernelStore for ThreadStoreData {
@@ -29,6 +34,50 @@ impl KernelStore for ThreadStoreData {
     #[inline(always)]
     fn k_memory(&self) -> Memory {
         self.memory()
+    }
+    #[inline(always)]
+    fn k_smooth_pan(&self) -> Option<Arc<SmoothPanState>> {
+        Some(self.smooth_pan())
+    }
+}
+
+/// Backend-agnostic guest state interface for native kernels (`op = 1..=45`).
+/// Implemented for both Wasmtime `Caller<T>` and direct 0-FFI `wasm2c` thread contexts.
+pub(crate) trait KernelHost {
+    fn k_get_reg(&mut self, idx: usize) -> u32;
+    fn k_set_reg(&mut self, idx: usize, val: u32);
+    fn k_mem(&mut self) -> &[u8];
+    fn k_mem_mut(&mut self) -> &mut [u8];
+    #[inline(always)]
+    fn k_smooth_pan(&self) -> Option<Arc<SmoothPanState>> {
+        None
+    }
+}
+
+impl<T: KernelStore> KernelHost for Caller<'_, T> {
+    #[inline(always)]
+    fn k_get_reg(&mut self, idx: usize) -> u32 {
+        let g = self.data().k_regs()[idx];
+        g.get(self.as_context_mut()).unwrap_i32() as u32
+    }
+    #[inline(always)]
+    fn k_set_reg(&mut self, idx: usize, val: u32) {
+        let g = self.data().k_regs()[idx];
+        let _ = g.set(self.as_context_mut(), Val::I32(val as i32));
+    }
+    #[inline(always)]
+    fn k_mem(&mut self) -> &[u8] {
+        let mem = self.data().k_memory();
+        mem.data(self.as_context_mut())
+    }
+    #[inline(always)]
+    fn k_mem_mut(&mut self) -> &mut [u8] {
+        let mem = self.data().k_memory();
+        mem.data_mut(self.as_context_mut())
+    }
+    #[inline(always)]
+    fn k_smooth_pan(&self) -> Option<Arc<SmoothPanState>> {
+        self.data().k_smooth_pan()
     }
 }
 
@@ -499,13 +548,13 @@ const BLEND: u32 = 0x6e5e5c;
 const DATA_BYTES: u32 = BLEND + 32768 - ALPHA;
 
 #[inline(always)]
-fn get_reg<T>(regs: &[Global; 16], caller: &mut Caller<'_, T>, idx: usize) -> u32 {
-    regs[idx].get(caller.as_context_mut()).unwrap_i32() as u32
+fn get_reg<H: KernelHost>(caller: &mut H, idx: usize) -> u32 {
+    caller.k_get_reg(idx)
 }
 
 #[inline(always)]
-fn set_reg<T>(regs: &[Global; 16], caller: &mut Caller<'_, T>, idx: usize, val: u32) {
-    let _ = regs[idx].set(caller.as_context_mut(), Val::I32(val as i32));
+fn set_reg<H: KernelHost>(caller: &mut H, idx: usize, val: u32) {
+    caller.k_set_reg(idx, val);
 }
 
 #[inline(always)]
@@ -566,8 +615,8 @@ unsafe fn blend_channels(blend_ptr: *const u8, a: u32, b: u32, t1: u32) -> (u32,
 }
 
 /// Dispatch `env.nativeKernel(op, budget, arg1, arg2) -> consumed_ticks (0 = fallback)`.
-pub fn handle_native_kernel(
-    caller: &mut Caller<'_, ThreadStoreData>,
+pub(crate) fn handle_native_kernel<H: KernelHost>(
+    caller: &mut H,
     op: i32,
     budget: i32,
     _arg1: i32,
@@ -587,8 +636,8 @@ pub fn handle_native_kernel(
 }
 
 #[inline(always)]
-fn dispatch_native_kernel(
-    caller: &mut Caller<'_, ThreadStoreData>,
+fn dispatch_native_kernel<H: KernelHost>(
+    caller: &mut H,
     op: i32,
     budget_u: u32,
 ) -> i32 {
@@ -643,13 +692,12 @@ fn dispatch_native_kernel(
 }
 
 /// `op = 1`: `0x499c44` (`0x499b54` all-blended 32-pixel RGB565 span).
-fn compositor_565_full(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
-    let regs = caller.data().regs();
-    let edi = get_reg(&regs, caller, EDI);
+fn compositor_565_full<H: KernelHost>(caller: &mut H, budget: u32) -> i32 {
+    let edi = get_reg(caller, EDI);
     if edi != 31 {
         return 0;
     }
-    let edx = get_reg(&regs, caller, EDX);
+    let edx = get_reg(caller, EDX);
     if edx >= 64 || (edx & 1) != 0 {
         return 0;
     }
@@ -657,16 +705,15 @@ fn compositor_565_full(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) ->
     if count == 0 || count > budget {
         return 0;
     }
-    let ebp = get_reg(&regs, caller, EBP);
-    let esp = get_reg(&regs, caller, ESP);
+    let ebp = get_reg(caller, EBP);
+    let esp = get_reg(caller, ESP);
     if ebp < 24 || esp < 4 {
         return 0;
     }
     let frame = ebp - 24;
     let pushed = esp - 4;
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(ALPHA, DATA_BYTES, mem_len)
@@ -732,21 +779,20 @@ fn compositor_565_full(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) ->
         write_u32_le(base, frame, last_t1);
         write_u32_le(base, dst_slot, dst);
 
-        set_reg(&regs, caller, EAX, dst.wrapping_sub(2));
-        set_reg(&regs, caller, ECX, last_b);
-        set_reg(&regs, caller, EBX, last_t2);
-        set_reg(&regs, caller, ESI, last_res);
-        set_reg(&regs, caller, EDX, 64);
-        set_reg(&regs, caller, FLAGS, ZF | PF);
+        set_reg(caller, EAX, dst.wrapping_sub(2));
+        set_reg(caller, ECX, last_b);
+        set_reg(caller, EBX, last_t2);
+        set_reg(caller, ESI, last_res);
+        set_reg(caller, EDX, 64);
+        set_reg(caller, FLAGS, ZF | PF);
     }
 
     count as i32
 }
 
 /// `op = 2`: `0x49892f` (`0x498830` all-blended 32-pixel span, 8-bit alpha).
-fn compositor_alpha_full(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
-    let regs = caller.data().regs();
-    let esi = get_reg(&regs, caller, ESI);
+fn compositor_alpha_full<H: KernelHost>(caller: &mut H, budget: u32) -> i32 {
+    let esi = get_reg(caller, ESI);
     if esi >= 64 || (esi & 1) != 0 {
         return 0;
     }
@@ -754,14 +800,13 @@ fn compositor_alpha_full(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) 
     if count == 0 || count > budget {
         return 0;
     }
-    let ebp = get_reg(&regs, caller, EBP);
+    let ebp = get_reg(caller, EBP);
     if ebp < 12 {
         return 0;
     }
     let frame = ebp - 12;
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(ALPHA, DATA_BYTES, mem_len)
@@ -814,22 +859,21 @@ fn compositor_alpha_full(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) 
         write_u32_le(base, frame, last_t1);
         write_u32_le(base, src_slot, src);
 
-        set_reg(&regs, caller, EAX, dst_off);
-        set_reg(&regs, caller, ECX, src.wrapping_sub(2));
-        set_reg(&regs, caller, EDX, last_b);
-        set_reg(&regs, caller, EBX, last_t2);
-        set_reg(&regs, caller, EDI, last_res);
-        set_reg(&regs, caller, ESI, 64);
-        set_reg(&regs, caller, FLAGS, ZF | PF);
+        set_reg(caller, EAX, dst_off);
+        set_reg(caller, ECX, src.wrapping_sub(2));
+        set_reg(caller, EDX, last_b);
+        set_reg(caller, EBX, last_t2);
+        set_reg(caller, EDI, last_res);
+        set_reg(caller, ESI, 64);
+        set_reg(caller, FLAGS, ZF | PF);
     }
 
     count as i32
 }
 
 /// `op = 3`: `0x4989ff` (`0x498830` masked 32-pixel span, bit-skipping via `trailing_zeros`).
-fn compositor_alpha_masked(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
-    let regs = caller.data().regs();
-    let esi = get_reg(&regs, caller, ESI);
+fn compositor_alpha_masked<H: KernelHost>(caller: &mut H, budget: u32) -> i32 {
+    let esi = get_reg(caller, ESI);
     if esi >= 64 || (esi & 1) != 0 {
         return 0;
     }
@@ -838,14 +882,13 @@ fn compositor_alpha_masked(caller: &mut Caller<'_, ThreadStoreData>, budget: u32
     if ticks == 0 || ticks > budget {
         return 0;
     }
-    let ebp = get_reg(&regs, caller, EBP);
+    let ebp = get_reg(caller, EBP);
     if ebp < 40 {
         return 0;
     }
     let frame = ebp - 40;
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(ALPHA, DATA_BYTES, mem_len)
@@ -921,10 +964,10 @@ fn compositor_alpha_masked(caller: &mut Caller<'_, ThreadStoreData>, budget: u32
                 m &= m - 1;
             }
             write_u32_le(base, frame, last_t1);
-            set_reg(&regs, caller, ECX, last_src);
-            set_reg(&regs, caller, EDX, last_b);
-            set_reg(&regs, caller, EBX, last_t2);
-            set_reg(&regs, caller, EDI, last_res);
+            set_reg(caller, ECX, last_src);
+            set_reg(caller, EDX, last_b);
+            set_reg(caller, EBX, last_t2);
+            set_reg(caller, EDI, last_res);
         }
 
         let high_bit_set = (mask & 0x8000_0000) != 0;
@@ -933,29 +976,27 @@ fn compositor_alpha_masked(caller: &mut Caller<'_, ThreadStoreData>, budget: u32
         write_u32_le(base, src_slot, src_start.wrapping_add(bytes));
         write_u32_le(base, bit_slot, 0);
 
-        set_reg(&regs, caller, EAX, last_eax);
-        set_reg(&regs, caller, ESI, 64);
-        set_reg(&regs, caller, FLAGS, ZF | PF);
-        set_reg(&regs, caller, TRAP_VA, last_trap);
+        set_reg(caller, EAX, last_eax);
+        set_reg(caller, ESI, 64);
+        set_reg(caller, FLAGS, ZF | PF);
+        set_reg(caller, TRAP_VA, last_trap);
     }
 
     ticks as i32
 }
 
 /// `op = 4`: `0x5b8dc7` (`0x5b8dba` signed-byte string hash — ~12% CPU in Neighborhood).
-fn string_hash(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
-    let regs = caller.data().regs();
+fn string_hash<H: KernelHost>(caller: &mut H, budget: u32) -> i32 {
     let max_len = budget.min(4096);
     if max_len < 2 {
         return 0;
     }
 
-    let mut ptr = get_reg(&regs, caller, EDX);
-    let mut hash = get_reg(&regs, caller, EAX);
-    let mut ch = get_reg(&regs, caller, ECX);
+    let mut ptr = get_reg(caller, EDX);
+    let mut hash = get_reg(caller, EAX);
+    let mut ch = get_reg(caller, ECX);
 
-    let mem = caller.data().memory();
-    let data = mem.data(caller.as_context_mut());
+    let data = caller.k_mem();
     let mem_len = data.len();
 
     // Clamp max_len to safe readable memory (need ptr + count + 1 <= mem_len).
@@ -1001,11 +1042,11 @@ fn string_hash(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
         flags |= PF;
     }
 
-    set_reg(&regs, caller, EAX, hash);
-    set_reg(&regs, caller, ECX, ch);
-    set_reg(&regs, caller, EDX, ptr);
-    set_reg(&regs, caller, ESI, shifted);
-    set_reg(&regs, caller, FLAGS, flags);
+    set_reg(caller, EAX, hash);
+    set_reg(caller, ECX, ch);
+    set_reg(caller, EDX, ptr);
+    set_reg(caller, ESI, shifted);
+    set_reg(caller, FLAGS, flags);
 
     count as i32
 }
@@ -1013,13 +1054,11 @@ fn string_hash(caller: &mut Caller<'_, ThreadStoreData>, budget: u32) -> i32 {
 /// `op = 5`: `0x00469792` (`thiscall(ecx, [esp+4])`, `ret 4`).
 /// Scans 20-byte rect entries `[l, t, r, b, prio]` from `[ecx+0xc]..[ecx+0x10]`
 /// and returns the first intersecting index `(p - begin) / 20`, or `-1`.
-fn rect_scan_index(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ecx = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn rect_scan_index<H: KernelHost>(caller: &mut H) -> i32 {
+    let ecx = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data(caller.as_context_mut());
+    let data = caller.k_mem();
     let mem_len = data.len();
 
     if !within(esp, 8, mem_len) || !within(ecx, 20, mem_len) {
@@ -1035,9 +1074,9 @@ fn rect_scan_index(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         )
     };
     if begin == end {
-        set_reg(&regs, caller, EAX, u32::MAX);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(8));
+        set_reg(caller, EAX, u32::MAX);
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(8));
         return 1;
     }
     if end < begin || (end - begin) % 20 != 0 || !within(begin, end - begin, mem_len) || !within(rect_ptr, 16, mem_len) {
@@ -1072,9 +1111,9 @@ fn rect_scan_index(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         found
     };
 
-    set_reg(&regs, caller, EAX, result);
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(8));
+    set_reg(caller, EAX, result);
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(8));
     1
 }
 
@@ -1082,13 +1121,11 @@ fn rect_scan_index(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
 /// Top in-lot hotspot (~12-16% guest CPU): scans two 20-byte dirty/sprite rect
 /// vectors (`[ecx+4]` and optional `[ecx+8]`), returning the first entry with
 /// `prio == 0x7fffffff` or the last intersecting entry pointer (`0` if none).
-fn rect_scan_last_or_max(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ecx = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn rect_scan_last_or_max<H: KernelHost>(caller: &mut H) -> i32 {
+    let ecx = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data(caller.as_context_mut());
+    let data = caller.k_mem();
     let mem_len = data.len();
 
     if !within(esp, 8, mem_len) || !within(ecx, 12, mem_len) {
@@ -1167,9 +1204,9 @@ fn rect_scan_last_or_max(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         last
     };
 
-    set_reg(&regs, caller, EAX, result);
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(8));
+    set_reg(caller, EAX, result);
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(8));
     1
 }
 
@@ -1203,14 +1240,12 @@ fn plane_bounds(
 ///   [esp+0x10] = alpha_pitch, [esp+0x14] = width, [esp+0x18] = height, [esp+0x1c] = alpha_bias.
 /// Eliminates ~25% of in-lot / camera-pan guest CPU (`0x498ab6`, `0x4988c6`, `0x4989dc`, etc.)
 /// using ARM64 NEON 16-pixel transparent-skip & opaque 32-byte memcpy fast-paths.
-fn compositor_alpha_whole(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let dst_base = get_reg(&regs, caller, ECX);
-    let src_base = get_reg(&regs, caller, EDX);
-    let esp = get_reg(&regs, caller, ESP);
+fn compositor_alpha_whole<H: KernelHost>(caller: &mut H) -> i32 {
+    let dst_base = get_reg(caller, ECX);
+    let src_base = get_reg(caller, EDX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(esp, 0x20, mem_len) || !within(BLEND, 32768, mem_len) {
@@ -1232,8 +1267,8 @@ fn compositor_alpha_whole(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     };
 
     if height == 0 {
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(0x20));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(0x20));
         return 1;
     }
     if width_i <= 0 {
@@ -1349,8 +1384,8 @@ fn compositor_alpha_whole(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         }
     }
 
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(0x20));
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(0x20));
     1
 }
 
@@ -1377,14 +1412,12 @@ unsafe fn fill_u16_span(mut dst: *mut u8, mut count: usize, color: u16) {
 /// `op = 8`: `0x6064b8 -> 0x6068ff` inside `0x00606395` (RLE8 8-bit palettized -> 16-bit RGB565 blitter).
 /// Replaces the 4 scalar pixel loops (`0x606501`, `0x60666f`, `0x6066a6`, `0x606784`, `0x6067e7`, `0x6068cd`)
 /// with span-clipped native Rust + 64-bit run fills and stack-cached L1 RGB565 palette.
-fn rle8_blit_rgb565(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
-    let ebx = get_reg(&regs, caller, EBX);
-    let edi = get_reg(&regs, caller, EDI);
+fn rle8_blit_rgb565<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebp = get_reg(caller, EBP);
+    let ebx = get_reg(caller, EBX);
+    let edi = get_reg(caller, EDI);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if ebp < 0x28 || !within(ebp - 0x28, 0x28, mem_len) || !within(edi, 0x24, mem_len) {
@@ -1659,16 +1692,14 @@ fn rle8_blit_rgb565(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
 /// `op = 9`: `0x60aad3 -> 0x60ab6c` inside `0x0060a98a` (1bpp Bitmap Font Glyph -> RGB565 blitter).
 /// Eliminates per-pixel calls to `0x6094eb` (`GetGlyphPixel`), `0x609342` (`GetGlyphBitmapPtr`),
 /// and `0x609589` (`IsDBCS`) — previously ~9% of in-lot guest CPU.
-fn bitmap_font_glyph_blit(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+fn bitmap_font_glyph_blit<H: KernelHost>(caller: &mut H) -> i32 {
     const G_LANGUAGE: u32 = 0x6ff420;
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
-    let ebx = get_reg(&regs, caller, EBX);
-    let esi = get_reg(&regs, caller, ESI);
-    let edi = get_reg(&regs, caller, EDI);
+    let ebp = get_reg(caller, EBP);
+    let ebx = get_reg(caller, EBX);
+    let esi = get_reg(caller, ESI);
+    let edi = get_reg(caller, EDI);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if ebp < 0x2c
@@ -1857,13 +1888,11 @@ static MP3_POOL: OnceLock<Mutex<Mp3DecoderPool>> = OnceLock::new();
 /// `op = 10`: Whole-function replacement for `0x0062f56b` (`CMpegLayer3::DecodeFrame(out_pcm_buf)`).
 /// Offloads the entire guest `LBMPEG` software MP3 decoder (`0x62cxxx..0x631xxx`, ~30% of panning CPU)
 /// to native Rust `symphonia` (`MpaDecoder`) while preserving per-instance MP3 bit reservoir state.
-fn mp3_decode_frame(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let this_ptr = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn mp3_decode_frame<H: KernelHost>(caller: &mut H) -> i32 {
+    let this_ptr = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(esp, 8, mem_len) || !within(this_ptr, 0x4a60, mem_len) {
@@ -1969,28 +1998,26 @@ fn mp3_decode_frame(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     }
 
     MP3_OK.fetch_add(1, Ordering::Relaxed);
-    set_reg(&regs, caller, EAX, 0);
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(8));
+    set_reg(caller, EAX, 0);
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(8));
     1
 }
 
 /// `op = 11`: `0x5f7cc6 -> 0x5f7d20` inside `0x005f7b85` (`cHitMp3DecoderDataSource::Read`).
 /// De-interleaves `edi` `i16` PCM samples across `eax` channels from `[esi+0x1244]` into
 /// `out_ch_ptrs[0..eax]` in native Rust (eliminating `0x5f7cff` 2.65%).
-fn mp3_deinterleave_pcm(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let esi = get_reg(&regs, caller, ESI);
-    let channels = get_reg(&regs, caller, EAX) as i32;
-    let count = get_reg(&regs, caller, EDI) as i32;
-    let ebp = get_reg(&regs, caller, EBP);
+fn mp3_deinterleave_pcm<H: KernelHost>(caller: &mut H) -> i32 {
+    let esi = get_reg(caller, ESI);
+    let channels = get_reg(caller, EAX) as i32;
+    let count = get_reg(caller, EDI) as i32;
+    let ebp = get_reg(caller, EBP);
 
     if !matches!(channels, 1 | 2) || count <= 0 || ebp < 0x10 {
         return 0;
     }
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(ebp - 0x10, 0x1c, mem_len) || !within(esi, 0x4a58, mem_len) {
@@ -2102,26 +2129,24 @@ fn mp3_deinterleave_pcm(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         }
     }
 
-    set_reg(&regs, caller, EBX, 0);
+    set_reg(caller, EBX, 0);
     1
 }
 
 /// `op = 12`: Whole-function replacement for `0x0049db98` (172 bytes, `__fastcall`, `ret 0x14`).
 /// Isometric floor-tile textured span blitter (`0x49dbe0` loop): steps two 8.8 fixed-point DDA
 /// iterators and copies 8 bytes of RGB565 color + 8 bytes of Z-buffer per step.
-fn iso_floor_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+fn iso_floor_span<H: KernelHost>(caller: &mut H) -> i32 {
     const G_COLOR_PITCH: u32 = 0x6f0bbc;
     const G_COLOR_BASE: u32 = 0x6f0bcc;
     const G_Z_BASE: u32 = 0x6f0bd0;
     const G_Z_PITCH: u32 = 0x6f0bd4;
 
-    let regs = caller.data().regs();
-    let x = get_reg(&regs, caller, ECX) as i32;
-    let y = get_reg(&regs, caller, EDX) as i32;
-    let esp = get_reg(&regs, caller, ESP);
+    let x = get_reg(caller, ECX) as i32;
+    let y = get_reg(caller, EDX) as i32;
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(esp, 0x18, mem_len) || !within(G_COLOR_PITCH, 0x20, mem_len) {
@@ -2141,8 +2166,8 @@ fn iso_floor_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     };
 
     if count <= 0 {
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(0x18));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(0x18));
         return 1;
     }
 
@@ -2239,8 +2264,8 @@ fn iso_floor_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         write_u32_le(base, dda_v_ptr, v_cur as u32);
     }
 
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(0x18));
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(0x18));
     1
 }
 
@@ -2248,13 +2273,11 @@ fn iso_floor_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
 /// `hashtable_iterator::operator++()`: advances linked-list node `[ecx]`, or re-hashes the
 /// current node's key string (`[node+8]`) and scans `[table+4]..[table+8]` for the next
 /// non-null bucket. Eliminates ~15.2% of panning Guest CPU (`0x58757c`/`0x58759d`/`0x5875bb`/`0x4096c2`/`0x5b8dba`).
-fn hash_iter_next(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let iter = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn hash_iter_next<H: KernelHost>(caller: &mut H) -> i32 {
+    let iter = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(esp, 4, mem_len) || !within(iter, 8, mem_len) {
@@ -2270,9 +2293,9 @@ fn hash_iter_next(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     let next = unsafe { read_u32_le(base, node) };
     if next != 0 {
         unsafe { write_u32_le(base, iter, next) };
-        set_reg(&regs, caller, EAX, iter);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+        set_reg(caller, EAX, iter);
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(4));
         return 1;
     }
 
@@ -2333,22 +2356,20 @@ fn hash_iter_next(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         write_u32_le(base, iter, found);
     }
 
-    set_reg(&regs, caller, EAX, iter);
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+    set_reg(caller, EAX, iter);
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(4));
     1
 }
 
 /// `op = 14`: Whole-function replacement for `0x0049da72` (294 bytes, `__thiscall`, `ret 8`).
 /// Draws isometric wall vertical color + Z-buffer columns (both clipped and unclipped paths),
 /// eliminating `0x49da9e` + `0x49db12` (`~3.31%` of house-panning Guest CPU).
-fn iso_wall_cols(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let this_ptr = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn iso_wall_cols<H: KernelHost>(caller: &mut H) -> i32 {
+    let this_ptr = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(esp, 12, mem_len)
@@ -2366,8 +2387,8 @@ fn iso_wall_cols(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     let guard = unsafe { read_u32_le(base, this_ptr.wrapping_add(0x37c)) };
     if guard != 0 {
         ISO_WALL_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(12));
         return 1;
     }
 
@@ -2383,8 +2404,8 @@ fn iso_wall_cols(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     let cur_end = unsafe { read_u32_le(base, list_ptr.wrapping_add(0x10)) };
     if cur_start == cur_end {
         ISO_WALL_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(12));
         return 1;
     }
     if cur_end < cur_start
@@ -2508,27 +2529,25 @@ fn iso_wall_cols(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     }
 
     ISO_WALL_OK.fetch_add(1, Ordering::Relaxed);
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(12));
     1
 }
 
 /// `op = 15`: Mid-function block-jump kernel `0x49ef5f -> 0x49efb3` inside `0x0049ee29`.
 /// Performs masked Z-tested 8->16bpp isometric floor/wall span drawing, eliminating `0x49ef5f` (`~1.97%`).
-fn iso_masked_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
-    let edx_i = get_reg(&regs, caller, EDX) as i32;
-    let ebx_i = get_reg(&regs, caller, EBX) as i32;
-    let edi = get_reg(&regs, caller, EDI);
+fn iso_masked_span<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebp = get_reg(caller, EBP);
+    let edx_i = get_reg(caller, EDX) as i32;
+    let ebx_i = get_reg(caller, EBX) as i32;
+    let edi = get_reg(caller, EDI);
 
     if edx_i < 0 || ebx_i <= edx_i {
         ISO_MASKED_FB.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if ebp < 0x48
@@ -2629,8 +2648,8 @@ fn iso_masked_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     }
 
     ISO_MASKED_OK.fetch_add(1, Ordering::Relaxed);
-    set_reg(&regs, caller, EDX, end_x);
-    set_reg(&regs, caller, EDI, edi.wrapping_add(span.wrapping_mul(2)));
+    set_reg(caller, EDX, end_x);
+    set_reg(caller, EDI, edi.wrapping_add(span.wrapping_mul(2)));
     1
 }
 
@@ -2670,14 +2689,12 @@ unsafe fn cache_gc_should_evict(
 /// Fast-scans the hashtable iterator `[ebp-8]` skipping entries that fail `0x5a38fd`'s
 /// three null/zero guards (`[node+0x2c] != 0 && byte[node+0x30] != 0 && [node+0x34] != 0`),
 /// eliminating `0x5a0457` + `0x5a38fd` (`~24.25%` of Guest CPU).
-fn cache_gc_sweep(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
-    let deadline = get_reg(&regs, caller, ESI);
-    let smooth_pan = caller.data().smooth_pan();
+fn cache_gc_sweep<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebp = get_reg(caller, EBP);
+    let deadline = get_reg(caller, ESI);
+    let smooth_pan = caller.k_smooth_pan();
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if ebp < 8 || !within(ebp - 8, 8, mem_len) || !within(0x6d1a4c, 4, mem_len) {
@@ -2686,10 +2703,12 @@ fn cache_gc_sweep(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
 
     // Dynamic Pan LOD: defer background LRU cache GC sweep while actively panning under
     // frame-time pressure (`> 50 ms`); sweeps resume immediately once panning stops.
-    if smooth_pan.is_pan_lod_active() {
-        unsafe { write_u32_le(data.as_mut_ptr(), ebp - 8, 0) };
-        smooth_pan.record_lod_gc_deferred();
-        return 1;
+    if let Some(sp) = smooth_pan.as_ref() {
+        if sp.is_pan_lod_active() {
+            unsafe { write_u32_le(data.as_mut_ptr(), ebp - 8, 0) };
+            sp.record_lod_gc_deferred();
+            return 1;
+        }
     }
 
     let base = data.as_mut_ptr();
@@ -2818,12 +2837,10 @@ fn cache_gc_sweep(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
 /// `op = 17`: Whole-function replacement for `0x004bbf78` (761 bytes, `cdecl`, `ret`).
 /// Single-pass Z-tested 8->16bpp isometric sprite span blitter, eliminating
 /// `0x4bbfcc` + `0x4bc03a` + `0x4bc1d9` + `0x4bc241` (`~9.27%` of Guest CPU).
-fn iso_sprite_z_blit(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let esp = get_reg(&regs, caller, ESP);
+fn iso_sprite_z_blit<H: KernelHost>(caller: &mut H) -> i32 {
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(esp, 0x24, mem_len) {
@@ -2848,8 +2865,8 @@ fn iso_sprite_z_blit(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
 
     if count_i <= 0 {
         SPR_ZBLIT_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(4));
         return 1;
     }
     if count_i > 160 {
@@ -2911,24 +2928,22 @@ fn iso_sprite_z_blit(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     }
 
     SPR_ZBLIT_OK.fetch_add(1, Ordering::Relaxed);
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(4));
     1
 }
 
 /// `op = 18`: Mid-function block-jump kernel `0x5f8ff7 -> 0x5f904e` inside `0x005f8eaa`.
 /// Interleaves decoded MP3 PCM channels (`[esi+0x1060]` / `[esi+0x1064]`) into output
 /// buffer `ebx`, eliminating `0x5f8ff7` (`~3.60%` of Guest CPU).
-fn mp3_reinterleave(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let esi = get_reg(&regs, caller, ESI);
-    let ebp = get_reg(&regs, caller, EBP);
-    let ebx = get_reg(&regs, caller, EBX);
-    let ecx = get_reg(&regs, caller, ECX);
-    let eax = get_reg(&regs, caller, EAX);
+fn mp3_reinterleave<H: KernelHost>(caller: &mut H) -> i32 {
+    let esi = get_reg(caller, ESI);
+    let ebp = get_reg(caller, EBP);
+    let ebx = get_reg(caller, EBX);
+    let ecx = get_reg(caller, ECX);
+    let eax = get_reg(caller, EAX);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(esi, 0x1080, mem_len) || !within(ebp.wrapping_add(0x0c), 4, mem_len) {
@@ -2994,8 +3009,8 @@ fn mp3_reinterleave(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         let new_left = ecx.wrapping_add(src_bytes);
         write_u32_le(base, esi.wrapping_add(0x1060), new_left);
         write_u32_le(base, esi.wrapping_add(0x1058), written.wrapping_add(n));
-        set_reg(&regs, caller, ECX, new_left);
-        set_reg(&regs, caller, EBX, ebx.wrapping_add(dst_bytes));
+        set_reg(caller, ECX, new_left);
+        set_reg(caller, EBX, ebx.wrapping_add(dst_bytes));
     }
 
     MP3_REINT_OK.fetch_add(1, Ordering::Relaxed);
@@ -3088,21 +3103,19 @@ unsafe fn pacode_mat3x3_inner(
 /// `op = 19`: Mid-function block-jump kernel `0x665540 -> 0x6655a9` inside `0x00665290` / `0x006652d8` (`PACODE`).
 /// Transforms `esi` 3D vertices by 3x3 matrix `edx` + translation `ecx` in native f64->f32 math,
 /// eliminating `0x665540` (`~4.66%` of Guest CPU).
-fn pacode_mat3x3(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ebx = get_reg(&regs, caller, EBX);
-    let eax = get_reg(&regs, caller, EAX);
-    let edx = get_reg(&regs, caller, EDX);
-    let ecx = get_reg(&regs, caller, ECX);
-    let esi = get_reg(&regs, caller, ESI);
+fn pacode_mat3x3<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebx = get_reg(caller, EBX);
+    let eax = get_reg(caller, EAX);
+    let edx = get_reg(caller, EDX);
+    let ecx = get_reg(caller, ECX);
+    let esi = get_reg(caller, ESI);
 
     if esi == 0 {
         PACODE_MAT_FB.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(0x6d200c, 8, mem_len) {
@@ -3126,10 +3139,10 @@ fn pacode_mat3x3(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     let new_ebx = ebx.wrapping_add(esi.wrapping_mul(src_stride as u32));
     let last_edi = eax.wrapping_add((esi - 1).wrapping_mul(dst_stride as u32));
     let new_eax = eax.wrapping_add(esi.wrapping_mul(dst_stride as u32));
-    set_reg(&regs, caller, EBX, new_ebx);
-    set_reg(&regs, caller, EDI, last_edi);
-    set_reg(&regs, caller, EAX, new_eax);
-    set_reg(&regs, caller, ESI, 0);
+    set_reg(caller, EBX, new_ebx);
+    set_reg(caller, EDI, last_edi);
+    set_reg(caller, EAX, new_eax);
+    set_reg(caller, ESI, 0);
 
     PACODE_MAT_OK.fetch_add(1, Ordering::Relaxed);
     1
@@ -3226,12 +3239,11 @@ unsafe fn iso_z_mask_span_inner(
 }
 
 /// `op = 20`: Mid-function block-jump kernel `0x4c4bbf -> 0x4c4bf6` inside `0x4c4aee`.
-fn iso_z_mask_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
-    let edx = get_reg(&regs, caller, EDX);
-    let ebx = get_reg(&regs, caller, EBX);
-    let ecx = get_reg(&regs, caller, ECX);
+fn iso_z_mask_span<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebp = get_reg(caller, EBP);
+    let edx = get_reg(caller, EDX);
+    let ebx = get_reg(caller, EBX);
+    let ecx = get_reg(caller, ECX);
 
     let x = edx as i32;
     let x_end = ebx as i32;
@@ -3241,8 +3253,7 @@ fn iso_z_mask_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     }
     let count = x_end.wrapping_sub(x) as u32;
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if ebp < 0x10 || !within(ebp - 0x10, 0x48, mem_len) {
         ZMASK_FB.fetch_add(1, Ordering::Relaxed);
@@ -3283,8 +3294,8 @@ fn iso_z_mask_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         return 0;
     }
 
-    set_reg(&regs, caller, EDX, ebx);
-    set_reg(&regs, caller, ECX, dst_z_base.wrapping_add(count * 2));
+    set_reg(caller, EDX, ebx);
+    set_reg(caller, ECX, dst_z_base.wrapping_add(count * 2));
     ZMASK_OK.fetch_add(1, Ordering::Relaxed);
     1
 }
@@ -3447,25 +3458,25 @@ unsafe fn iso_shadow_span_inner(
 /// `op = 21`: Mid-function block-jump kernel `0x4b14c7 -> 0x4b1555` inside `0x4b12d3`.
 /// Hooked at the pre-loop setup block (once per row, right after `width <= 0` guard) so
 /// `EDI` = `shadow_base`, `EBX` = `dst_c_base`, `[ebp-0x04]` = `dst_z_base`, `[ebp+0x08]` = `start_x`.
-fn iso_shadow_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
-    let ebx = get_reg(&regs, caller, EBX);
-    let edi = get_reg(&regs, caller, EDI);
-    let smooth_pan = caller.data().smooth_pan();
+fn iso_shadow_span<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebp = get_reg(caller, EBP);
+    let ebx = get_reg(caller, EBX);
+    let edi = get_reg(caller, EDI);
+    let smooth_pan = caller.k_smooth_pan();
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     // Dynamic Pan LOD: skip transient ground shadow darkening spans strictly during >50 ms
     // Lot pan spikes (does not touch walls/floors/objects or Z-buffer); `HouseViewer` triggers
     // a clean full redraw immediately on pan stop so shadows return 100% cleanly.
-    if smooth_pan.is_pan_lod_active() && ebp >= 0x24 && within(ebp - 0x1c, 4, mem_len) {
-        let color_stride_px = unsafe { read_u32_le(data.as_ptr(), ebp - 0x1c) };
-        set_reg(&regs, caller, EAX, color_stride_px);
-        smooth_pan.record_lod_shadow_skipped();
-        return 1;
+    if let Some(sp) = smooth_pan.as_ref() {
+        if sp.is_pan_lod_active() && ebp >= 0x24 && within(ebp - 0x1c, 4, mem_len) {
+            let color_stride_px = unsafe { read_u32_le(data.as_ptr(), ebp - 0x1c) };
+            set_reg(caller, EAX, color_stride_px);
+            sp.record_lod_shadow_skipped();
+            return 1;
+        }
     }
     if ebp < 0x24
         || !within(ebp - 0x24, 0x40, mem_len)
@@ -3524,7 +3535,7 @@ fn iso_shadow_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     }
 
     // `0x4b155e` uses EAX = [ebp-0x1c] (color_stride_px).
-    set_reg(&regs, caller, EAX, color_stride_px);
+    set_reg(caller, EAX, color_stride_px);
     SHADOW_OK.fetch_add(1, Ordering::Relaxed);
     1
 }
@@ -3621,17 +3632,15 @@ unsafe fn ea_xa_step_mono_inner(
 
 /// `op = 22`: Mid-function block-jump kernel `0x5fbf78 -> 0x5fbf8e` inside `0x5fbf2e`.
 /// Decodes mono EA XA ADPCM pairs in native Rust; yields back to `0x5fbf78` only on refill (`0x5fc3af`).
-fn ea_xa_decode_mono(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
-    let mut ebx = get_reg(&regs, caller, EBX);
-    let mut edi = get_reg(&regs, caller, EDI);
+fn ea_xa_decode_mono<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebp = get_reg(caller, EBP);
+    let mut ebx = get_reg(caller, EBX);
+    let mut edi = get_reg(caller, EDI);
     if edi == 0 || edi > 65536 {
         return 0;
     }
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if ebp < 4 || !within(ebp - 4, 16, mem_len) {
         return 0;
@@ -3656,8 +3665,8 @@ fn ea_xa_decode_mono(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
             // Hit refill boundary (pos >= 0xf00) or guard; commit progress and yield 1 step to Wasm.
             if done_any {
                 unsafe { write_u32_le(base, ebp + 8, out_ptr) };
-                set_reg(&regs, caller, EBX, ebx);
-                set_reg(&regs, caller, EDI, edi);
+                set_reg(caller, EBX, ebx);
+                set_reg(caller, EDI, edi);
                 EAXA_OK.fetch_add(1, Ordering::Relaxed);
             }
             EAXA_REFILL.fetch_add(1, Ordering::Relaxed);
@@ -3674,21 +3683,19 @@ fn ea_xa_decode_mono(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     }
 
     unsafe { write_u32_le(base, ebp + 8, out_ptr) };
-    set_reg(&regs, caller, EBX, ebx);
-    set_reg(&regs, caller, EDI, 0);
+    set_reg(caller, EBX, ebx);
+    set_reg(caller, EDI, 0);
     EAXA_OK.fetch_add(1, Ordering::Relaxed);
     1
 }
 
 /// `op = 23`: Whole-function native kernel for `0x5fc013` (single mono EA XA 2-sample decode).
 /// Falls back cleanly to Wasm when buffer refill (`0x5fc3af`) is required.
-fn ea_xa_step_mono_whole(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let this = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn ea_xa_step_mono_whole<H: KernelHost>(caller: &mut H) -> i32 {
+    let this = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if !within(esp, 12, mem_len) {
         return 0;
@@ -3718,10 +3725,10 @@ fn ea_xa_step_mono_whole(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         write_u16_le(base, out0, u32::from(s0));
         write_u16_le(base, out1, u32::from(s1));
     }
-    let eax = get_reg(&regs, caller, EAX);
-    set_reg(&regs, caller, EAX, (eax & 0xffff_ff00) | 1);
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+    let eax = get_reg(caller, EAX);
+    set_reg(caller, EAX, (eax & 0xffff_ff00) | 1);
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(12));
     EAXA_OK.fetch_add(1, Ordering::Relaxed);
     1
 }
@@ -3858,14 +3865,12 @@ unsafe fn vertex_aabb_inner(
 }
 
 /// `op = 24`: Whole-function native kernel for `0x5c74c0` (3D vertex AABB expansion).
-fn vertex_aabb(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let aabb_ptr = get_reg(&regs, caller, ECX);
-    let verts_ptr = get_reg(&regs, caller, EDX);
-    let esp = get_reg(&regs, caller, ESP);
+fn vertex_aabb<H: KernelHost>(caller: &mut H) -> i32 {
+    let aabb_ptr = get_reg(caller, ECX);
+    let verts_ptr = get_reg(caller, EDX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if !within(esp, 12, mem_len) {
         AABB_FB.fetch_add(1, Ordering::Relaxed);
@@ -3880,10 +3885,10 @@ fn vertex_aabb(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         return 0;
     };
 
-    let eax = get_reg(&regs, caller, EAX);
-    set_reg(&regs, caller, EAX, (eax & 0xffff_ff00) | (changed as u32));
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+    let eax = get_reg(caller, EAX);
+    set_reg(caller, EAX, (eax & 0xffff_ff00) | (changed as u32));
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(12));
     AABB_OK.fetch_add(1, Ordering::Relaxed);
     1
 }
@@ -3987,15 +3992,13 @@ unsafe fn iso_uv_span_inner(
 }
 
 /// `op = 25`: Mid-function block-jump kernel `0x49d957 -> 0x49d9e7` inside `0x49d914`.
-fn iso_uv_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
-    let ebx = get_reg(&regs, caller, EBX);
-    let esi = get_reg(&regs, caller, ESI);
-    let edi = get_reg(&regs, caller, EDI);
+fn iso_uv_span<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebp = get_reg(caller, EBP);
+    let ebx = get_reg(caller, EBX);
+    let esi = get_reg(caller, ESI);
+    let edi = get_reg(caller, EDI);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if !within(ebp, 0x24, mem_len) || !within(ebx, 0x14, mem_len) {
         UVSPAN_FB.fetch_add(1, Ordering::Relaxed);
@@ -4020,12 +4023,12 @@ fn iso_uv_span(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
         )
     } {
         Ok(()) => {
-            set_reg(&regs, caller, ESI, end);
+            set_reg(caller, ESI, end);
             UVSPAN_OK.fetch_add(1, Ordering::Relaxed);
             1
         }
         Err(cur_esi) => {
-            set_reg(&regs, caller, ESI, cur_esi);
+            set_reg(caller, ESI, cur_esi);
             UVSPAN_FB.fetch_add(1, Ordering::Relaxed);
             0
         }
@@ -4096,13 +4099,11 @@ unsafe fn entry32_vec_find_inner(
 
 /// `op = 26`: Mid-function block-jump kernel `0x5c10f4 -> 0x5c110a` inside `0x5c10b4`.
 /// Eliminates `0x4317d5` (8.94%) + `0x5c10f4` (8.88%) + `0x5c163f` (8.40%) + `0x636310` (0.65%).
-fn entry32_vec_find(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
-    let ebx = get_reg(&regs, caller, EBX);
+fn entry32_vec_find<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebp = get_reg(caller, EBP);
+    let ebx = get_reg(caller, EBX);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if ebp < 0x14 || !within(ebp - 0x14, 0x08, mem_len) {
         ENTRY32_FB.fetch_add(1, Ordering::Relaxed);
@@ -4114,7 +4115,7 @@ fn entry32_vec_find(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
 
     match unsafe { entry32_vec_find_inner(base, mem_len, ebx, end, needle) } {
         Some(found) => {
-            set_reg(&regs, caller, EBX, found);
+            set_reg(caller, EBX, found);
             ENTRY32_OK.fetch_add(1, Ordering::Relaxed);
             1
         }
@@ -4271,12 +4272,10 @@ unsafe fn trie_string_match_inner(
 
 /// `op = 27`: Mid-function block-jump kernel `0x472947 -> 0x472aa3` inside `0x4728e9`.
 /// Eliminates `0x472c1a` (4.30%) + `0x472bb6` (2.90%) + `0x472997`/`0x4728e9`/`0x472a89`/`0x4729c2` (7.35%).
-fn trie_string_match(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
+fn trie_string_match<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebp = get_reg(caller, EBP);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if ebp < 0x1c || !within(ebp - 0x1c, 0x28, mem_len) || !within(0x6e5460, 8, mem_len) {
         TRIE_FB.fetch_add(1, Ordering::Relaxed);
@@ -4599,12 +4598,10 @@ unsafe fn iso_sprite_z_blit_whole_inner(
 }
 
 /// `op = 28` (`0x4bbca9`, unclipped, `cdecl`) and `op = 29` (`0x4bc7f7`, clipped, `cdecl`).
-fn iso_sprite_z_blit_whole(caller: &mut Caller<'_, ThreadStoreData>, clipped: bool) -> i32 {
-    let regs = caller.data().regs();
-    let esp = get_reg(&regs, caller, ESP);
+fn iso_sprite_z_blit_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     let args_bytes = if clipped { 32 } else { 28 };
     if !within(esp, args_bytes, mem_len) {
@@ -4675,8 +4672,8 @@ fn iso_sprite_z_blit_whole(caller: &mut Caller<'_, ThreadStoreData>, clipped: bo
         )
     } {
         SPR_ZWHOLE_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(4));
         1
     } else {
         SPR_ZWHOLE_FB.fetch_add(1, Ordering::Relaxed);
@@ -4738,20 +4735,18 @@ fn pass0_draw_skip_check(data: &[u8], ebp: u32) -> Option<u32> {
 /// Skips the redundant Pass 0 traversal (`bitmask = 0x8`: no color, no Z, color/Z ptrs NULL)
 /// after pre-loop dirty-rect clipping (`0x4ad126`), cache flush (`0x4ad69b`), and lock (`0x4b038a`)
 /// have already completed, jumping straight to post-loop unlock (`0x4ad59c`).
-fn pass0_draw_skip(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+fn pass0_draw_skip<H: KernelHost>(caller: &mut H) -> i32 {
     if !PASS0_SKIP_ENABLED.load(Ordering::Relaxed) {
         PASS0_SKIP_PASS.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
-    let regs = caller.data().regs();
-    let ebp = get_reg(&regs, caller, EBP);
-    let mem = caller.data().memory();
+    let ebp = get_reg(caller, EBP);
     let saved_esi = {
-        let data = mem.data(caller.as_context_mut());
+        let data = caller.k_mem();
         pass0_draw_skip_check(data, ebp)
     };
     if let Some(esi_val) = saved_esi {
-        set_reg(&regs, caller, ESI, esi_val);
+        set_reg(caller, ESI, esi_val);
         PASS0_SKIP_OK.fetch_add(1, Ordering::Relaxed);
         1
     } else {
@@ -4765,19 +4760,19 @@ fn pass0_draw_skip(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
 /// and, when `SIMS_PAN_MODE=smooth`, drives continuous 4-px-aligned direct-delta scrolling
 /// via `HouseViewer::SetScrollPos` (`0x4a83dc`) without hijacking the mouse cursor or
 /// triggering `StopScrolling`/`InvalidateAll` thrashing.
-fn house_viewer_smooth_pan(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
+fn house_viewer_smooth_pan<H: KernelHost>(caller: &mut H) -> i32 {
     use crate::smooth_pan::{GuestPanAction, HUD_TOP_LIVE, HUD_TOP_TALL};
 
     SMOOTH_PAN_TICKS.fetch_add(1, Ordering::Relaxed);
-    let regs = caller.data().regs();
-    let esi = get_reg(&regs, caller, ESI);
-    let esp = get_reg(&regs, caller, ESP);
-    let mem = caller.data().memory();
-    let smooth_pan = caller.data().smooth_pan();
+    let esi = get_reg(caller, ESI);
+    let esp = get_reg(caller, ESP);
+    let Some(smooth_pan) = caller.k_smooth_pan() else {
+        return 0;
+    };
     smooth_pan.drain_inline_lod_shadow_skips();
 
     let (cam_x, cam_y, pending_dx, pending_dy, zoom, rotation, hud_top_y, g_scrolling, can_scroll) = {
-        let data = mem.data(caller.as_context_mut());
+        let data = caller.k_mem();
         let mem_len = data.len();
         if esi == 0
             || !within(esi, 0x1c0, mem_len)
@@ -4861,7 +4856,7 @@ fn house_viewer_smooth_pan(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
     ) {
         GuestPanAction::None => 0,
         GuestPanAction::StopScrolling => {
-            let data = mem.data_mut(caller.as_context_mut());
+            let data = caller.k_mem_mut();
             let mem_len = data.len();
             if within(esi, 0x1c0, mem_len) {
                 data[(esi + 0x17a) as usize] = 1;
@@ -4871,7 +4866,7 @@ fn house_viewer_smooth_pan(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
             0
         }
         GuestPanAction::ForceInvalidate => {
-            let data = mem.data_mut(caller.as_context_mut());
+            let data = caller.k_mem_mut();
             let mem_len = data.len();
             if within(esi, 0x1c0, mem_len)
                 && within(GLOBAL_SCROLLING, 1, mem_len)
@@ -4901,7 +4896,7 @@ fn house_viewer_smooth_pan(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
                 return 0;
             }
             let new_esp = esp - 8;
-            let data = mem.data_mut(caller.as_context_mut());
+            let data = caller.k_mem_mut();
             let mem_len = data.len();
             if !within(new_esp, 8, mem_len)
                 || !within(esi, 0x1c0, mem_len)
@@ -4927,8 +4922,8 @@ fn house_viewer_smooth_pan(caller: &mut Caller<'_, ThreadStoreData>) -> i32 {
                 write_u32_le(base, new_esp + 4, 0);
                 write_u32_le(base, new_esp, new_y as u32);
             }
-            set_reg(&regs, caller, ESP, new_esp);
-            set_reg(&regs, caller, EAX, new_x as u32);
+            set_reg(caller, ESP, new_esp);
+            set_reg(caller, EAX, new_x as u32);
             SMOOTH_PAN_SCROLLS.fetch_add(1, Ordering::Relaxed);
             1
         }
@@ -5244,8 +5239,8 @@ unsafe fn spr2_decode_row_inner(
 }
 
 #[cfg(all(test, feature = "jit"))]
-pub(crate) fn dispatch_phase_d_kernel_for_test<T: KernelStore>(
-    caller: &mut Caller<'_, T>,
+pub(crate) fn dispatch_phase_d_kernel_for_test<H: KernelHost>(
+    caller: &mut H,
     op: i32,
 ) -> i32 {
     match op {
@@ -5301,13 +5296,11 @@ pub(crate) fn e2_fb_count(op: i32) -> u64 {
 }
 
 /// `op = 32`: Whole-function kernel for `0x4ba5c5` (`SPR2 RLEDecompressor::DecodeRow`).
-fn spr2_decode_row<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
-    let regs = caller.data().k_regs();
-    let this = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn spr2_decode_row<H: KernelHost>(caller: &mut H) -> i32 {
+    let this = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if !within(esp, 12, mem_len) {
         SPR2_DECODE_FB.fetch_add(1, Ordering::Relaxed);
@@ -5328,9 +5321,9 @@ fn spr2_decode_row<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
     if let Some(al) = unsafe { spr2_decode_row_inner(base, mem_len, this, dst_init, out_start_ptr) }
     {
         SPR2_DECODE_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, EAX, u32::from(al));
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+        set_reg(caller, EAX, u32::from(al));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(12));
         1
     } else {
         SPR2_DECODE_FB.fetch_add(1, Ordering::Relaxed);
@@ -5435,13 +5428,11 @@ unsafe fn iso_wall_flags_rot_inner(
 }
 
 /// `op = 33`: Whole-function kernel for `0x4aef32` (`IsoWallFlagsRot`).
-fn iso_wall_flags_rot<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
-    let regs = caller.data().k_regs();
-    let this = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn iso_wall_flags_rot<H: KernelHost>(caller: &mut H) -> i32 {
+    let this = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if !within(esp, 12, mem_len) {
         WALL_FLAGS_FB.fetch_add(1, Ordering::Relaxed);
@@ -5458,9 +5449,9 @@ fn iso_wall_flags_rot<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
     };
     if unsafe { iso_wall_flags_rot_inner(base, mem_len, this, out_ptr, packed_xyz) } {
         WALL_FLAGS_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, EAX, out_ptr);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+        set_reg(caller, EAX, out_ptr);
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(12));
         1
     } else {
         WALL_FLAGS_FB.fetch_add(1, Ordering::Relaxed);
@@ -5570,13 +5561,11 @@ unsafe fn iso_project_screen_yz_compute(
 }
 
 /// `op = 34`: Whole-function kernel for `0x4c9e4d` (`IsoProjectScreenYZ`).
-fn iso_project_screen_yz<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
-    let regs = caller.data().k_regs();
-    let z_obj = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn iso_project_screen_yz<H: KernelHost>(caller: &mut H) -> i32 {
+    let z_obj = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if !within(esp, 20, mem_len) {
         PROJ_SYZ_FB.fetch_add(1, Ordering::Relaxed);
@@ -5606,8 +5595,8 @@ fn iso_project_screen_yz<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
             write_u32_le(base, draw_ctx + 0x28, z_val as u32);
         }
         PROJ_SYZ_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(20));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(20));
         1
     } else {
         PROJ_SYZ_FB.fetch_add(1, Ordering::Relaxed);
@@ -5708,13 +5697,11 @@ unsafe fn iso_tile_to_screen_compute(
 }
 
 /// `op = 35`: Whole-function kernel for `0x4a9e60` (`IsoTileToScreen`).
-fn iso_tile_to_screen<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
-    let regs = caller.data().k_regs();
-    let this = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn iso_tile_to_screen<H: KernelHost>(caller: &mut H) -> i32 {
+    let this = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if !within(esp, 28, mem_len) {
         TILE_SCR_FB.fetch_add(1, Ordering::Relaxed);
@@ -5753,9 +5740,9 @@ fn iso_tile_to_screen<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
     } {
         unsafe { write_u32_le(base, out_ptr, packed) };
         TILE_SCR_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, EAX, out_ptr);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(28));
+        set_reg(caller, EAX, out_ptr);
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(28));
         1
     } else {
         TILE_SCR_FB.fetch_add(1, Ordering::Relaxed);
@@ -5858,13 +5845,11 @@ unsafe fn iso_subtile_to_screen_compute(
 }
 
 /// `op = 36`: Whole-function kernel for `0x4a9fd7` (`IsoSubtileToScreen`).
-fn iso_subtile_to_screen<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
-    let regs = caller.data().k_regs();
-    let this = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn iso_subtile_to_screen<H: KernelHost>(caller: &mut H) -> i32 {
+    let this = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if !within(esp, 28, mem_len) {
         SUBTILE_SCR_FB.fetch_add(1, Ordering::Relaxed);
@@ -5903,9 +5888,9 @@ fn iso_subtile_to_screen<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
     } {
         unsafe { write_u32_le(base, out_ptr, packed) };
         SUBTILE_SCR_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, EAX, out_ptr);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(28));
+        set_reg(caller, EAX, out_ptr);
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(28));
         1
     } else {
         SUBTILE_SCR_FB.fetch_add(1, Ordering::Relaxed);
@@ -5916,12 +5901,10 @@ fn iso_subtile_to_screen<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
 /// `op = 37`: Mid-function block-jump kernel `0x59a2f5 -> 0x59a3a4` inside `0x59a1ce`.
 /// Fuses 8-corner AABB expansion + PACODE setters + `0x5a8130(6, 8, ...)` (`0x665290` 3x3 transform)
 /// + `0x5c74c0` (`VertexAabb`) into a single native call with exact PACODE global updates.
-fn aabb_8corner_project<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
-    let regs = caller.data().k_regs();
-    let ebp = get_reg(&regs, caller, EBP);
+fn aabb_8corner_project<H: KernelHost>(caller: &mut H) -> i32 {
+    let ebp = get_reg(caller, EBP);
 
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if ebp < 0x150
         || !within(ebp - 0x14c, 0x14c, mem_len)
@@ -6259,13 +6242,11 @@ unsafe fn iso_project_to_draw_ctx_inner(
 }
 
 /// `op = 38`: Whole-function kernel for `0x4b99c2` (`IsoProjectToDrawCtx`).
-fn iso_project_to_draw_ctx<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
-    let regs = caller.data().k_regs();
-    let pos_obj = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn iso_project_to_draw_ctx<H: KernelHost>(caller: &mut H) -> i32 {
+    let pos_obj = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if !within(esp, 8, mem_len) {
         PROJ_CTX_FB.fetch_add(1, Ordering::Relaxed);
@@ -6276,8 +6257,8 @@ fn iso_project_to_draw_ctx<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
     let (ret_addr, draw_ctx) = unsafe { (read_u32_le(base, esp), read_u32_le(base, esp + 4)) };
     if unsafe { iso_project_to_draw_ctx_inner(base, mem_len, pos_obj, draw_ctx) } {
         PROJ_CTX_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(8));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(8));
         1
     } else {
         PROJ_CTX_FB.fetch_add(1, Ordering::Relaxed);
@@ -6345,13 +6326,11 @@ unsafe fn terrain_altitude_at_coord(
 }
 
 /// `op = 39`: Whole-function kernel for `0x4b97eb` (`IsoPosSetupAndProject`).
-fn iso_pos_setup_and_project<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
-    let regs = caller.data().k_regs();
-    let pos_obj = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+fn iso_pos_setup_and_project<H: KernelHost>(caller: &mut H) -> i32 {
+    let pos_obj = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if pos_obj == 0
         || !within(esp, 20, mem_len)
@@ -6425,8 +6404,8 @@ fn iso_pos_setup_and_project<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 
 
     if ok {
         POS_PROJ_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(20));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(20));
         1
     } else {
         POS_PROJ_FB.fetch_add(1, Ordering::Relaxed);
@@ -6438,15 +6417,13 @@ fn iso_pos_setup_and_project<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 
 /// Handles the common non-`0xfffb` tile path directly, pushing `u8_light * f32[0x667664]` onto
 /// x87 `st(0)` (`teb_base + 0x400 + ((fp_top - 1) & 7) * 8`) and falling back to guest Wasm
 /// for rare `0xfffb` special/stair/sloped tiles.
-fn iso_floor_light_lookup<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
-    let regs = caller.data().k_regs();
-    let this = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
-    let fp_top = get_reg(&regs, caller, FP_TOP);
-    let teb_base = get_reg(&regs, caller, TEB_BASE);
+fn iso_floor_light_lookup<H: KernelHost>(caller: &mut H) -> i32 {
+    let this = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
+    let fp_top = get_reg(caller, FP_TOP);
+    let teb_base = get_reg(caller, TEB_BASE);
 
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     if this == 0
         || !within(esp, 12, mem_len)
@@ -6556,9 +6533,9 @@ fn iso_floor_light_lookup<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(st0_addr as usize), 8);
         }
         FLOOR_LIGHT_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, FP_TOP, new_top);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(12));
+        set_reg(caller, FP_TOP, new_top);
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(12));
         1
     } else {
         FLOOR_LIGHT_FB.fetch_add(1, Ordering::Relaxed);
@@ -7237,7 +7214,7 @@ unsafe fn iso_masked_span_unchecked(
 /// `op = 41`: Whole-function lift for `0x4c4aee` (368 B, `__cdecl`, `ret`).
 /// Collapses `71.3%` of all `Spr2DecodeRow (op=32)` calls + `Spr2DecodePalRow` + `Spr2RowSkip`
 /// + `IsoZMaskSpan (op=20)` + `0x49a73d` into a single atomic native sprite call with ARM64 NEON.
-fn iso_z_mask_draw_whole<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+fn iso_z_mask_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
     const MASK_BUF: u32 = 0x6c76a8;
     const COLOR_BUF: u32 = 0x6f0a98;
     let fb = |bit: u32| -> i32 {
@@ -7246,10 +7223,8 @@ fn iso_z_mask_draw_whole<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
         0
     };
 
-    let regs = caller.data().k_regs();
-    let esp = get_reg(&regs, caller, ESP);
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let esp = get_reg(caller, ESP);
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(esp, 0x3c, mem_len) {
@@ -7355,8 +7330,8 @@ fn iso_z_mask_draw_whole<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
             }
         }
         ZMASK_WHOLE_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(4));
         return 1;
     }
 
@@ -7623,15 +7598,15 @@ fn iso_z_mask_draw_whole<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
     }
 
     ZMASK_WHOLE_OK.fetch_add(1, Ordering::Relaxed);
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(4));
     1
 }
 
 /// `op = 42`: Whole-function lift for `0x49ee29` (492 B, `__cdecl`, `ret`).
 /// Collapses `28.7%` of all `Spr2DecodeRow (op=32)` calls (both `0x49ef21` mask and `0x49ef3a` color)
 /// + `Spr2RowSkip` + `IsoMaskedSpan (op=15)` + `0x49a73d` into a single native call with ARM64 NEON.
-fn iso_masked_draw_whole<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
+fn iso_masked_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
     const MASK_BUF: u32 = 0x6c6664;
     const COLOR_BUF: u32 = 0x6ede70;
     const MASK_LUT: u32 = 0x668440;
@@ -7642,10 +7617,8 @@ fn iso_masked_draw_whole<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
         0
     };
 
-    let regs = caller.data().k_regs();
-    let esp = get_reg(&regs, caller, ESP);
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let esp = get_reg(caller, ESP);
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(esp, 0x3c, mem_len) || !within(MASK_LUT, 256, mem_len) {
@@ -7752,8 +7725,8 @@ fn iso_masked_draw_whole<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
             }
         }
         MASKED_WHOLE_OK.fetch_add(1, Ordering::Relaxed);
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(4));
         return 1;
     }
 
@@ -8055,8 +8028,8 @@ fn iso_masked_draw_whole<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
     }
 
     MASKED_WHOLE_OK.fetch_add(1, Ordering::Relaxed);
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(4));
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(4));
     1
 }
 
@@ -8109,7 +8082,7 @@ struct FloorTileCol {
 /// `op = 43` (`clipped = false`, `0x49d3f7`, 1,309 B) and `op = 44` (`clipped = true`, `0x49dc44`, 1,197 B).
 /// Whole-function diamond floor/terrain tile rasterizer collapsing `IsoFloorSpan (op=12)` +
 /// `IsoWallCols (op=14)` + `IsoUvSpan (op=25)` into 1 native call with single-pass pre-validated writes.
-fn iso_floor_tile_whole<T: KernelStore>(caller: &mut Caller<'_, T>, clipped: bool) -> i32 {
+fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
     const G_COLOR_PITCH: u32 = 0x6f0bbc;
     const G_CLIP_TOP: u32 = 0x6f0bc0;
     const G_CLIP_LEFT: u32 = 0x6f0bc2;
@@ -8130,12 +8103,10 @@ fn iso_floor_tile_whole<T: KernelStore>(caller: &mut Caller<'_, T>, clipped: boo
         0
     };
 
-    let regs = caller.data().k_regs();
-    let this = get_reg(&regs, caller, ECX);
-    let esp = get_reg(&regs, caller, ESP);
+    let this = get_reg(caller, ECX);
+    let esp = get_reg(caller, ESP);
 
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
 
     if !within(esp, 0x14, mem_len)
@@ -8415,8 +8386,8 @@ fn iso_floor_tile_whole<T: KernelStore>(caller: &mut Caller<'_, T>, clipped: boo
         } else {
             FLOOR_UNCLIP_OK.fetch_add(1, Ordering::Relaxed);
         }
-        set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-        set_reg(&regs, caller, ESP, esp.wrapping_add(0x14));
+        set_reg(caller, ACTUAL_RETURN, ret_addr);
+        set_reg(caller, ESP, esp.wrapping_add(0x14));
         return 1;
     }
 
@@ -8839,8 +8810,8 @@ fn iso_floor_tile_whole<T: KernelStore>(caller: &mut Caller<'_, T>, clipped: boo
     } else {
         FLOOR_UNCLIP_OK.fetch_add(1, Ordering::Relaxed);
     }
-    set_reg(&regs, caller, ACTUAL_RETURN, ret_addr);
-    set_reg(&regs, caller, ESP, esp.wrapping_add(0x14));
+    set_reg(caller, ACTUAL_RETURN, ret_addr);
+    set_reg(caller, ESP, esp.wrapping_add(0x14));
     1
 }
 
@@ -8916,9 +8887,8 @@ unsafe fn alpha_blend_lut_init_inner(base: *mut u8, mem_len: usize) -> bool {
 /// One-time cold-boot initializer for the `32×32×32` (`32,768`-byte) RGB565 alpha-blend LUT at
 /// `0x6e5e5c` (`g_alphaBlendLut`) and init flag `[0x6ede64] = 1`.
 /// Eliminates `16,777,216` inner x87+`_ftol` iterations (`~13s` / `4.76%` of cold-boot profile).
-fn alpha_blend_lut_init<T: KernelStore>(caller: &mut Caller<'_, T>) -> i32 {
-    let mem = caller.data().k_memory();
-    let data = mem.data_mut(caller.as_context_mut());
+fn alpha_blend_lut_init<H: KernelHost>(caller: &mut H) -> i32 {
+    let data = caller.k_mem_mut();
     let mem_len = data.len();
     let ok = unsafe { alpha_blend_lut_init_inner(data.as_mut_ptr(), mem_len) };
     if !ok {

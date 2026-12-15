@@ -51,7 +51,7 @@ trap restore_clocks EXIT
 sync
 echo 3 | $SUDO tee /proc/sys/vm/drop_caches >/dev/null 2>&1 || true
 
-# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE, SIMS_CURSOR_SCALE, SIMS_CURSOR_SPEED, SIMS_SWAP_AB, SIMS_SHOW_FPS, SIMS_FPS_CAP, SIMS_FPS_CAP_MODE, SIMS_SPLASH_SECONDS, SIMS_FONT_BOOST, SIMS_PAN_MODE, SIMS_PAN_SPEED, SIMS_PAN_INVERT, SIMS_GPU_SMOOTH_PAN, SIMS_PAN_LOD, SIMS_ISO_CULL)
+# Optional user config overrides (SIMS_LANG, SIMS_FILTER, SIMS_AUDIO_RATE, SIMS_CURSOR_SCALE, SIMS_CURSOR_SPEED, SIMS_SWAP_AB, SIMS_SHOW_FPS, SIMS_FPS_CAP, SIMS_FPS_CAP_MODE, SIMS_SPLASH_SECONDS, SIMS_FONT_BOOST, SIMS_PAN_MODE, SIMS_PAN_SPEED, SIMS_PAN_INVERT, SIMS_GPU_SMOOTH_PAN, SIMS_PAN_LOD, SIMS_ISO_CULL, SIMS_BACKEND)
 SIMS_LANG="Thai"
 SIMS_FILTER="linear"
 SIMS_AUDIO_RATE="44100"
@@ -70,10 +70,30 @@ SIMS_PAN_INVERT="1"
 SIMS_GPU_SMOOTH_PAN="0"
 SIMS_PAN_LOD="auto"
 SIMS_ISO_CULL="1"
+SIMS_BACKEND="auto"
 if [ -f "$GAMEDIR/sims.cfg" ]; then
     # shellcheck disable=SC1091
     source "$GAMEDIR/sims.cfg"
 fi
+
+# Select guest backend binary:
+#   "auto"     -> prefer sims_guest.aarch64.so (wasm2c native) if present, else sims_guest.aarch64.cwasm
+#   "wasm2c"   -> force sims_guest.aarch64.so
+#   "wasmtime" -> force sims_guest.aarch64.cwasm
+GUEST_BIN="$GAMEDIR/sims_guest.aarch64.cwasm"
+case "$SIMS_BACKEND" in
+    wasm2c|so)
+        GUEST_BIN="$GAMEDIR/sims_guest.aarch64.so"
+        ;;
+    wasmtime|cwasm)
+        GUEST_BIN="$GAMEDIR/sims_guest.aarch64.cwasm"
+        ;;
+    *)
+        if [ -f "$GAMEDIR/sims_guest.aarch64.so" ]; then
+            GUEST_BIN="$GAMEDIR/sims_guest.aarch64.so"
+        fi
+        ;;
+esac
 
 # Migrate legacy warmboot_v1.snap -> warmboot.snap seamlessly on first launch
 if [ -f "$SAVE_DIR/warmboot_v1.snap" ] && [ ! -f "$SAVE_DIR/warmboot.snap" ]; then
@@ -94,11 +114,11 @@ if [ "$SIMS_ISO_CULL" = "0" ] || [ "$SIMS_ISO_CULL" = "false" ]; then
     EXTRA_ARGS+=(--no-iso-cull)
 fi
 
-echo "Launching The Sims 1 (R36H Native ARM64)..." > "$LOG_FILE"
+echo "Launching The Sims 1 (R36H Native ARM64, guest=$(basename "$GUEST_BIN"))..." > "$LOG_FILE"
 "$GAMEDIR/sims-r36h.aarch64" \
     --game-dir "$DATA_DIR" \
     --save-dir "$SAVE_DIR" \
-    --guest "$GAMEDIR/sims_guest.aarch64.cwasm" \
+    --guest "$GUEST_BIN" \
     --metadata "$GAMEDIR/sims_guest.meta.json" \
     --snapshot "$SAVE_DIR/warmboot.snap" \
     --splash-seconds "$SIMS_SPLASH_SECONDS" \

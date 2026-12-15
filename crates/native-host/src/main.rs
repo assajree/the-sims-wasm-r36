@@ -25,6 +25,7 @@ mod smooth_pan;
 mod snapshot;
 mod splash;
 mod thai_font;
+mod wasm2c_backend;
 
 use crate::audio::{AudioRingBuffer, SdlAudioOutput};
 use crate::cursor::CursorState;
@@ -39,9 +40,10 @@ use crate::linker::{
 };
 use crate::profiler::BootProfiler;
 use crate::scheduler::{
-    run_main_thread, run_resumed_main_thread, SharedHost, SnapshotConfig, SNAP_OSD_ERR,
-    SNAP_OSD_OK, SNAP_OSD_SAVING,
+    run_main_thread, run_resumed_main_thread, GuestBackend, SharedHost, SnapshotConfig,
+    SNAP_OSD_ERR, SNAP_OSD_OK, SNAP_OSD_SAVING,
 };
+use crate::wasm2c_backend::Wasm2cGuestLib;
 use crate::sdl2_ffi::{SdlLib, SDL_INIT_AUDIO, SDL_INIT_EVENTS, SDL_INIT_JOYSTICK, SDL_INIT_VIDEO};
 use crate::smooth_pan::{PanLodMode, PanMode, SmoothPanState};
 use crate::snapshot::{file_crc32, try_load_warm_snapshot, ResumeMap};
@@ -66,7 +68,7 @@ struct Args {
     #[arg(long)]
     save_dir: PathBuf,
 
-    /// Path to precompiled `.cwasm` (AOT) or `.wasm` (requires `--features jit`).
+    /// Path to precompiled `.cwasm` (Wasmtime AOT), `.so` (sharded `wasm2c`), or `.wasm` (`--features jit`).
     #[arg(long)]
     guest: PathBuf,
 
@@ -201,6 +203,10 @@ struct Args {
     /// FPS cap scope: `guest` (cap guest FPS, keep 60 Hz cursor/OSK) or `both` (cap guest + GPU display).
     #[arg(long, default_value = "guest")]
     fps_cap_mode: String,
+
+    /// Disable host-side C overrides (`overrides/src/*.c`) when running a `wasm2c` `.so` guest.
+    #[arg(long, default_value_t = false)]
+    no_c_overrides: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,12 +376,34 @@ fn main() -> Result<()> {
         plan.bytes.len() as f64 / 1_048_576.0
     );
 
-    // 3. Allocate shared guest linear memory (`mmap`) and configure Wasmtime `Engine`.
+    // 3. Allocate shared guest linear memory (`mmap`) and load the selected guest backend (`.so` vs `.cwasm`/`.wasm`).
     let shared_mem = SharedGuestMemory::new((4usize << 30) + (64usize << 20))?;
-    let mut config = Config::new();
-    config.with_host_memory(Arc::new(SharedMemoryCreator::new(Arc::clone(&shared_mem))));
-    let engine = Engine::new(&config).map_err(|e| anyhow::anyhow!("Engine::new: {e:?}"))?;
-    let module = load_guest_module(&engine, &args.guest)?;
+    let guest_ext = args
+        .guest
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_wasm2c_backend = guest_ext == "so";
+    let backend = if is_wasm2c_backend {
+        let t_so = Instant::now();
+        let lib = Wasm2cGuestLib::load(&args.guest, &shared_mem, !args.no_c_overrides)?;
+        println!(
+            "[boot] loaded wasm2c guest {} in {:.2?} (c_overrides={}, registered={}/{})",
+            args.guest.display(),
+            t_so.elapsed(),
+            if lib.c_overrides_enabled { "on" } else { "off" },
+            lib.registered_overrides,
+            lib.so_override_slots
+        );
+        GuestBackend::Wasm2c(lib)
+    } else {
+        let mut config = Config::new();
+        config.with_host_memory(Arc::new(SharedMemoryCreator::new(Arc::clone(&shared_mem))));
+        let engine = Engine::new(&config).map_err(|e| anyhow::anyhow!("Engine::new: {e:?}"))?;
+        let module = load_guest_module(&engine, &args.guest)?;
+        GuestBackend::Wasmtime { engine, module }
+    };
 
     // 4. Initialize `sims_runtime::Process` + `Kernel`, mount read-only VFS + isolated save overlay.
     let mut process = Process::new(HostMemory::new(Arc::clone(&shared_mem)), ALLOCATION_START, ADDRESS_LIMIT)
@@ -623,8 +651,7 @@ fn main() -> Result<()> {
 
     let headless_audio = audio_ring_opt.clone();
     let host = SharedHost::new(
-        engine,
-        module,
+        backend,
         metadata,
         prepared_imports,
         shared_mem,
@@ -854,6 +881,13 @@ fn main() -> Result<()> {
             lod.gc_defers,
             lod.invalidates
         );
+        if is_wasm2c_backend {
+            let ov = crate::wasm2c_backend::sample_override_stats();
+            println!(
+                "  C Overrides (0x005b8dba StringHash): fast_hits={}, orig_fallbacks={}",
+                ov.fast_hits, ov.orig_fallbacks
+            );
+        }
     }
     let guest_res = guest_thread
         .join()
@@ -5394,5 +5428,603 @@ mod fps_cap_tests {
         assert_eq!(FpsCapMode::parse("both"), FpsCapMode::Both);
         assert_eq!(FpsCapMode::parse("BOTH"), FpsCapMode::Both);
         assert_eq!(FpsCapMode::parse("unknown"), FpsCapMode::Guest);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod wasm2c_differential_tests {
+    use super::*;
+    use crate::host_memory::{SharedGuestMemory, SharedMemoryCreator, INITIAL_PAGES, MAX_PAGES};
+    use crate::linker::{
+        attach_imports, resolve_register_globals, PreparedImports, RuntimeMetadata,
+        REGISTER_NAMES, TRAMPOLINE_CAPACITY,
+    };
+    use crate::wasm2c_backend::{
+        sample_override_reset_stats, sample_override_set_force_orig, sample_override_stats,
+        SimsGuestCtx, SimsHostCallbacks, Wasm2cGuestLib, Wasm2cKernelHost, SIMS_EXEC_OK,
+    };
+    use std::os::raw::c_void;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use wasmtime::{
+        AsContextMut, Config, Engine, Func, Global, GlobalType, Linker, Memory, MemoryType, Module,
+        Mutability, Ref, RefType, Store, Table, TableType, Val, ValType,
+    };
+
+    // Serialize tests touching global `sample_override` stats / override table on the shared `.so`.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn build_cache_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build_cache")
+    }
+
+    unsafe extern "C" fn dummy_dispatch(_ud: *mut c_void, _slot: u32) -> i32 {
+        -1
+    }
+    unsafe extern "C" fn dummy_block_trace(_ud: *mut c_void, _va: u32) -> i32 {
+        0
+    }
+    unsafe extern "C" fn dummy_native_kernel(
+        ud: *mut c_void,
+        op: u32,
+        a0: u32,
+        a1: u32,
+        a2: u32,
+    ) -> u32 {
+        let (ctx, committed) = *(ud as *const (*mut SimsGuestCtx, usize));
+        let mut kh = Wasm2cKernelHost::new(ctx, committed, None);
+        crate::kernels::handle_native_kernel(&mut kh, op as i32, a0 as i32, a1 as i32, a2 as i32)
+            as u32
+    }
+    unsafe extern "C" fn dummy_grow_mem(_ud: *mut c_void, _new_bytes: u64) -> i32 {
+        -1
+    }
+
+    fn populate_func_table(mem: &SharedGuestMemory, meta: &RuntimeMetadata) {
+        let end = u64::from(meta.table_addr) + u64::from(meta.func_count + 4) * 4;
+        mem.ensure_bytes(end).unwrap();
+        for (idx, &va) in meta.func_addrs.iter().enumerate() {
+            mem.write_u32(meta.table_addr + (idx as u32) * 4, va)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn wasmtime_vs_wasm2c_string_hash_override_and_call_orig_differential() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let cache = build_cache_dir();
+        let so_path = cache.join("sims_guest.x86_64.so");
+        let cwasm_path = cache.join("sims_guest.x86_64.cwasm");
+        let meta_path = cache.join("sims_guest.meta.json");
+        assert!(
+            so_path.is_file() && cwasm_path.is_file() && meta_path.is_file(),
+            "Required artifacts missing in {}: need sims_guest.x86_64.so, sims_guest.x86_64.cwasm, sims_guest.meta.json",
+            cache.display()
+        );
+
+        let meta = RuntimeMetadata::load(&meta_path).expect("load sims_guest.meta.json");
+        let empty_imports = PreparedImports {
+            bindings: Vec::new(),
+            aliases: Vec::new(),
+            trap_slot: meta.tramp_base,
+        };
+
+        // 1. Setup Wasmtime reference instance on its own SharedGuestMemory.
+        let wt_mem = SharedGuestMemory::new((4usize << 30) + (64usize << 20)).unwrap();
+        populate_func_table(&wt_mem, &meta);
+        let mut cfg = Config::new();
+        cfg.with_host_memory(Arc::new(SharedMemoryCreator::new(Arc::clone(&wt_mem))));
+        let engine = Engine::new(&cfg).unwrap();
+        let module = unsafe { Module::deserialize_file(&engine, &cwasm_path) }
+            .expect("deserialize sims_guest.x86_64.cwasm");
+
+        let mut store = Store::new(&engine, ());
+        let memory = Memory::new(&mut store, MemoryType::new(INITIAL_PAGES, Some(MAX_PAGES)).unwrap()).unwrap();
+        wt_mem.sync_store_memory(store.as_context_mut(), &memory).unwrap();
+        let table_len = meta.tramp_base + TRAMPOLINE_CAPACITY;
+        let table = Table::new(&mut store, TableType::new(RefType::FUNCREF, table_len, None).unwrap(), Ref::Func(None)).unwrap();
+
+        let mut init_vals = [0i32; 16];
+        init_vals[4] = 0x00ef_f000u32 as i32;
+        init_vals[9] = 7;
+        let mut regs_vec = Vec::with_capacity(16);
+        for (i, &_name) in REGISTER_NAMES.iter().enumerate() {
+            let g = Global::new(&mut store, GlobalType::new(ValType::I32, Mutability::Var), Val::I32(init_vals[i])).unwrap();
+            regs_vec.push(g);
+        }
+        let regs_imp: [Global; 16] = regs_vec.try_into().unwrap();
+        let mut linker = Linker::new(&engine);
+        linker.define(&store, "env", "memory", memory).unwrap();
+        linker.define(&store, "env", "table", table).unwrap();
+        for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+            linker.define(&store, "env", name, regs_imp[i]).unwrap();
+        }
+        let disp = Func::wrap(&mut store, |_slot: i32| -> wasmtime::Result<()> {
+            Err(wasmtime::Error::msg("unexpected dispatch"))
+        });
+        let bt = Func::wrap(&mut store, |_va: i32| -> wasmtime::Result<()> { Ok(()) });
+        let nk = Func::wrap(&mut store, |_op: i32, _a0: i32, _a1: i32, _a2: i32| -> i32 { 0 });
+        linker.define(&store, "env", "dispatch", disp).unwrap();
+        linker.define(&store, "env", "blockTrace", bt).unwrap();
+        linker.define(&store, "env", "nativeKernel", nk).unwrap();
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        let wt_regs = resolve_register_globals(store.as_context_mut(), &inst, regs_imp, init_vals).unwrap();
+        attach_imports(store.as_context_mut(), &table, &empty_imports).unwrap();
+        let wt_run_at = inst.get_typed_func::<i32, ()>(&mut store, "runAt").unwrap();
+
+        // 2. Setup wasm2c instance on its own SharedGuestMemory in the SAME process.
+        let w2c_mem = SharedGuestMemory::new((4usize << 30) + (64usize << 20)).unwrap();
+        populate_func_table(&w2c_mem, &meta);
+        let lib = Wasm2cGuestLib::load(&so_path, &w2c_mem, true).expect("load sims_guest.x86_64.so");
+        assert!(lib.override_slot_vas().contains(&0x005b_8dba), "0x005b8dba hook slot missing in .so");
+        assert!(lib.registered_overrides >= 1, "host-side sample override must register");
+
+        let mut ud: (*mut SimsGuestCtx, usize) = (std::ptr::null_mut(), w2c_mem.committed_bytes());
+        let cbs = SimsHostCallbacks {
+            dispatch: dummy_dispatch,
+            block_trace: dummy_block_trace,
+            native_kernel: dummy_native_kernel,
+            grow_memory: dummy_grow_mem,
+        };
+        let (handle, ctx) = unsafe {
+            lib.create_thread(
+                &w2c_mem,
+                &meta,
+                &empty_imports,
+                &init_vals,
+                1,
+                (&mut ud as *mut _) as *mut c_void,
+                &cbs,
+            )
+            .expect("create wasm2c thread")
+        };
+        ud.0 = ctx;
+        let _ = ud.0;
+
+        let stack_va: u32 = 0x00ef_e000;
+        let str_va: u32 = 0x00d8_0000;
+        let fake_ret: u32 = 0x0040_1234;
+        let target_va: u32 = 0x005b_8dba;
+        let boundary_str_va: u32 = (w2c_mem.committed_bytes() as u32) - 16;
+
+        let mut long_254 = vec![b'A'; 254];
+        long_254.push(0);
+        let mut long_255 = vec![b'B'; 255];
+        long_255.push(0);
+        let mut long_300: Vec<u8> = (0..300u32).map(|i| ((i % 250) + 1) as u8).collect();
+        long_300.push(0);
+
+        let cases: Vec<(&str, u32, Vec<u8>, bool)> = vec![
+            ("empty", str_va, b"\0".to_vec(), true),
+            ("ascii_sims", str_va, b"Neighborhood1\0".to_vec(), true),
+            ("thai_cp874_signed_bytes", str_va, vec![0xe0, 0xa1, 0xc1, 0xca, 0xec, 0x80, 0xff, 0x00], true),
+            ("len_254_fast_edge", str_va, long_254, true),
+            ("len_255_call_orig", str_va, long_255, false),
+            ("len_300_call_orig", str_va, long_300, false),
+            ("near_mem_end_call_orig", boundary_str_va, b"EdgeCase!\0".to_vec(), false),
+        ];
+
+        let mut run_wt = |s_va: u32, bytes: &[u8]| -> (u32, u32, u32) {
+            wt_mem.write_bytes(s_va, bytes).unwrap();
+            wt_mem.write_u32(stack_va, fake_ret).unwrap();
+            wt_mem.write_u32(stack_va + 4, s_va).unwrap();
+            let mut sctx = store.as_context_mut();
+            wt_regs[4].set(&mut sctx, Val::I32(stack_va as i32)).unwrap();
+            wt_regs[13].set(&mut sctx, Val::I32(0)).unwrap();
+            wt_regs[14].set(&mut sctx, Val::I32(0)).unwrap();
+            wt_run_at.call(&mut store, target_va as i32).expect("wasmtime runAt(0x005b8dba)");
+            let mut sctx = store.as_context_mut();
+            (
+                wt_regs[0].get(&mut sctx).unwrap_i32() as u32,
+                wt_regs[4].get(&mut sctx).unwrap_i32() as u32,
+                wt_regs[14].get(&mut sctx).unwrap_i32() as u32,
+            )
+        };
+
+        let run_w2c = |s_va: u32, bytes: &[u8]| -> (u32, u32, u32) {
+            w2c_mem.write_bytes(s_va, bytes).unwrap();
+            w2c_mem.write_u32(stack_va, fake_ret).unwrap();
+            w2c_mem.write_u32(stack_va + 4, s_va).unwrap();
+            unsafe {
+                *(*ctx).regs[4] = stack_va;
+                *(*ctx).regs[13] = 0;
+                *(*ctx).regs[14] = 0;
+                let rc = lib.run_at(handle, target_va);
+                assert_eq!(rc, SIMS_EXEC_OK, "wasm2c run_at failed: {}", lib.trap_str(rc));
+                (*(*ctx).regs[0], *(*ctx).regs[4], *(*ctx).regs[14])
+            }
+        };
+
+        // Mode A: C overrides ENABLED (fast path + automatic CALL_ORIG fallback).
+        lib.set_overrides_enabled_live(true);
+        sample_override_set_force_orig(false);
+        sample_override_reset_stats();
+        let mut expected_fast = 0u64;
+        let mut expected_fb = 0u64;
+
+        for (label, s_va, bytes, expect_fast) in &cases {
+            let wt_out = run_wt(*s_va, bytes);
+            let w2c_out = run_w2c(*s_va, bytes);
+            assert_eq!(
+                w2c_out, wt_out,
+                "Mode A (C override enabled) mismatch on case `{label}`: wasm2c={w2c_out:#x?} vs wasmtime={wt_out:#x?}"
+            );
+            if *expect_fast {
+                expected_fast += 1;
+            } else {
+                expected_fb += 1;
+            }
+        }
+        let st_a = sample_override_stats();
+        assert_eq!(st_a.fast_hits, expected_fast, "fast_hits mismatch");
+        assert_eq!(st_a.orig_fallbacks, expected_fb, "orig_fallbacks mismatch");
+
+        // Mode B: C overrides ENABLED with `force_orig = true` (every call takes CALL_ORIG()).
+        sample_override_set_force_orig(true);
+        sample_override_reset_stats();
+        for (label, s_va, bytes, _) in &cases {
+            let wt_out = run_wt(*s_va, bytes);
+            let w2c_out = run_w2c(*s_va, bytes);
+            assert_eq!(
+                w2c_out, wt_out,
+                "Mode B (CALL_ORIG forced) mismatch on case `{label}`"
+            );
+        }
+        let st_b = sample_override_stats();
+        assert_eq!(st_b.fast_hits, 0);
+        assert_eq!(st_b.orig_fallbacks, cases.len() as u64);
+
+        // Mode C: `--no-c-overrides` (override table cleared -> .so runs __orig directly, 0 override counters).
+        sample_override_set_force_orig(false);
+        lib.set_overrides_enabled_live(false);
+        sample_override_reset_stats();
+        for (label, s_va, bytes, _) in &cases {
+            let wt_out = run_wt(*s_va, bytes);
+            let w2c_out = run_w2c(*s_va, bytes);
+            assert_eq!(
+                w2c_out, wt_out,
+                "Mode C (--no-c-overrides) mismatch on case `{label}`"
+            );
+        }
+        let st_c = sample_override_stats();
+        assert_eq!(st_c.fast_hits, 0);
+        assert_eq!(st_c.orig_fallbacks, 0);
+
+        // Restore overrides enabled & clean up thread.
+        lib.set_overrides_enabled_live(true);
+        unsafe { lib.destroy_thread(handle) };
+    }
+
+    #[test]
+    fn wasm2c_multithread_shared_memory_and_guard_page_oob_recovery() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let cache = build_cache_dir();
+        let so_path = cache.join("sims_guest.x86_64.so");
+        let meta_path = cache.join("sims_guest.meta.json");
+        assert!(so_path.is_file() && meta_path.is_file());
+
+        let meta = RuntimeMetadata::load(&meta_path).unwrap();
+        let empty_imports = PreparedImports {
+            bindings: Vec::new(),
+            aliases: Vec::new(),
+            trap_slot: meta.tramp_base,
+        };
+        let shared = SharedGuestMemory::new((4usize << 30) + (64usize << 20)).unwrap();
+        populate_func_table(&shared, &meta);
+
+        let lib = Wasm2cGuestLib::load(&so_path, &shared, true).unwrap();
+        let cbs = SimsHostCallbacks {
+            dispatch: dummy_dispatch,
+            block_trace: dummy_block_trace,
+            native_kernel: dummy_native_kernel,
+            grow_memory: dummy_grow_mem,
+        };
+        let mut ud1: (*mut SimsGuestCtx, usize) = (std::ptr::null_mut(), shared.committed_bytes());
+        let mut ud2: (*mut SimsGuestCtx, usize) = (std::ptr::null_mut(), shared.committed_bytes());
+        let mut r1 = [0i32; 16];
+        r1[4] = 0x00ef_e000u32 as i32;
+        r1[15] = 0x1f00_0000u32 as i32;
+        let mut r2 = [0i32; 16];
+        r2[4] = 0x00ee_e000u32 as i32;
+        r2[15] = 0x1f01_0000u32 as i32;
+
+        let (t1, c1) = unsafe {
+            lib.create_thread(&shared, &meta, &empty_imports, &r1, 1, (&mut ud1 as *mut _) as *mut c_void, &cbs).unwrap()
+        };
+        let (t2, c2) = unsafe {
+            lib.create_thread(&shared, &meta, &empty_imports, &r2, 2, (&mut ud2 as *mut _) as *mut c_void, &cbs).unwrap()
+        };
+        ud1.0 = c1;
+        ud2.0 = c2;
+        let _ = (ud1.0, ud2.0);
+
+        // Verify per-thread register isolation + identical shared memory base.
+        unsafe {
+            assert_eq!((*c1).mem_base, (*c2).mem_base);
+            assert_eq!(*(*c1).regs[15], 0x1f00_0000);
+            assert_eq!(*(*c2).regs[15], 0x1f01_0000);
+            *(*c1).regs[0] = 0x1111_2222;
+            *(*c2).regs[0] = 0x3333_4444;
+            assert_eq!(*(*c1).regs[0], 0x1111_2222);
+            assert_eq!(*(*c2).regs[0], 0x3333_4444);
+        }
+
+        // Grow SharedGuestMemory past initial 16 MiB and write a string in the new page.
+        let grown_va: u32 = shared.committed_bytes() as u32 + 0x1000;
+        shared.ensure_bytes(u64::from(grown_va) + 0x10000).unwrap();
+        shared.write_bytes(grown_va, b"SharedAcrossThreads\0").unwrap();
+        unsafe {
+            lib.sync_memory(t1, shared.committed_bytes());
+            lib.sync_memory(t2, shared.committed_bytes());
+        }
+
+        // Run StringHash on both threads targeting the newly grown page -> must match.
+        let run_hash = |h, c: *mut SimsGuestCtx, sp: u32| -> u32 {
+            shared.write_u32(sp, 0x0040_9999).unwrap();
+            shared.write_u32(sp + 4, grown_va).unwrap();
+            unsafe {
+                *(*c).regs[4] = sp;
+                *(*c).regs[13] = 0;
+                *(*c).regs[14] = 0;
+                assert_eq!(lib.run_at(h, 0x005b_8dba), SIMS_EXEC_OK);
+                *(*c).regs[0]
+            }
+        };
+        let h1 = run_hash(t1, c1, 0x00ef_d000);
+        let h2 = run_hash(t2, c2, 0x00ee_d000);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, 0);
+
+        // Verify hardware guard-page SIGSEGV OOB trap is caught cleanly without crashing!
+        lib.set_overrides_enabled_live(false);
+        let uncommitted_sp = (shared.committed_bytes() as u32) + 0x20000;
+        unsafe {
+            *(*c1).regs[4] = uncommitted_sp;
+            *(*c1).regs[13] = 0;
+            *(*c1).regs[14] = 0;
+            let rc = lib.run_at(t1, 0x005b_8dba);
+            assert_eq!(rc, 1, "expected WASM_RT_TRAP_OOB (1), got {rc} ({})", lib.trap_str(rc));
+        }
+        // Subsequent valid call on the same thread must still succeed cleanly after OOB trap recovery.
+        lib.set_overrides_enabled_live(true);
+        let h1_after = run_hash(t1, c1, 0x00ef_d000);
+        assert_eq!(h1_after, h1);
+
+        unsafe {
+            lib.destroy_thread(t2);
+            lib.destroy_thread(t1);
+        }
+    }
+
+    #[test]
+    fn wasm2c_kernel_host_executes_native_kernels_directly() {
+        let mut regs_storage = [0u32; 16];
+        let mut reg_ptrs = [std::ptr::null_mut(); 16];
+        for i in 0..16 {
+            reg_ptrs[i] = &mut regs_storage[i] as *mut u32;
+        }
+        let mut mem = vec![0u8; 0x80_0000];
+        // Prepare `op = 4` (StringHash loop kernel) input in guest RAM at 0x10000:
+        let s = b"HelloWasm2c\0";
+        mem[0x10000..0x10000 + s.len()].copy_from_slice(s);
+        let committed: usize = mem.len();
+        let mut ctx = SimsGuestCtx {
+            mem_base: mem.as_mut_ptr(),
+            mem_committed: &committed as *const usize,
+            regs: reg_ptrs,
+            fpu_control: std::ptr::null_mut(),
+            guest_instance: std::ptr::null_mut(),
+            call_guest: None,
+            thread_id: 1,
+        };
+        regs_storage[0] = 0; // EAX = hash
+        regs_storage[1] = u32::from(s[0]); // ECX = first char
+        regs_storage[2] = 0x10000; // EDX = ptr
+
+        let ticks = unsafe {
+            let mut kh = Wasm2cKernelHost::new(&mut ctx, committed, None);
+            crate::kernels::handle_native_kernel(&mut kh, 4, 64, 0, 0)
+        };
+        assert_eq!(ticks, (s.len() - 1) as i32);
+        // Verify exact Jenkins signed-byte hash loop result in EAX:
+        let mut expected_hash = 0u32;
+        for &b in &s[..s.len() - 1] {
+            expected_hash = expected_hash.wrapping_add(b as i8 as i32 as u32).wrapping_mul(0x401);
+            expected_hash ^= expected_hash >> 6;
+        }
+        assert_eq!(regs_storage[0], expected_hash);
+        assert_eq!(regs_storage[2], 0x10000 + (s.len() - 1) as u32);
+    }
+
+    #[test]
+    fn wasm2c_nested_host_error_does_not_poison_outer_trap() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let cache = build_cache_dir();
+        let so_path = cache.join("sims_guest.x86_64.so");
+        let meta_path = cache.join("sims_guest.meta.json");
+        assert!(so_path.is_file() && meta_path.is_file());
+
+        let meta = RuntimeMetadata::load(&meta_path).unwrap();
+        let empty_imports = PreparedImports {
+            bindings: Vec::new(),
+            aliases: Vec::new(),
+            trap_slot: meta.tramp_base,
+        };
+        let shared = SharedGuestMemory::new((4usize << 30) + (64usize << 20)).unwrap();
+        populate_func_table(&shared, &meta);
+
+        let lib = Wasm2cGuestLib::load(&so_path, &shared, false).unwrap();
+
+        struct ReentrantState {
+            lib: *const Wasm2cGuestLib,
+            handle: *mut crate::wasm2c_backend::SimsGuestThread,
+            ctx: *mut SimsGuestCtx,
+            uncommitted_sp: u32,
+            triggered: bool,
+            inner_rc: i32,
+        }
+
+        unsafe extern "C" fn reentrant_block_trace(ud: *mut c_void, _va: u32) -> i32 {
+            let st = &mut *(ud as *mut ReentrantState);
+            if !st.triggered {
+                st.triggered = true;
+                // Trigger an inner host error (unknown VA -> trap slot 0 -> dummy_dispatch returns -1).
+                let lib = &*st.lib;
+                st.inner_rc = lib.run_at(st.handle, 0xdead_beef);
+                // Now poison outer ESP so the very next load in outer `0x005b8dba` hits guard-page SIGSEGV OOB.
+                *(*st.ctx).regs[4] = st.uncommitted_sp;
+            }
+            0
+        }
+
+        let uncommitted_sp = (shared.committed_bytes() as u32) + 0x20000;
+        let mut st = ReentrantState {
+            lib: &*lib as *const Wasm2cGuestLib,
+            handle: std::ptr::null_mut(),
+            ctx: std::ptr::null_mut(),
+            uncommitted_sp,
+            triggered: false,
+            inner_rc: 0,
+        };
+        let cbs = SimsHostCallbacks {
+            dispatch: dummy_dispatch,
+            block_trace: reentrant_block_trace,
+            native_kernel: dummy_native_kernel,
+            grow_memory: dummy_grow_mem,
+        };
+        let mut init_regs = [0i32; 16];
+        init_regs[4] = 0x00ef_e000u32 as i32;
+        let (handle, ctx) = unsafe {
+            lib.create_thread(
+                &shared,
+                &meta,
+                &empty_imports,
+                &init_regs,
+                1,
+                (&mut st as *mut ReentrantState) as *mut c_void,
+                &cbs,
+            )
+            .unwrap()
+        };
+        st.handle = handle;
+        st.ctx = ctx;
+
+        // Place a 260-byte string so `0x005b8dba` enters the slow block with `blockTrace` checkpoint.
+        let str_va: u32 = 0x00d8_0000;
+        let mut long_s = vec![b'X'; 260];
+        long_s.push(0);
+        shared.write_bytes(str_va, &long_s).unwrap();
+        let stack_va: u32 = 0x00ef_d000;
+
+        let mut outer_trap = None;
+        for _ in 0..40_000 {
+            shared.write_u32(stack_va, 0x0040_1234).unwrap();
+            shared.write_u32(stack_va + 4, str_va).unwrap();
+            let rc = unsafe {
+                *(*ctx).regs[4] = stack_va;
+                *(*ctx).regs[13] = 0;
+                *(*ctx).regs[14] = 0;
+                lib.run_at(handle, 0x005b_8dba)
+            };
+            if st.triggered {
+                outer_trap = Some(rc);
+                break;
+            }
+            assert_eq!(rc, SIMS_EXEC_OK);
+        }
+
+        assert!(st.triggered, "expected blockTrace checkpoint to fire");
+        assert_eq!(
+            st.inner_rc,
+            crate::wasm2c_backend::SIMS_EXEC_HOST_ERROR,
+            "inner run_at must return SIMS_EXEC_HOST_ERROR (-1)"
+        );
+        assert_eq!(
+            outer_trap,
+            Some(1),
+            "outer run_at must report genuine WASM_RT_TRAP_OOB (1), NOT poisoned SIMS_EXEC_HOST_ERROR (-1); got {outer_trap:?}"
+        );
+
+        lib.set_overrides_enabled_live(true);
+        unsafe { lib.destroy_thread(handle) };
+    }
+
+    #[test]
+    fn wasm2c_call_guest_trampoline_matches_direct_run_at() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let cache = build_cache_dir();
+        let so_path = cache.join("sims_guest.x86_64.so");
+        let meta_path = cache.join("sims_guest.meta.json");
+        assert!(so_path.is_file() && meta_path.is_file());
+
+        let meta = RuntimeMetadata::load(&meta_path).unwrap();
+        let empty_imports = PreparedImports {
+            bindings: Vec::new(),
+            aliases: Vec::new(),
+            trap_slot: meta.tramp_base,
+        };
+        let shared = SharedGuestMemory::new((4usize << 30) + (64usize << 20)).unwrap();
+        populate_func_table(&shared, &meta);
+
+        let lib = Wasm2cGuestLib::load(&so_path, &shared, true).unwrap();
+        let mut ud: (*mut SimsGuestCtx, usize) = (std::ptr::null_mut(), shared.committed_bytes());
+        let cbs = SimsHostCallbacks {
+            dispatch: dummy_dispatch,
+            block_trace: dummy_block_trace,
+            native_kernel: dummy_native_kernel,
+            grow_memory: dummy_grow_mem,
+        };
+        let mut init_regs = [0i32; 16];
+        init_regs[4] = 0x00ef_e000u32 as i32;
+        let (handle, ctx) = unsafe {
+            lib.create_thread(
+                &shared,
+                &meta,
+                &empty_imports,
+                &init_regs,
+                1,
+                (&mut ud as *mut _) as *mut c_void,
+                &cbs,
+            )
+            .unwrap()
+        };
+        ud.0 = ctx;
+        let _ = ud.0;
+
+        let str_va: u32 = 0x00d8_0400;
+        let stack_va: u32 = 0x00ef_d400;
+        let fake_ret: u32 = 0x0040_7777;
+        shared.write_bytes(str_va, b"CallGuestVerify\0").unwrap();
+        shared.write_u32(stack_va, fake_ret).unwrap();
+        shared.write_u32(stack_va + 4, str_va).unwrap();
+
+        // 1. Direct `run_at(0x005b8dba)` reference result.
+        let direct = unsafe {
+            *(*ctx).regs[4] = stack_va;
+            *(*ctx).regs[13] = 0;
+            *(*ctx).regs[14] = 0;
+            assert_eq!(lib.run_at(handle, 0x005b_8dba), SIMS_EXEC_OK);
+            (*(*ctx).regs[0], *(*ctx).regs[4], *(*ctx).regs[14])
+        };
+
+        // 2. Invoke via `ctx->call_guest(ctx->guest_instance, va)` (same pointer backing `CALL_GUEST(va)`).
+        let call_guest_fn = unsafe { (*ctx).call_guest.expect("ctx.call_guest must be populated") };
+        shared.write_u32(stack_va, fake_ret).unwrap();
+        shared.write_u32(stack_va + 4, str_va).unwrap();
+        let via_call_guest = unsafe {
+            *(*ctx).regs[0] = 0;
+            *(*ctx).regs[4] = stack_va;
+            *(*ctx).regs[13] = 0;
+            *(*ctx).regs[14] = 0;
+            call_guest_fn((*ctx).guest_instance, 0x005b_8dba);
+            (*(*ctx).regs[0], *(*ctx).regs[4], *(*ctx).regs[14])
+        };
+
+        assert_eq!(via_call_guest, direct);
+        assert_ne!(via_call_guest.0, 0);
+        assert_eq!(via_call_guest.1, stack_va + 4);
+        assert_eq!(via_call_guest.2, fake_ret);
+
+        unsafe { lib.destroy_thread(handle) };
     }
 }
