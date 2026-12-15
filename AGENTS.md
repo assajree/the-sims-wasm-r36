@@ -4,7 +4,8 @@ This document is the authoritative operational and development reference for AI 
 
 > [!NOTE] Detailed Engineering Docs
 > * **[`KNOWLEDGE.md`](./KNOWLEDGE.md)** — Reverse-engineering evidence of `Sims.exe` / `gimex.dll` / `ijl10.dll`, `the-sims-wasm` Rust architecture & linker ABI, Thai localization blockers, and Phase 0 empirical build results.
-> * **[`PLAN.md`](./PLAN.md)** — Phased implementation blueprint (Phase 1–4) and concrete handoff checklist.
+> * **[`PLAN.md`](./PLAN.md)** — Concise active roadmap (`< 10 KB`, Milestone 1–4) and live R36H FPS progression.
+> * **[`plans/archive-phase1-4.md`](./plans/archive-phase1-4.md)** — Archived Phase 1–4 & M3.1–M3.15 implementation logs and measurements.
 
 ---
 
@@ -14,7 +15,8 @@ This document is the authoritative operational and development reference for AI 
 * This repository preserves the full git history of `NickStarlight/the-sims-wasm` under remote **`upstream`** (push disabled via `no_push`), while R36H port work lives on branch **`r36h-port`** (to be pushed to your personal `origin` remote).
 * **Do NOT modify upstream files unless strictly required** (e.g., Phase 2 Thai locale/CP874/GDI hooks in `crates/runtime`, or Phase 3 NEON kernels).
 * Keep all R36H-specific code and docs cleanly separated from upstream root config (`Cargo.toml` / `Cargo.lock` / `.gitignore`):
-  * `AGENTS.md`, `KNOWLEDGE.md`, `PLAN.md`, `CHANGELOG.md` (tracked on `r36h-port`)
+  * `AGENTS.md`, `KNOWLEDGE.md`, `PLAN.md`, `CHANGELOG.md`, `plans/` (`plans/.gitignore` with `!*.md`) (tracked on `r36h-port`)
+  * `overrides/` (host-side C override layer & `wasm2c` runtime glue, tracked on `r36h-port`)
   * `crates/native-host/` (standalone Cargo workspace with its own `[workspace]`, `Cargo.lock`, and `.gitignore` — **never** edit root `Cargo.toml` / `Cargo.lock`)
   * `ports/` (mirrored `/roms/ports/` launcher & assets, with `ports/.gitignore` blocking `gamedata/`, `saves/`, `*.wasm`, `*.cwasm`)
   * `docker/` (cross-compilation Dockerfiles/scripts)
@@ -80,7 +82,10 @@ This document is the authoritative operational and development reference for AI 
 /mnt/d/r36h/sims1/
 ├── AGENTS.md                           <- This file (R36H rules & conventions)
 ├── KNOWLEDGE.md                        <- RE findings, upstream internals, Phase 0 measurements
-├── PLAN.md                             <- Phase 1–4 roadmap & handoff checklist
+├── PLAN.md                             <- Concise active roadmap (< 10 KB, Milestone 1–4)
+├── plans/                              <- Archived/detailed milestone plans (plans/.gitignore: !*.md)
+│   └── archive-phase1-4.md             <- Preserved Phase 1–4 & M3.1–M3.15 logs
+├── overrides/                          <- Host-side C override layer & wasm2c runtime glue
 ├── build_cache/                        <- Phase 0 prebuilt artifacts (git-excluded)
 │   ├── sims_guest.wasm                 <- 62.23 MiB validated WASM 1.0 MVP
 │   ├── sims_guest.aarch64.cwasm        <- 137 MiB AOT ARM64 ELF (wasmtime 51.0.0)
