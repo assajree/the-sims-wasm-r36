@@ -182,17 +182,20 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
   * `0x00668958` (`Spr2RleDecoder`): `0x4ba5c5` (8-bit row decode) and `0x4ba71b` (skip rows).
   * `0x00668970` (`RawRowDecoder`): `0x49badc` (`*out = cur; cur += stride; return 1`) and `0x49baf0` (`cur += stride * n`).
   * Helper globals/constants: `0x6c74cc` (Z mask scratch), `0x6f03d4` (color scratch), `0x6f034c` (alpha scratch), `0x6683b0` (`255.0`), `0x667270` (`0.5`), `0x666748` (`1.0f`).
-* **Registered C Overrides (`overrides/overrides.txt` — `7/7` slots)**:
-  * `0x005b8dba` (`cdecl` 1 arg, `StringHash`), `0x004b6f85` (`cdecl` 8 args, unclipped shaded RLE), `0x004b738d` (`cdecl` 9 args, clipped shaded RLE), `0x004b7808` (`cdecl` 15 args, SPR2 cutout shaded), `0x0049f7a1` (`cdecl` 6 args, unclipped pal16 RLE), `0x0049fac2` (`cdecl` 7 args, clipped pal16 RLE), `0x004bcef1` (`cdecl` 8 args, `IsoZSpan` max `160` px with internal scratch `0x006f0678..0x006f090c`).
+* **Registered C Overrides (`overrides/overrides.txt` — `11/11` slots across M1–M2.2)**:
+  * **M1–M2 (`7` slots)**: `0x005b8dba` (`cdecl` 1 arg, `StringHash`), `0x004b6f85` (`cdecl` 8 args, unclipped shaded RLE), `0x004b738d` (`cdecl` 9 args, clipped shaded RLE), `0x004b7808` (`cdecl` 15 args, SPR2 cutout shaded), `0x0049f7a1` (`cdecl` 6 args, unclipped pal16 RLE), `0x0049fac2` (`cdecl` 7 args, clipped pal16 RLE), `0x004bcef1` (`cdecl` 8 args, `IsoZSpan` max `160` px with internal scratch `0x006f0678..0x006f090c`).
+  * **M2.2 (`4` slots)**: `0x004bd1e9` (`iso_zspan_alpha_rev.c`, reverse-order Z-tested alpha/opaque RGB565 span with Cortex-A35 NEON path), `0x004bd781` (`iso_zsprite_flipped.c`, clipped flipped Z-alpha RLE with direct native C-to-C dispatch to `0x004bd1e9`, `vis < 0` clip guard & scratch/struct disjointness), `0x0049911a` (`rect_alpha_blend.c`, 2D RGB565 constant-alpha rect compositor with NEON copy/blend), `0x005cddcf` (`dirty_rect_add.c`, dirty-rect vector insert with bit-exact sequential `memmove` erase and 16-byte capacity alignment guard).
 * **Audited & Intentionally Skipped**:
   * `0x005db0e6` (hot VA `0x005db10b`): `cGZWinMgr` dirty-window scan loop acquires `KERNEL32.dll!EnterCriticalSection` / `LeaveCriticalSection` (`0x666094`/`0x666098`) and invokes 7 virtual dispatches including `[vt+0xd4]` (UI Draw/Invalidate), making host C lifting unsafe for Snapshot v6 / re-entrancy.
+  * `0x005cce97` (hot VA `0x005ccf3c`, `7.53–8.37%`): `cGZDirtyRectList::Optimize` calls Win32 `SetRect` + `HeapAlloc` and uses x87 FPU area/cost heuristics — skipped for soundness.
 
-### 6.3 Verified Live R36H Milestone 2 Profile (`build_cache/r36h_m2_wasm2c_profile.log`)
-* **Live R36H FPS (unprofiled)**: Pause **`54–60`**, Buy **`56–59–60`**, Play **`44–51–54`** (transient **`10`** during PiP), Pause Pan **`16–20`**, Buy Pan **`20–22–26`**, Play Dense Pan **`14–18`** (up from `8–12–16`), RSS **`219.1–271.1 MiB`**.
-* **Profile Verification (`110.48 s`, `1,662` frames, speed 3× + PiP)**:
-  * `op=43/44` (`IsoFloorTile*`): **`100,234` ok (`5,527` + `94,707`), `0` fallbacks** (eliminated `886k` `IsoWallCols` + `912k` `IsoFloorSpan` calls).
-  * `7/7` C overrides: **`165,819` fast hits, `0` fallbacks** (`0x004bcef1` `106,978`, `0x0049fac2` `22,612`, `0x005b8dba` `20,967`, `0x004b738d` `11,587`, `0x0049f7a1` `1,936`, `0x004b6f85` `1,363`, `0x004b7808` `376`); `0x004b78ba`/`0x004b78d3` vanished (`0%`) from `Spr2DecodeRow`.
-* **Next Top Hotspots (M2.2 Candidates)**: `0x004bd1e9` (`8` VAs = **`8.88%`** Guest CPU), `0x005cce97` (`0x005ccf3c` = **`7.53%`**), `op=41` `fb(17)` (`488` fallbacks → `58,560` `Spr2DecodeRow`) & `op=42` `fb(19)` (`305` fallbacks → `13,786` `Spr2DecodeRow`).
+### 6.3 Verified Live R36H Milestone 2 & 2.2 Profiles (`r36h_m2_wasm2c_profile.log` / `r36h_m22_wasm2c_profile.log`)
+* **M2 Baseline (`build_cache/r36h_m2_wasm2c_profile.log`, `110.48 s`, `1,662` frames)**: `op=43/44` `100,234` ok / `0` fb; `7/7` C overrides `165,819` fast hits / `0` fb; Play Dense Pan `14–18`, Buy Pan `20–22–26`, Pause Pan `16–20`, RSS `219.1–271.1 MiB`.
+* **M2.2 Live R36H FPS (unprofiled)**: Pause **`59–60`** (brief `30+` dips), Buy **`53–59–60`**, Play **`44–50–58`** (PiP normal at **`10–12`**), Pause Pan **`16–18–20`**, Buy Pan **`16–18–24`** (`19.6–21.8` log avg), Play Dense Pan **`8–12–16`** (`13.6–19.2` log avg), RSS **`219.1–275.5 MiB`**.
+* **M2.2 Profile Verification (`build_cache/r36h_m22_wasm2c_profile.log`, `114.99 s`, `1,907` frames, `0` traps)**:
+  * `op=41` (`IsoZMaskDrawWhole`): **`60,205` ok, `0` fallbacks (`mask=0x0`)**; `op=42` (`IsoMaskedDrawWhole`): **`24,982` ok, `0` fallbacks (`mask=0x0`)**; `op=32` (`Spr2DecodeRow`): **`0` calls** (down from `72,346`); `op=43/44`: **`137,184` ok, `0` fallbacks**.
+  * `11/11` C overrides: **`293,179` fast hits** (`0` fallbacks across all 10 render/hash overrides: `0x004bcef1` `50,610`, `0x0049fac2` `31,679`, `0x004bd1e9` `29,811`, `0x004b738d` `20,320`, `0x005b8dba` `12,034`, `0x004bd781` `4,760`, `0x0049f7a1` `2,320`, `0x004b6f85` `2,170`, `0x004b7808` `670`, `0x0049911a` `36`; `0x005cddcf` `138,769` fast hits / `5,578` clean capacity-grow fallbacks).
+  * **CPU Recomp Ceiling Confirmed**: Top 25 Guest VAs are now flat (`#1 0x005ccf3c` `8.37%`, `#2 0x0049e219` `4.20%`, `#3 0x005db10b` `4.02%`, all others `<= 2.01%`), while native Rust/NEON kernels alone consume **`14.20 ms/frame`** (`23.6%` of wall; `op=44` alone `6.57 ms/f`) + D3D/DDraw host APIs `4.11 ms/f` — confirming **Milestone 3 (True Curved-HUD 60 FPS GPU Smooth Pan)** is the right next architectural step.
 
 ---
 

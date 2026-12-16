@@ -18,6 +18,7 @@ This is the active engineering roadmap for porting **The Sims 1: The Complete Co
 | **M3.15 E2.3** (`op=41..45` whole-fn lifting) | Wasmtime `.cwasm` | `52–57+` | `43.5–59.7/60` | `10–14–16` / `16–20–24` | `8–12–16` (`10.8–14.6` log) | `293–322 MiB` |
 | **Milestone 1** (`885ac4d`) | `wasm2c` `.so` + `1` override | `Pause 57–59–60` / `Buy 59–60` | `42–48–54` (`52.7–54.1` log) | `12–16–20` / `12–16–22` | `8–12–16` | `223.9–319.9 MiB` (`~305.3` steady) |
 | **Milestone 2** (`2A + 2B`) | `wasm2c` `.so` + `7` C/NEON overrides | `Pause 54–60` / `Buy 56–59–60` | `44–51–54` *(PiP `10`)* | `16–20` / `20–22–26` | **`14–18`** | **`219.1–271.1 MiB`** |
+| **Milestone 2.2** (`8f09323`) | `wasm2c` `.so` + `11` C/NEON overrides | `Pause 59–60` / `Buy 53–59–60` | `44–50–58` *(PiP `10–12`)* | `16–18–20` / `16–18–24` (`19.6–21.8` log) | `8–12–16` (`13.6–19.2` log) | **`219.1–275.5 MiB`** |
 
 *(M1 live R36H Kernel `4.4.189` verification: `68.33 ms` cold `dlopen` with `c_overrides=on (1/1)`, `1.66 s` Snapshot v6 restore, `8.5M+` Win32 calls, `0` traps, clean `exit 0`; headless smoke RSS `180.6–191.6 MiB`.)*
 
@@ -55,11 +56,11 @@ Eliminate Wasmtime FFI boundary overhead (`~60–65 ms/f` during Dense Pan) whil
 - [x] **6 New C + ARM64 NEON Overrides (`overrides/src/{sprite_shaded,sprite_cutout,sprite_pal16,iso_zspan,registry}.c`)**: Implemented `0x004b6f85`, `0x004b738d`, `0x004b7808` (collapsing `100%` of `0x4b78ba`/`0x4b78d3` `Spr2DecodeRow`), `0x0049f7a1`, `0x0049fac2`, and `0x004bcef1` (`0x6f0678..0x6f090c` scratch parity + `DF=1` guard); audited & skipped `0x005db0e6` (`EnterCriticalSection` + `[vt+0xd4]` UI virtuals).
 - [x] **Differential & Live R36H Verification (`build_cache/r36h_m2_wasm2c_profile.log`)**: All 4 verification gates passed (`225 + 19` runtime, `65` jit / `55` runtime-only with `:ro` `Sims.exe`); live R36H confirmed **`7/7` slots (`165,819` fast hits, `0` fallbacks)**, Play Dense Pan **`14–18 FPS`**, Buy Pan **`20–22–26 FPS`**, Pause Pan **`16–20 FPS`**.
 
-### Milestone 2.2: Secondary CPU Push & PiP Drop — ⏳ Optional / Next
+### Milestone 2.2: Secondary CPU Push & PiP Audit — ✅ COMPLETE (Verified Live on Physical R36H)
 
-- [ ] **Post-M2 Profile Targets (`build_cache/r36h_m2_wasm2c_profile.log`, `110.48s`, `1,662` frames, `85.7%` Guest CPU)**:
-  1. **`0x004bd1e9` (`1,432 B`, 8 hot VAs = `8.88%` Guest CPU)** & **`0x005cce97` (`0x005ccf3c` = `7.53%`)**: RE & lift safe pixel/span loops to push Play Dense Pan `14–18 → 20+ FPS` and reduce PiP frame drop (`10 FPS`).
-  2. **`op=41` `fb(17)` (`488` fallbacks → `58,560` `Spr2DecodeRow`) & `op=42` `fb(19)` (`305` fallbacks → `13,786` `Spr2DecodeRow`)**: Fix false overlap rejections in `IsoZMaskDrawWhole` / `IsoMaskedDrawWhole`.
+- [x] **Fix `op=41` `fb(17)` & `op=42` `fb(19)` (`kernels.rs`)**: Split `m_src_range` / `c_src_range` for interleaved Win32 heaps with regression/adversarial tests. Live R36H result: **`op=41` `60,205` ok / `0` fb**, **`op=42` `24,982` ok / `0` fb**, **`Spr2DecodeRow (op=32)` `72,346 → 0`** (`100%` eliminated).
+- [x] **4 New C + ARM64 NEON Overrides (`overrides/src/{iso_zspan_alpha_rev,iso_zsprite_flipped,rect_alpha_blend,dirty_rect_add}.c`)**: Implemented `0x004bd1e9` (`8.88%` → `0%`), `0x004bd781` (direct native C-to-C span dispatch), `0x0049911a`, and `0x005cddcf` (bit-exact sequential `memmove` erase + capacity alignment guard); audited & skipped `0x005cce97` (`cGZDirtyRectList::Optimize`, Win32 `SetRect`/`HeapAlloc` + x87 FPU cost heuristics).
+- [x] **Live R36H Verification (`build_cache/r36h_m22_wasm2c_profile.log`, `114.99 s`, `1,907` frames)**: All 4 verification gates + on-device Cortex-A35 NEON harness (`28/28`) passed; live R36H confirmed **`11/11` slots (`293,179` fast hits, `0` fb on all 10 render/hash overrides)**, PiP normal at `10–12 FPS`, and flat Guest VA profile (`#1 0x005ccf3c 8.37%`, `#2 0x0049e219 4.20%`, `#3 0x005db10b 4.02%`, rest `<= 2.01%`; native kernels `14.20 ms/f`), confirming CPU single-function recompilation has hit diminishing returns and **Milestone 3 (GPU Smooth Pan)** is the next lever.
 
 ### Milestone 3 (E1): True Curved-HUD 60 FPS GPU Smooth Pan — ⏳ Planned
 
