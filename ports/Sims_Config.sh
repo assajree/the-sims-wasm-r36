@@ -169,7 +169,7 @@ SIMS_FONT_BOOST="0"
 SIMS_SHOW_FPS="0"
 SIMS_FPS_CAP="30"
 SIMS_FPS_CAP_MODE="guest"
-SIMS_COLD_BOOT_MODE="fast"
+SIMS_COLD_BOOT_MODE="smooth"
 SIMS_PAN_MODE="smooth"
 SIMS_PAN_SPEED="320"
 SIMS_PAN_INVERT="1"
@@ -573,9 +573,8 @@ menu_settings() {
                 ;;
             COLDBOOT)
                 if run_menu "Cold Boot Mode" "\nLoading screen smoothness vs boot speed (honors FPS Cap):" "$SIMS_COLD_BOOT_MODE" \
-                    "fast"     "Fast (Fastest cold boot, ~15-17 FPS)" \
-                    "balanced" "Balanced (Max ~20 FPS, near-fast boot)" \
-                    "smooth"   "Smooth (~28-33 FPS at Cap>=30, ~5% slower)"; then
+                    "smooth" "Smooth (Default; ~18-20 FPS at Cap=20, ~0.6s vs fast)" \
+                    "fast"   "Fast (Fastest cold boot, ~15-17 FPS)"; then
                     SIMS_COLD_BOOT_MODE="$PICK"
                     save_sims_cfg
                     show_msg "Saved" "  SIMS_COLD_BOOT_MODE set to $SIMS_COLD_BOOT_MODE."
@@ -625,7 +624,7 @@ menu_maintenance() {
                 SIMS_SHOW_FPS="0"
                 SIMS_FPS_CAP="30"
                 SIMS_FPS_CAP_MODE="guest"
-                SIMS_COLD_BOOT_MODE="fast"
+                SIMS_COLD_BOOT_MODE="smooth"
                 SIMS_PAN_MODE="smooth"
                 SIMS_PAN_SPEED="320"
                 SIMS_PAN_INVERT="1"

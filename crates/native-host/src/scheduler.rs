@@ -56,38 +56,33 @@ const WAIT_POLL_MS: u64 = 5;
 /// Cold-boot cooperative scheduling preset controlling loading-screen smoothness vs boot speed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColdBootMode {
-    /// Fastest cold boot (`main=8 ms`, `bg=50 ms`).
+    /// Smooth loading screen (`main=12 ms`, `bg=20 ms`, ~18-20 FPS at cap=20 or ~28-33 FPS uncapped; ~0.6s vs fast).
     #[default]
-    Fast,
-    /// Balanced (`main=10 ms`, `bg=40 ms`, capped ~20 FPS; boot speed close to `fast`).
-    Balanced,
-    /// Smooth loading screen (`main=12 ms`, `bg=20 ms`, ~28-33 FPS when uncapped; ~5% slower boot).
     Smooth,
+    /// Fastest cold boot (`main=8 ms`, `bg=50 ms`, ~15-17 FPS loading).
+    Fast,
 }
 
 impl ColdBootMode {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "smooth" => Self::Smooth,
-            "balanced" => Self::Balanced,
-            _ => Self::Fast,
+            "fast" => Self::Fast,
+            _ => Self::Smooth,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Fast => "fast",
-            Self::Balanced => "balanced",
             Self::Smooth => "smooth",
+            Self::Fast => "fast",
         }
     }
 
     #[inline]
     pub const fn slices(self) -> (u64, u64) {
         match self {
-            Self::Fast => (SLICE_MS, POST_BOOT_BG_SLICE_MS),
-            Self::Balanced => (10, 40),
             Self::Smooth => (12, 20),
+            Self::Fast => (SLICE_MS, POST_BOOT_BG_SLICE_MS),
         }
     }
 }
@@ -3412,18 +3407,15 @@ mod frame_pacer_tests {
     #[test]
     fn cold_boot_slice_tuning_preserves_post_boot_defaults() {
         assert_eq!(ColdBootMode::parse("smooth"), ColdBootMode::Smooth);
-        assert_eq!(ColdBootMode::parse("BALANCED"), ColdBootMode::Balanced);
-        assert_eq!(ColdBootMode::parse("fast"), ColdBootMode::Fast);
-        assert_eq!(ColdBootMode::parse("unknown"), ColdBootMode::Fast);
+        assert_eq!(ColdBootMode::parse("FAST"), ColdBootMode::Fast);
+        assert_eq!(ColdBootMode::parse("unknown"), ColdBootMode::Smooth);
 
         assert_eq!(thread_slice_ms(1, false, ColdBootMode::Fast), SLICE_MS);
         assert_eq!(thread_slice_ms(2, false, ColdBootMode::Fast), POST_BOOT_BG_SLICE_MS);
-        assert_eq!(thread_slice_ms(1, false, ColdBootMode::Balanced), 10);
-        assert_eq!(thread_slice_ms(2, false, ColdBootMode::Balanced), 40);
         assert_eq!(thread_slice_ms(1, false, ColdBootMode::Smooth), 12);
         assert_eq!(thread_slice_ms(2, false, ColdBootMode::Smooth), 20);
 
-        for mode in [ColdBootMode::Fast, ColdBootMode::Balanced, ColdBootMode::Smooth] {
+        for mode in [ColdBootMode::Smooth, ColdBootMode::Fast] {
             assert_eq!(thread_slice_ms(1, true, mode), SLICE_MS);
             assert_eq!(thread_slice_ms(2, true, mode), POST_BOOT_BG_SLICE_MS);
         }

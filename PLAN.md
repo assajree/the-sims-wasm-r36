@@ -21,7 +21,7 @@ This is the active engineering roadmap for porting **The Sims 1: The Complete Co
 | **Milestone 2.2** (`8f09323`) | `wasm2c` `.so` + `11` C/NEON overrides | `Pause 59–60` / `Buy 53–59–60` | `44–50–58` *(PiP `10–12`)* | `16–18–20` / `16–18–24` (`19.6–21.8` log) | `8–12–16` (`13.6–19.2` log) | **`219.1–275.5 MiB`** |
 
 *(M1 live R36H Kernel `4.4.189` verification: `68.33 ms` cold `dlopen` with `c_overrides=on (1/1)`, `1.66 s` Snapshot v6 restore, `8.5M+` Win32 calls, `0` traps, clean `exit 0`; headless smoke RSS `180.6–191.6 MiB`.)*
-*(Live R36H Cold Boot A/B with `sims_guest.aarch64.so` `11/11` overrides: `8ms/50ms` (`fast`) reached Neighborhood 1 at `78.98s` / `warmboot.snap` at `81.62s` with `15.2–17.2 FPS` loading; `12ms/20ms` reached Neighborhood 1 at `83.06s` / `warmboot.snap` at `85.87s` (`+4.1s` / `+5.2%`) with `28.4–33.6 FPS` loading.)*
+*(Live R36H Cold Boot A/B with `sims_guest.aarch64.so` `11/11` overrides & `fps_cap=20`: `fast` (`8/50 ms`) reached Neighborhood 1 at `78.98s` / `warmboot.snap` at `81.62s` (`15.2–17.2 FPS`); `smooth` (`12/20 ms`, default) reached Neighborhood 1 at `79.58s` / `warmboot.snap` at `82.31s` (`18.4–20.0 FPS`, `+0.60s` / `+0.8%`), or `28.4–33.6 FPS` in `83.06s` when uncapped.)*
 
 ---
 

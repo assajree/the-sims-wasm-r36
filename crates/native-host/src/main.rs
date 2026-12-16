@@ -204,8 +204,8 @@ struct Args {
     #[arg(long, default_value = "guest")]
     fps_cap_mode: String,
 
-    /// Cold-boot loading screen scheduling preset (`fast`, `balanced`, or `smooth`; `smooth` loads slightly slower).
-    #[arg(long, default_value = "fast")]
+    /// Cold-boot loading screen scheduling preset (`smooth` or `fast`; default `smooth`).
+    #[arg(long, default_value = "smooth")]
     cold_boot_mode: String,
 
     /// Disable host-side C overrides (`overrides/src/*.c`) when running a `wasm2c` `.so` guest.
