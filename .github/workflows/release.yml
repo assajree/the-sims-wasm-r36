@@ -246,13 +246,13 @@ jobs:
           > **Legal Notice:** No EA game binaries, DLLs, assets, or precompiled \`.cwasm\` files are distributed in this release. You must supply your own legal copy of *The Sims 1: The Complete Collection (v1.9.1.0)* and compile it locally using \`sims-builder\`.
 
           ## Highlights (Verified on Physical R36H)
-          * **M3.15 E2 Panning & FFI Breakthrough**: Whole-function ARM64 NEON SPR2 & Floor/Terrain rasterizers, 0-FFI inline Wasm leaf kernels, and isometric top-cull / empty-tile fast-skip push Dense Pan to **\`8–12–16 FPS\`** (Play), **\`10–14–16 FPS\`** (Pause), **\`16–20–24 FPS\`** (Buy), and **\`43–60 FPS\`** Live Play at **\`293–322 MiB\` RSS**.
-          * **Configurable \`10 / 15 / 20 / 30 / 60\` FPS Cap** (\`SIMS_FPS_CAP\` + \`guest\`/\`both\` mode in \`Sims_Config.sh\`) for smooth pacing or extended battery life.
-          * **Native Thai Localization by Default** (\`SIMS_LANG="Thai"\`, pure-Rust \`CP874\` + \`rustybuzz\` GDI \`DrawTextA\` shaper with bundled \`NotoLoopedThai\` fonts; switchable to \`USEnglish\` in \`Sims_Config.sh\`).
-          * **~3–4.5 s Warm-Start Boot** (\`warmboot.snap\` v5, automatic post-save refresh) with scrolling Nostalgic Splash (\`Start\` to skip), 60 FPS GLES2 \`.cur\` overlay, \`R3\` On-Screen Keyboard (OSK), \`Select + R3\` 1:1 Pixel Zoom, and \`Sims_Config.sh\` on-device remapper.
-          * **Zero-Sysroot Native Host** (\`6.6 MiB\`, Wasmtime 51 runtime-only, zero Cranelift symbols).
+          * **Dual-Backend Sharded \`wasm2c\` (\`.so\`) + 11 Host-Linked C / ARM64 NEON Overrides**: Automatically prefers \`sims_guest.aarch64.so\` (\`SIMS_BACKEND="auto"\`, \`42 MiB\`, ~68 ms \`dlopen\`, guard-page bounds checking, 0-FFI \`KernelHost\`) with seamless Wasmtime \`.cwasm\` fallback, pushing live R36H performance to **Pause \`59–60 FPS\`**, **Buy \`56–60 FPS\`**, **Live Play \`44–50–58 FPS\`**, **Pause Pan \`16–20 FPS\`**, **Buy Pan \`20–22–26 FPS\`**, and **Play Dense Pan \`14–18 FPS\`** at **\`219.1–275.5 MiB\` RSS**.
+          * **Zero-Fallback Native Kernels (\`op=41..44\`)**: Eliminated interleaved-heap aliasing fallbacks in \`IsoZMaskDrawWhole\`, \`IsoMaskedDrawWhole\`, and \`IsoFloorTile*\` (\`0\` fallbacks across live gameplay).
+          * **Multi-Core LZ4 Warm-Start Snapshots (\`SNAP_VERSION = 6\`) & \`Select + L2\` Hotkey**: Cuts \`warmboot.snap\` from ~135 MiB to **~44 MiB** (~1.8 s write, ~1.66 s restore across \`wasmtime ↔ wasm2c\`), adds manual \`Select + L2\` capture with minimalist \`SAVING...\` OSD, defers auto-refresh while modals are open (\`gWinMgr\` vtable guard), and prevents post-stall DirectSound music stutter.
+          * **Steadier Default Pacing**: Lowered default \`SIMS_FPS_CAP\` from \`30\` to \`20\` in \`sims.cfg\` (configurable \`10 / 15 / 20 / 30 / 60\` in \`Sims_Config.sh\`), with Native Thai localization (\`SIMS_LANG="Thai"\`), 60 FPS GLES2 \`.cur\` overlay, \`R3\` On-Screen Keyboard (OSK), and \`Select + R3\` 1:1 Pixel Zoom.
+          * **Zero-Sysroot Native Host**: \`6.9 MiB\` ARM64 binary (Wasmtime 51 runtime-only + host-linked C/NEON overrides, zero Cranelift symbols).
 
-          > **Upgrading from v0.2.0?** Rebuild \`sims_guest.{aarch64.cwasm,meta.json,blocks.bin}\` with the matching \`${TAG}\` \`sims-builder\` to activate the new M3.15 E2 kernels (\`warmboot.snap\` will auto-regenerate once on first boot).
+          > **Upgrading from v0.3.0?** Rebuild \`sims_guest.{aarch64.cwasm,meta.json,blocks.bin}\` with the matching \`${TAG}\` \`sims-builder\` (or build \`sims_guest.aarch64.so\` via \`scripts/build_wasm2c_so.sh --arch aarch64\` for the fastest \`wasm2c\` + 11 C/NEON override path). Old \`warmboot.snap\` v5 files auto-regenerate into v6 LZ4 on first boot.
 
           ## Quick Start
           1. Extract \`sims-r36h-${TAG}.zip\` into \`/roms/ports/\` on your R36H/R36S SD card.

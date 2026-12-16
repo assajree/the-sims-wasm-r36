@@ -5,6 +5,8 @@ Entries are written in plain, player-friendly English for use in release notes.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
 ### Added
 - Host-side C + ARM64 NEON override implementations (`overrides/src/sprite_shaded.c`, `sprite_cutout.c`, `sprite_pal16.c`, `iso_zspan.c`, `iso_zspan_alpha_rev.c`, `iso_zsprite_flipped.c`, `rect_alpha_blend.c`, `dirty_rect_add.c`) with shared LUT/NEON helpers (`overrides/include/sims_shade_lut.h`) and centralized slot registry/diagnostics (`overrides/src/registry.c`, `11/11` slots) printed in `--profile-boot`.
 - Dual-backend sharded `wasm2c` native guest loader (`sims_guest.{x86_64,aarch64}.so` via `dlopen`) alongside Wasmtime `.cwasm`, with `SIMS_BACKEND="auto"` selection in `sims.sh` and `--no-c-overrides` diagnostic flag.

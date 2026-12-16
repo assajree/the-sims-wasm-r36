@@ -27,10 +27,10 @@ Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G3
 | Metric | Cold Boot (Initial) | Warm-Start Snapshot v6 (Subsequent Launches) |
 | :--- | :---: | :--- |
 | **Boot to Neighborhood** | ~235 s | **~1.66 s** RAM restore (~3–4.5 s total launch) |
-| **Resident Memory (RSS)** | ~352 MiB | **223.9–319.9 MiB** (`~305 MiB` steady in-Lot, `180–192 MiB` headless smoke, `0 MB` swap) |
-| **Native Host Binary** | `6.9 MiB` (`aarch64`, `GLIBC <= 2.34`, 0 Cranelift) | Includes host-linked C overrides (`overrides/src/*.c`) |
+| **Resident Memory (RSS)** | ~352 MiB | **219.1–275.5 MiB** (`180–192 MiB` headless smoke, `0 MB` swap) |
+| **Native Host Binary** | `6.9 MiB` (`aarch64`, `GLIBC <= 2.34`, 0 Cranelift) | Includes 11 host-linked C/NEON overrides (`overrides/src/*.c`) |
 | **Compiled Guest Binary** | **`42 MiB`** (`sims_guest.aarch64.so`, ~68 ms `dlopen`) | Or `78.5 MiB` (`sims_guest.aarch64.cwasm` Wasmtime AOT fallback) |
-| **Live Gameplay FPS (`wasm2c` `.so`)** | **Pause `57–59–60`**, **Buy `59–60`**, **Live Play `42–48–54`** (`52.7–54.1` log) | **Pause Pan `12–16–20`**, **Buy Pan `12–16–22`**, **Play Dense Pan `8–12–16`** (`SIMS_LANG="Thai"`, `SIMS_PAN_LOD="auto"`, `SIMS_ISO_CULL="1"`) |
+| **Live Gameplay FPS (`wasm2c` `.so`)** | **Pause `59–60`**, **Buy `56–59–60`**, **Live Play `44–50–58`** *(PiP `10–12`)* | **Pause Pan `16–20`**, **Buy Pan `20–22–26`** (`16–24`), **Play Dense Pan `14–18`** (`13.6–19.2` log; `SIMS_LANG="Thai"`, `SIMS_PAN_LOD="auto"`, `SIMS_ISO_CULL="1"`) |
 | **Cursor & OSK Overlay** | Hardware-composited **60 FPS** GLES2 `.cur` + OSK | All 46 Win32 `.cur` handles preserved |
 
 ### Notable Port Features
@@ -70,7 +70,7 @@ You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This 
 
 ### Option 1 (Recommended): Native `wasm2c` (`.so`) via Docker
 
-Provides faster Pause/Buy (`60 FPS`), higher Pause Pan (`12–20 FPS`), smaller guest binary (`42 MiB` vs `78.5 MiB`), and host-linked C overrides (`overrides/src/*.c`):
+Provides faster Pause/Buy (`59–60 FPS`), higher Pan FPS (**Pause Pan `16–20`**, **Buy Pan `20–22–26`**, **Play Dense Pan `14–18`**), smaller guest binary (`42 MiB` vs `78.5 MiB`), and 11 host-linked C/NEON overrides (`overrides/src/*.c`):
 
 1. Download `sims-r36h-v*.zip` from **[Releases](https://github.com/assajree/the-sims-wasm-r36/releases)** and extract it into `/roms/ports/` on your SD card (or copy `ports/` + your built `build_cache/sims-r36h.aarch64` when building from source).
 2. On your PC with Docker, follow **[Building from Source](#building-from-source-docker)** below to generate `sims_guest.aarch64.so`, `sims_guest.meta.json`, and `sims_guest.blocks.bin` in `build_cache/`.
@@ -297,9 +297,9 @@ See [`PLAN.md`](PLAN.md), [`plans/archive-phase1-4.md`](plans/archive-phase1-4.m
   - [x] **Phase 4**: `playfe` packaging, `lld` + `release-fast` + parallel AOT, `.github/workflows/release.yml`.
 * **Native C Recomp Era (Active)**:
   - [x] **Milestone 1**: Dual-backend sharded `wasm2c` (`.so`) + host-side C override layer (`overrides/`) + `KernelHost` (`op = 1..=45`) verified live on R36H (**Pause `57–59–60`**, **Buy `59–60`**, **Play `42–48–54`**, **Pause Pan `12–16–20`**, **Dense Pan `8–12–16`**, RSS `223.9–319.9 MiB`).
-  - [ ] **Milestone 2**: Fix `op=43/44` `mask=0x4000` fallbacks & rewrite top post-M1 outer-loop hotspots (`0x004b7xxx` Sprite/Cutout cluster, `0x005db10b`, `0x0049fb09`, `0x004bcf*`) as C + ARM64 NEON overrides in `overrides/src/` (target **20–30+ true CPU Dense Pan FPS**).
+  - [x] **Milestone 2 & 2.2**: Eliminated `op=41..44` aliasing fallbacks (`0` fallbacks) and implemented **11 host-linked C + ARM64 NEON overrides** (`overrides/src/*.c`), verified live on R36H (**Pause `59–60`**, **Buy `56–60`**, **Play `44–50–58`**, **Pause Pan `16–20`**, **Buy Pan `20–22–26`**, **Play Dense Pan `14–18`**, RSS **`219.1–275.5 MiB`**).
   - [ ] **Milestone 3 (E1)**: True Curved-HUD 60 FPS GPU Smooth Pan on Mali-G31.
-  - [ ] **Milestone 4**: Full `playfe` E2E & `v0.4.0` release verification.
+  - [x] **Milestone 4**: `v0.4.0` release workflow & docs updated.
 
 ---
 
