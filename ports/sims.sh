@@ -71,6 +71,7 @@ SIMS_PAN_INVERT="1"
 SIMS_GPU_SMOOTH_PAN="0"
 SIMS_PAN_LOD="auto"
 SIMS_ISO_CULL="1"
+SIMS_PARALLEL_ISO="0"
 SIMS_BACKEND="auto"
 if [ -f "$GAMEDIR/sims.cfg" ]; then
     # shellcheck disable=SC1091
@@ -113,6 +114,9 @@ if [ "$SIMS_GPU_SMOOTH_PAN" = "0" ] || [ "$SIMS_GPU_SMOOTH_PAN" = "false" ]; the
 fi
 if [ "$SIMS_ISO_CULL" = "0" ] || [ "$SIMS_ISO_CULL" = "false" ]; then
     EXTRA_ARGS+=(--no-iso-cull)
+fi
+if [ "$SIMS_PARALLEL_ISO" = "1" ] || [ "$SIMS_PARALLEL_ISO" = "true" ]; then
+    EXTRA_ARGS+=(--parallel-iso)
 fi
 
 echo "Launching The Sims 1 (R36H Native ARM64, guest=$(basename "$GUEST_BIN"))..." > "$LOG_FILE"

@@ -466,6 +466,14 @@ pub fn dump_kernel_stats(elapsed_ms: f64, frames: u64) {
         if wc_ok > 0 || ap_ok > 0 {
             println!("  WorldCapture (op=46): ok={wc_ok}, AtomicFramePublish (op=47): ok={ap_ok}");
         }
+        let (pf, ps, pz, pfb) = crate::iso_parallel::parallel_iso_stats();
+        if crate::iso_parallel::is_parallel_iso_enabled() || pf > 0 || ps > 0 || pz > 0 {
+            println!(
+                "  ParallelIso (enabled={}, bands={}): floor_par={pf}, sprite_par={ps}, zmask_par={pz}, small_1core={pfb}",
+                crate::iso_parallel::is_parallel_iso_enabled(),
+                crate::iso_parallel::pool_max_bands()
+            );
+        }
     }
 
     if KERNEL_PROFILING.load(Ordering::Relaxed) {
@@ -4410,6 +4418,328 @@ unsafe fn iso_sprite_z_blit_whole_inner(
     }
 
     let blend_ptr = base.add(BLEND as usize) as *const u8;
+
+    // Optional multi-core horizontal-band fast path for large SPR2 sprites (`--parallel-iso`).
+    if crate::iso_parallel::is_parallel_iso_enabled() {
+        let max_bands = crate::iso_parallel::pool_max_bands();
+        if max_bands >= 2
+            && vis_h >= 8
+            && u64::from(vis_h) * u64::from(vis_w) >= 1024
+            && color_stride >= width.wrapping_mul(2)
+            && z_stride >= width.wrapping_mul(2)
+            && color_stride > 0
+            && z_stride > 0
+        {
+            #[derive(Clone, Copy)]
+            struct Spr2RowSpan {
+                src_start: u32,
+                src_end: u32,
+                cur_c: u32,
+                cur_z: u32,
+                x_clip_lo: u32,
+                x_clip_hi: u32,
+            }
+            const EMPTY_ROW: Spr2RowSpan = Spr2RowSpan {
+                src_start: 0,
+                src_end: 0,
+                cur_c: 0,
+                cur_z: 0,
+                x_clip_lo: 0,
+                x_clip_hi: u32::MAX,
+            };
+            let mut row_spans = [EMPTY_ROW; 512];
+            let mut num_rows = 0usize;
+            let mut scan_ok = true;
+            let mut s_src = spr.wrapping_add(0x10);
+            let mut s_next_c = color_base;
+            let mut s_next_z = z_base;
+            let mut s_cur_c = color_base;
+            let mut s_cur_z = z_base;
+            let mut prev_c: Option<u32> = None;
+            let mut prev_z: Option<u32> = None;
+            let mut scan_steps = 0u32;
+
+            loop {
+                scan_steps += 1;
+                if scan_steps > 4096 || !within(s_src, 2, mem_len) {
+                    scan_ok = false;
+                    break;
+                }
+                let word = read_u16_le(base, s_src);
+                s_src = s_src.wrapping_add(2);
+                let op = word & 0xe000;
+                let count = word & 0x1fff;
+                match op {
+                    0x0000 => {
+                        if count < 2 || !within(s_src, count - 2, mem_len) {
+                            scan_ok = false;
+                            break;
+                        }
+                        let r_start = s_src;
+                        let r_end = s_src.wrapping_add(count - 2);
+                        s_src = r_end;
+                        s_cur_c = s_next_c;
+                        s_cur_z = s_next_z;
+                        s_next_c = s_next_c.wrapping_add(color_stride);
+                        s_next_z = s_next_z.wrapping_add(z_stride);
+                        if clip.is_some() {
+                            if s_cur_c < y_start_ptr {
+                                continue;
+                            }
+                            if s_cur_c >= y_end_ptr {
+                                break;
+                            }
+                        }
+                        if num_rows >= row_spans.len() {
+                            scan_ok = false;
+                            break;
+                        }
+                        if let (Some(pc), Some(pz)) = (prev_c, prev_z) {
+                            if s_cur_c < pc.wrapping_add(color_stride)
+                                || s_cur_z < pz.wrapping_add(z_stride)
+                            {
+                                scan_ok = false;
+                                break;
+                            }
+                        }
+                        prev_c = Some(s_cur_c);
+                        prev_z = Some(s_cur_z);
+                        let (x_lo, x_hi) = if clip.is_some() {
+                            (
+                                s_cur_c.wrapping_add(clip_left.wrapping_mul(2)),
+                                s_cur_c.wrapping_add(width.wrapping_sub(clip_right).wrapping_mul(2)),
+                            )
+                        } else {
+                            (0u32, u32::MAX)
+                        };
+                        row_spans[num_rows] = Spr2RowSpan {
+                            src_start: r_start,
+                            src_end: r_end,
+                            cur_c: s_cur_c,
+                            cur_z: s_cur_z,
+                            x_clip_lo: x_lo,
+                            x_clip_hi: x_hi,
+                        };
+                        num_rows += 1;
+                    }
+                    0x8000 => {
+                        if count == 0 {
+                            scan_ok = false;
+                            break;
+                        }
+                        let n = count.wrapping_sub(1);
+                        s_cur_c = s_cur_c.wrapping_add(n.wrapping_mul(color_stride));
+                        s_next_c = s_next_c.wrapping_add(count.wrapping_mul(color_stride));
+                        s_cur_z = s_cur_z.wrapping_add(n.wrapping_mul(z_stride));
+                        s_next_z = s_next_z.wrapping_add(count.wrapping_mul(z_stride));
+                    }
+                    0xa000 => break,
+                    _ => {
+                        scan_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            let spr_bytes = s_src.wrapping_sub(spr);
+            if scan_ok
+                && num_rows >= 8
+                && disjoint(c_box_start, c_box, spr, spr_bytes)
+                && disjoint(z_box_start, z_box, spr, spr_bytes)
+            {
+                let active_bands = (num_rows / 4).clamp(2, max_bands);
+                let has_clip = clip.is_some();
+                let base_ptr = crate::iso_parallel::SendSyncPtr(base);
+                let all_ok = AtomicBool::new(true);
+                let rows_slice = &row_spans[..num_rows];
+                crate::iso_parallel::record_sprite_parallel();
+                crate::iso_parallel::dispatch_bands(active_bands, &|band_idx| {
+                    let (r0, r1) =
+                        crate::iso_parallel::band_range_usize(num_rows, active_bands, band_idx);
+                    let b = base_ptr.as_ptr();
+                    let bp = b.add(BLEND as usize) as *const u8;
+                    for row in &rows_slice[r0..r1] {
+                        let mut src = row.src_start;
+                        let mut cur_c = row.cur_c;
+                        let mut cur_z = row.cur_z;
+                        let row_c_limit = row.cur_c.wrapping_add(color_stride);
+                        let x_clip_lo = row.x_clip_lo;
+                        let x_clip_hi = row.x_clip_hi;
+                        while src < row.src_end {
+                            if src.wrapping_add(2) > row.src_end {
+                                all_ok.store(false, Ordering::Relaxed);
+                                return;
+                            }
+                            let word = read_u16_le(b, src);
+                            src = src.wrapping_add(2);
+                            let op = word & 0xe000;
+                            let count = word & 0x1fff;
+                            match op {
+                                0x6000 => {
+                                    let bytes = count << 1;
+                                    cur_c = cur_c.wrapping_add(bytes);
+                                    cur_z = cur_z.wrapping_add(bytes);
+                                }
+                                0x2000 => {
+                                    let span_bytes = count << 1;
+                                    if src.wrapping_add(span_bytes) > row.src_end {
+                                        all_ok.store(false, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    if count == 0 {
+                                        continue;
+                                    }
+                                    let span_end = cur_c.wrapping_add(span_bytes);
+                                    let (left_skip, right_skip) = if has_clip
+                                        && (cur_c < x_clip_lo || span_end >= x_clip_hi)
+                                    {
+                                        if span_end <= x_clip_lo || cur_c >= x_clip_hi {
+                                            src = src.wrapping_add(span_bytes);
+                                            cur_c = span_end;
+                                            cur_z = cur_z.wrapping_add(span_bytes);
+                                            continue;
+                                        }
+                                        let rs = if span_end > x_clip_hi {
+                                            (span_end - x_clip_hi) >> 1
+                                        } else {
+                                            0
+                                        };
+                                        let ls = if cur_c < x_clip_lo {
+                                            (x_clip_lo - cur_c) >> 1
+                                        } else {
+                                            0
+                                        };
+                                        (ls, rs)
+                                    } else {
+                                        (0, 0)
+                                    };
+                                    let vis = count.saturating_sub(left_skip + right_skip);
+                                    let ls_b = left_skip << 1;
+                                    let vis_b = vis << 1;
+                                    let rs_b = right_skip << 1;
+                                    let mut sp = src.wrapping_add(ls_b);
+                                    let mut cp = cur_c.wrapping_add(ls_b);
+                                    let mut zp = cur_z.wrapping_add(ls_b);
+                                    if vis > 0
+                                        && (cp < row.cur_c
+                                            || cp.wrapping_add(vis_b) > row_c_limit
+                                            || !within(cp, vis_b, mem_len)
+                                            || !within(zp, vis_b, mem_len))
+                                    {
+                                        all_ok.store(false, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    for _ in 0..vis {
+                                        let z_idx = u32::from(*b.add(sp as usize));
+                                        let p_idx = u32::from(*b.add(sp as usize + 1));
+                                        let z_new = (read_u16_le(b, z_lut + (z_idx << 1)) as i16 as i32)
+                                            .wrapping_add(z_off);
+                                        let z_dst = read_u16_le(b, zp) as i32;
+                                        if z_new <= z_dst {
+                                            write_u16_le(b, zp, z_new as u32);
+                                            let col = read_u16_le(b, pal + (p_idx << 1));
+                                            write_u16_le(b, cp, col);
+                                        }
+                                        sp = sp.wrapping_add(2);
+                                        cp = cp.wrapping_add(2);
+                                        zp = zp.wrapping_add(2);
+                                    }
+                                    src = sp.wrapping_add(rs_b);
+                                    cur_c = cp.wrapping_add(rs_b);
+                                    cur_z = zp.wrapping_add(rs_b);
+                                }
+                                0x4000 => {
+                                    let raw_bytes = count.wrapping_mul(3);
+                                    let pad_bytes = raw_bytes + (count & 1);
+                                    if src.wrapping_add(pad_bytes) > row.src_end {
+                                        all_ok.store(false, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    let span_bytes = count << 1;
+                                    if count == 0 {
+                                        continue;
+                                    }
+                                    let span_end = cur_c.wrapping_add(span_bytes);
+                                    let (left_skip, right_skip) = if has_clip
+                                        && (cur_c < x_clip_lo || span_end >= x_clip_hi)
+                                    {
+                                        if span_end <= x_clip_lo || cur_c >= x_clip_hi {
+                                            src = src.wrapping_add(raw_bytes);
+                                            src = src.wrapping_add(src & 1);
+                                            cur_c = span_end;
+                                            cur_z = cur_z.wrapping_add(span_bytes);
+                                            continue;
+                                        }
+                                        let rs = if span_end > x_clip_hi {
+                                            (span_end - x_clip_hi) >> 1
+                                        } else {
+                                            0
+                                        };
+                                        let ls = if cur_c < x_clip_lo {
+                                            (x_clip_lo - cur_c) >> 1
+                                        } else {
+                                            0
+                                        };
+                                        (ls, rs)
+                                    } else {
+                                        (0, 0)
+                                    };
+                                    let vis = count.saturating_sub(left_skip + right_skip);
+                                    let ls_2 = left_skip << 1;
+                                    let vis_2 = vis << 1;
+                                    let rs_2 = right_skip << 1;
+                                    let mut sp = src.wrapping_add(left_skip.wrapping_mul(3));
+                                    let mut cp = cur_c.wrapping_add(ls_2);
+                                    let mut zp = cur_z.wrapping_add(ls_2);
+                                    if vis > 0
+                                        && (cp < row.cur_c
+                                            || cp.wrapping_add(vis_2) > row_c_limit
+                                            || !within(cp, vis_2, mem_len)
+                                            || !within(zp, vis_2, mem_len))
+                                    {
+                                        all_ok.store(false, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    for _ in 0..vis {
+                                        let z_idx = u32::from(*b.add(sp as usize));
+                                        let p_idx = u32::from(*b.add(sp as usize + 1));
+                                        let alpha = *b.add(sp as usize + 2);
+                                        let z_new = (read_u16_le(b, z_lut + (z_idx << 1)) as i16 as i32)
+                                            .wrapping_add(z_off);
+                                        let z_dst = read_u16_le(b, zp) as i32;
+                                        if z_new <= z_dst && alpha > 7 {
+                                            write_u16_le(b, zp, z_new as u32);
+                                            let src_c = read_u16_le(b, pal + (p_idx << 1));
+                                            if alpha >= 0xf8 {
+                                                write_u16_le(b, cp, src_c);
+                                            } else {
+                                                let dst_c = read_u16_le(b, cp);
+                                                let t1 = u32::from(alpha & 0x1f) << 5;
+                                                let (blended, _, _, _) =
+                                                    blend_channels(bp, src_c, dst_c, t1);
+                                                write_u16_le(b, cp, blended);
+                                            }
+                                        }
+                                        sp = sp.wrapping_add(3);
+                                        cp = cp.wrapping_add(2);
+                                        zp = zp.wrapping_add(2);
+                                    }
+                                    src = sp.wrapping_add(right_skip.wrapping_mul(3));
+                                    src = src.wrapping_add(src & 1);
+                                    cur_c = cp.wrapping_add(rs_2);
+                                    cur_z = zp.wrapping_add(rs_2);
+                                }
+                                0xa000 => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+                return all_ok.load(Ordering::Relaxed);
+            }
+        }
+        crate::iso_parallel::record_small_fallback();
+    }
     let mut src = spr.wrapping_add(0x10);
     let mut next_c = color_base;
     let mut next_z = z_base;
@@ -7062,14 +7392,14 @@ unsafe fn spr2_decode_row_dry(
     Some(has_pixels)
 }
 
-/// Validated execution matching `0x4ba5c5` (`Spr2DecodeRow`, 8-bit).
+/// Validated execution matching `0x4ba5c5` (`Spr2DecodeRow`, 8-bit) into an arbitrary destination pointer.
 #[inline]
-unsafe fn spr2_decode_row_exec_8(base: *mut u8, state: &mut Spr2State, dst_init: u32) -> u8 {
+unsafe fn spr2_decode_row_exec_8_ptr(base: *const u8, state: &mut Spr2State, dst_base: *mut u8) -> u8 {
     if state.eof != 0 {
         return 0;
     }
     let mut src = state.src;
-    let mut dst = dst_init;
+    let mut dst_off = 0usize;
     let mut seen_row = false;
     let mut has_pixels = 0u8;
 
@@ -7079,14 +7409,14 @@ unsafe fn spr2_decode_row_exec_8(base: *mut u8, state: &mut Spr2State, dst_init:
         src = src.wrapping_add(2);
         match cmd {
             1 => {
-                dst = dst.wrapping_add(count);
+                dst_off += count as usize;
             }
             2 => {
                 let fill = *base.add(src as usize);
                 src = src.wrapping_add(2);
                 if count > 0 {
-                    std::ptr::write_bytes(base.add(dst as usize), fill, count as usize);
-                    dst = dst.wrapping_add(count);
+                    std::ptr::write_bytes(dst_base.add(dst_off), fill, count as usize);
+                    dst_off += count as usize;
                 }
                 has_pixels = 1;
             }
@@ -7094,10 +7424,118 @@ unsafe fn spr2_decode_row_exec_8(base: *mut u8, state: &mut Spr2State, dst_init:
                 if count > 0 {
                     std::ptr::copy_nonoverlapping(
                         base.add(src as usize),
-                        base.add(dst as usize),
+                        dst_base.add(dst_off),
                         count as usize,
                     );
-                    dst = dst.wrapping_add(count);
+                    dst_off += count as usize;
+                }
+                src = src.wrapping_add(count).wrapping_add(1) & !1u32;
+                has_pixels = 1;
+            }
+            4 => {
+                if seen_row {
+                    src = src.wrapping_sub(2);
+                    break;
+                }
+                if count == 2
+                    && *base.add(src as usize) == 5
+                    && *base.add(src as usize + 1) == 0xff
+                {
+                    src = src.wrapping_add(4);
+                }
+                seen_row = true;
+            }
+            5 => {
+                state.eof = 1;
+                break;
+            }
+            9 => {
+                let mut rem = state.rem;
+                if rem == 0 {
+                    if seen_row {
+                        src = src.wrapping_sub(2);
+                        state.rem = count as i32;
+                        break;
+                    }
+                    rem = count as i32;
+                }
+                rem = rem.wrapping_sub(1);
+                if rem < 0 {
+                    rem = 0;
+                }
+                state.rem = rem;
+                if rem != 0 {
+                    src = src.wrapping_sub(2);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    state.src = src;
+    has_pixels
+}
+
+/// Validated execution matching `0x4ba5c5` (`Spr2DecodeRow`, 8-bit).
+#[inline]
+unsafe fn spr2_decode_row_exec_8(base: *mut u8, state: &mut Spr2State, dst_init: u32) -> u8 {
+    spr2_decode_row_exec_8_ptr(base, state, base.add(dst_init as usize))
+}
+
+/// Validated execution matching `0x4ba7cf` (`Spr2DecodePalRow`, 8->16bpp via `[this+0x10]`)
+/// into an arbitrary destination pointer.
+#[inline]
+unsafe fn spr2_decode_row_exec_pal16_ptr(
+    base: *const u8,
+    state: &mut Spr2State,
+    dst_base: *mut u8,
+    pal_base: u32,
+) -> u8 {
+    if state.eof != 0 {
+        return 0;
+    }
+    let pal_ptr = base.add(pal_base as usize);
+    let mut src = state.src;
+    let mut dst_off = 0usize;
+    let mut seen_row = false;
+    let mut has_pixels = 0u8;
+
+    loop {
+        let cmd = *base.add(src as usize);
+        let count = u32::from(*base.add(src as usize + 1));
+        src = src.wrapping_add(2);
+        match cmd {
+            1 => {
+                dst_off += (count as usize) << 1;
+            }
+            2 => {
+                let idx = usize::from(*base.add(src as usize));
+                src = src.wrapping_add(2);
+                if count > 0 {
+                    let b0 = *pal_ptr.add(idx * 2);
+                    let b1 = *pal_ptr.add(idx * 2 + 1);
+                    let mut dp = dst_base.add(dst_off);
+                    for _ in 0..count {
+                        *dp = b0;
+                        *dp.add(1) = b1;
+                        dp = dp.add(2);
+                    }
+                    dst_off += (count as usize) << 1;
+                }
+                has_pixels = 1;
+            }
+            3 => {
+                if count > 0 {
+                    let sp = base.add(src as usize);
+                    let mut dp = dst_base.add(dst_off);
+                    for i in 0..(count as usize) {
+                        let idx = usize::from(*sp.add(i));
+                        let pp = pal_ptr.add(idx * 2);
+                        *dp = *pp;
+                        *dp.add(1) = *pp.add(1);
+                        dp = dp.add(2);
+                    }
+                    dst_off += (count as usize) << 1;
                 }
                 src = src.wrapping_add(count).wrapping_add(1) & !1u32;
                 has_pixels = 1;
@@ -7154,113 +7592,23 @@ unsafe fn spr2_decode_row_exec_pal16(
     dst_init: u32,
     pal_base: u32,
 ) -> u8 {
-    if state.eof != 0 {
-        return 0;
-    }
-    let pal_ptr = base.add(pal_base as usize);
-    let mut src = state.src;
-    let mut dst = dst_init;
-    let mut seen_row = false;
-    let mut has_pixels = 0u8;
-
-    loop {
-        let cmd = *base.add(src as usize);
-        let count = u32::from(*base.add(src as usize + 1));
-        src = src.wrapping_add(2);
-        match cmd {
-            1 => {
-                dst = dst.wrapping_add(count << 1);
-            }
-            2 => {
-                let idx = usize::from(*base.add(src as usize));
-                src = src.wrapping_add(2);
-                if count > 0 {
-                    let b0 = *pal_ptr.add(idx * 2);
-                    let b1 = *pal_ptr.add(idx * 2 + 1);
-                    let mut dp = base.add(dst as usize);
-                    for _ in 0..count {
-                        *dp = b0;
-                        *dp.add(1) = b1;
-                        dp = dp.add(2);
-                    }
-                    dst = dst.wrapping_add(count << 1);
-                }
-                has_pixels = 1;
-            }
-            3 => {
-                if count > 0 {
-                    let sp = base.add(src as usize);
-                    let mut dp = base.add(dst as usize);
-                    for i in 0..(count as usize) {
-                        let idx = usize::from(*sp.add(i));
-                        let pp = pal_ptr.add(idx * 2);
-                        *dp = *pp;
-                        *dp.add(1) = *pp.add(1);
-                        dp = dp.add(2);
-                    }
-                    dst = dst.wrapping_add(count << 1);
-                }
-                src = src.wrapping_add(count).wrapping_add(1) & !1u32;
-                has_pixels = 1;
-            }
-            4 => {
-                if seen_row {
-                    src = src.wrapping_sub(2);
-                    break;
-                }
-                if count == 2
-                    && *base.add(src as usize) == 5
-                    && *base.add(src as usize + 1) == 0xff
-                {
-                    src = src.wrapping_add(4);
-                }
-                seen_row = true;
-            }
-            5 => {
-                state.eof = 1;
-                break;
-            }
-            9 => {
-                let mut rem = state.rem;
-                if rem == 0 {
-                    if seen_row {
-                        src = src.wrapping_sub(2);
-                        state.rem = count as i32;
-                        break;
-                    }
-                    rem = count as i32;
-                }
-                rem = rem.wrapping_sub(1);
-                if rem < 0 {
-                    rem = 0;
-                }
-                state.rem = rem;
-                if rem != 0 {
-                    src = src.wrapping_sub(2);
-                }
-                break;
-            }
-            _ => break,
-        }
-    }
-    state.src = src;
-    has_pixels
+    spr2_decode_row_exec_pal16_ptr(base, state, base.add(dst_init as usize), pal_base)
 }
 
-/// Pre-validated inner span for `op = 41` (`0x4c4aee`) with ARM64 NEON 16-pixel `0xff` skip.
+/// Pre-validated inner span for `op = 41` (`0x4c4aee`) with ARM64 NEON 16-pixel `0xff` skip,
+/// reading from caller-provided `mask_ptr` / `src_c_ptr` (guest global or worker stack-local).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn iso_z_mask_span_unchecked(
+unsafe fn iso_z_mask_span_unchecked_ptr(
     base: *mut u8,
-    mask_base: u32,
+    mask_ptr: *mut u8,
     dst_z_base: u32,
     src_z_base: u32,
     dst_c_base: u32,
-    src_c_base: u32,
+    src_c_ptr: *const u8,
     count: u32,
     z_bias: i32,
 ) {
-    let mask_ptr = base.add(mask_base as usize);
     let mut i = 0u32;
 
     #[cfg(target_arch = "aarch64")]
@@ -7283,8 +7631,10 @@ unsafe fn iso_z_mask_span_unchecked(
                     let z_test = sz.wrapping_add(z_bias);
                     if z_test <= dz + 1 {
                         write_u16_le(base, dst_z_base + off2, z_test as u32);
-                        let px = read_u16_le(base, src_c_base + off2);
-                        write_u16_le(base, dst_c_base + off2, px);
+                        let p = src_c_ptr.add(off2 as usize);
+                        let dp = base.add((dst_c_base + off2) as usize);
+                        *dp = *p;
+                        *dp.add(1) = *p.add(1);
                     }
                 }
                 i += 1;
@@ -7302,12 +7652,39 @@ unsafe fn iso_z_mask_span_unchecked(
             let z_test = sz.wrapping_add(z_bias);
             if z_test <= dz + 1 {
                 write_u16_le(base, dst_z_base + off2, z_test as u32);
-                let px = read_u16_le(base, src_c_base + off2);
-                write_u16_le(base, dst_c_base + off2, px);
+                let p = src_c_ptr.add(off2 as usize);
+                let dp = base.add((dst_c_base + off2) as usize);
+                *dp = *p;
+                *dp.add(1) = *p.add(1);
             }
         }
         i += 1;
     }
+}
+
+/// Pre-validated inner span for `op = 41` (`0x4c4aee`) with ARM64 NEON 16-pixel `0xff` skip.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn iso_z_mask_span_unchecked(
+    base: *mut u8,
+    mask_base: u32,
+    dst_z_base: u32,
+    src_z_base: u32,
+    dst_c_base: u32,
+    src_c_base: u32,
+    count: u32,
+    z_bias: i32,
+) {
+    iso_z_mask_span_unchecked_ptr(
+        base,
+        base.add(mask_base as usize),
+        dst_z_base,
+        src_z_base,
+        dst_c_base,
+        base.add(src_c_base as usize),
+        count,
+        z_bias,
+    );
 }
 
 /// Pre-validated inner span for `op = 42` (`0x49ee29`) with ARM64 NEON 16-pixel `0xff` skip.
@@ -7582,7 +7959,44 @@ fn iso_z_mask_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
         return fb(8);
     }
 
+    // Precompute horizontal-band split points for `--parallel-iso` so Pass 1 snapshots
+    // each band's starting `(m_dry, c_dry)` states in a single pass with zero extra scans.
+    let par_enabled = crate::iso_parallel::is_parallel_iso_enabled();
+    let max_bands = if par_enabled {
+        crate::iso_parallel::pool_max_bands()
+    } else {
+        1
+    };
+    let try_par_bands = if par_enabled
+        && max_bands >= 2
+        && rows >= 8
+        && has_span
+        && u64::from(rows as u32) * u64::from(span_count) >= 1024
+        && c_stride_b > 0
+        && z_stride_b > 0
+        && (c_stride_b as u32) >= span_count.wrapping_mul(2)
+        && (z_stride_b as u32) >= span_count.wrapping_mul(2)
+    {
+        ((rows as usize) / 4).clamp(2, max_bands)
+    } else {
+        0
+    };
+    let mut par_band_starts = [0u32; 5];
+    let mut par_band_states = [(m_dry, c_dry); 4];
+    let mut par_next_band = 0usize;
+    if try_par_bands >= 2 {
+        for b in 0..try_par_bands {
+            let (r0, r1) = crate::iso_parallel::band_range_usize(rows as usize, try_par_bands, b);
+            par_band_starts[b] = r0 as u32;
+            par_band_starts[b + 1] = r1 as u32;
+        }
+    }
+
     for r in 0..(rows as u32) {
+        if try_par_bands >= 2 && par_next_band < try_par_bands && r == par_band_starts[par_next_band] {
+            par_band_states[par_next_band] = (m_dry, c_dry);
+            par_next_band += 1;
+        }
         let Some(al) = (unsafe {
             spr2_decode_row_dry(
                 base,
@@ -7728,59 +8142,155 @@ fn iso_z_mask_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
         }
     }
 
-    // Pass 2: execute validated sprite rows atomically.
-    unsafe {
-        let mut m_st = m_init;
-        let mut c_st = c_init;
-        if clip_top > 0 {
-            spr2_skip_exec(base, &mut m_st, clip_top);
-            spr2_skip_exec(base, &mut c_st, clip_top);
+    // Pass 2: execute validated sprite rows atomically (parallel horizontal bands when `--parallel-iso`).
+    let can_run_par = if try_par_bands >= 2 && first_active_row.is_some() {
+        let mask_ok = match mask_w_range {
+            Some((lo, hi)) => lo >= u64::from(MASK_BUF) && hi <= u64::from(MASK_BUF) + 4096,
+            None => true,
+        };
+        let color_ok = match color_w_range {
+            Some((lo, hi)) => lo >= u64::from(COLOR_BUF) && hi <= u64::from(COLOR_BUF) + 8192,
+            None => true,
+        };
+        if mask_ok && color_ok {
+            // Verify initial guest MASK_BUF span is all 0xff (always true in Sims.exe),
+            // guaranteeing worker stack-local `[0xff; 4096]` is 100% bit-exact.
+            let check_len = match mask_w_range {
+                Some((_, hi)) => (hi - u64::from(MASK_BUF)) as usize,
+                None => 0,
+            };
+            let init_slice = unsafe {
+                std::slice::from_raw_parts(base.add(MASK_BUF as usize), check_len)
+            };
+            init_slice.iter().all(|&b| b == 0xff)
+        } else {
+            false
         }
-        let mut dst_c = dst_color_0;
-        let mut dst_z = dst_z_0;
-        let mut y_cur = y_cur_init;
+    } else {
+        false
+    };
+
+    if can_run_par {
+        let base_ptr = crate::iso_parallel::SendSyncPtr(base);
         let x0 = clip_left as u32;
         let x0_2 = x0 << 1;
+        crate::iso_parallel::record_zmask_parallel();
+        crate::iso_parallel::dispatch_bands(try_par_bands, &|band_idx| {
+            let r_start = par_band_starts[band_idx];
+            let r_end = par_band_starts[band_idx + 1];
+            let (mut m_st, mut c_st) = par_band_states[band_idx];
+            let b = base_ptr.as_ptr();
+            let mut local_mask = [0xffu8; 4096];
+            let mut local_color = [0u8; 8192];
+            let mut dst_c = dst_color_0.wrapping_add((r_start as i32).wrapping_mul(c_stride_b) as u32);
+            let mut dst_z = dst_z_0.wrapping_add((r_start as i32).wrapping_mul(z_stride_b) as u32);
+            let mut y_cur = y_cur_init.wrapping_add(r_start as i32);
 
-        for _ in 0..(rows as u32) {
-            let al = spr2_decode_row_exec_8(base, &mut m_st, MASK_BUF);
-            if al != 1 {
-                spr2_skip_exec(base, &mut c_st, 1);
-            } else {
-                let _ = spr2_decode_row_exec_pal16(base, &mut c_st, COLOR_BUF, pal_base);
-                let z_idx = base_z_idx.wrapping_sub(y_cur);
-                let z_val = read_u16_le(base, row_tbl.wrapping_add((z_idx as u32) << 1)) as i16 as i32;
-                let z_bias = z_val.wrapping_add(total_z_add);
-                if has_span {
-                    iso_z_mask_span_unchecked(
-                        base,
-                        MASK_BUF.wrapping_add(x0),
-                        dst_z.wrapping_add(x0_2),
-                        src_z_row.wrapping_add(x0_2),
-                        dst_c.wrapping_add(x0_2),
-                        COLOR_BUF.wrapping_add(x0_2),
-                        span_count,
-                        z_bias,
-                    );
-                }
-                if clip_left > 0 {
-                    std::ptr::write_bytes(base.add(MASK_BUF as usize), 0xff, clip_left as usize);
-                }
-                if clip_right > 0 {
-                    std::ptr::write_bytes(
-                        base.add(MASK_BUF.wrapping_add(x_end as u32) as usize),
-                        0xff,
-                        clip_right as usize,
-                    );
+            unsafe {
+                for _ in r_start..r_end {
+                    let al = spr2_decode_row_exec_8_ptr(b, &mut m_st, local_mask.as_mut_ptr());
+                    if al != 1 {
+                        spr2_skip_exec(b, &mut c_st, 1);
+                    } else {
+                        let _ = spr2_decode_row_exec_pal16_ptr(
+                            b,
+                            &mut c_st,
+                            local_color.as_mut_ptr(),
+                            pal_base,
+                        );
+                        let z_idx = base_z_idx.wrapping_sub(y_cur);
+                        let z_val =
+                            read_u16_le(b, row_tbl.wrapping_add((z_idx as u32) << 1)) as i16 as i32;
+                        let z_bias = z_val.wrapping_add(total_z_add);
+                        iso_z_mask_span_unchecked_ptr(
+                            b,
+                            local_mask.as_mut_ptr().add(x0 as usize),
+                            dst_z.wrapping_add(x0_2),
+                            src_z_row.wrapping_add(x0_2),
+                            dst_c.wrapping_add(x0_2),
+                            local_color.as_ptr().add(x0_2 as usize),
+                            span_count,
+                            z_bias,
+                        );
+                        if clip_left > 0 {
+                            std::ptr::write_bytes(local_mask.as_mut_ptr(), 0xff, clip_left as usize);
+                        }
+                        if clip_right > 0 {
+                            std::ptr::write_bytes(
+                                local_mask.as_mut_ptr().add(x_end as usize),
+                                0xff,
+                                clip_right as usize,
+                            );
+                        }
+                    }
+                    y_cur = y_cur.wrapping_add(1);
+                    dst_c = dst_c.wrapping_add(c_stride_b as u32);
+                    dst_z = dst_z.wrapping_add(z_stride_b as u32);
                 }
             }
-            y_cur = y_cur.wrapping_add(1);
-            dst_c = dst_c.wrapping_add(c_stride_b as u32);
-            dst_z = dst_z.wrapping_add(z_stride_b as u32);
+        });
+        unsafe {
+            m_dry.store(base, mask_spr);
+            c_dry.store(base, color_spr);
         }
+    } else {
+        if par_enabled {
+            crate::iso_parallel::record_small_fallback();
+        }
+        unsafe {
+            let mut m_st = m_init;
+            let mut c_st = c_init;
+            if clip_top > 0 {
+                spr2_skip_exec(base, &mut m_st, clip_top);
+                spr2_skip_exec(base, &mut c_st, clip_top);
+            }
+            let mut dst_c = dst_color_0;
+            let mut dst_z = dst_z_0;
+            let mut y_cur = y_cur_init;
+            let x0 = clip_left as u32;
+            let x0_2 = x0 << 1;
 
-        m_st.store(base, mask_spr);
-        c_st.store(base, color_spr);
+            for _ in 0..(rows as u32) {
+                let al = spr2_decode_row_exec_8(base, &mut m_st, MASK_BUF);
+                if al != 1 {
+                    spr2_skip_exec(base, &mut c_st, 1);
+                } else {
+                    let _ = spr2_decode_row_exec_pal16(base, &mut c_st, COLOR_BUF, pal_base);
+                    let z_idx = base_z_idx.wrapping_sub(y_cur);
+                    let z_val =
+                        read_u16_le(base, row_tbl.wrapping_add((z_idx as u32) << 1)) as i16 as i32;
+                    let z_bias = z_val.wrapping_add(total_z_add);
+                    if has_span {
+                        iso_z_mask_span_unchecked(
+                            base,
+                            MASK_BUF.wrapping_add(x0),
+                            dst_z.wrapping_add(x0_2),
+                            src_z_row.wrapping_add(x0_2),
+                            dst_c.wrapping_add(x0_2),
+                            COLOR_BUF.wrapping_add(x0_2),
+                            span_count,
+                            z_bias,
+                        );
+                    }
+                    if clip_left > 0 {
+                        std::ptr::write_bytes(base.add(MASK_BUF as usize), 0xff, clip_left as usize);
+                    }
+                    if clip_right > 0 {
+                        std::ptr::write_bytes(
+                            base.add(MASK_BUF.wrapping_add(x_end as u32) as usize),
+                            0xff,
+                            clip_right as usize,
+                        );
+                    }
+                }
+                y_cur = y_cur.wrapping_add(1);
+                dst_c = dst_c.wrapping_add(c_stride_b as u32);
+                dst_z = dst_z.wrapping_add(z_stride_b as u32);
+            }
+
+            m_st.store(base, mask_spr);
+            c_st.store(base, color_spr);
+        }
     }
 
     ZMASK_WHOLE_OK.fetch_add(1, Ordering::Relaxed);
@@ -9089,145 +9599,268 @@ fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
     let z_wall_bytes = z_wall_u16.to_le_bytes();
     let cp_u = color_pitch as u32;
     let zp_u = z_pitch as u32;
-    unsafe {
-        for c in &cols[..num_cols] {
-            let list_ptr = this.wrapping_add(0xe0 + u32::from(c.col_idx) * 20);
 
-            // 1. IsoUvSpan (`0x49d914`): updates `list[+0x0c/+0x10]` and wall entry structs.
-            if has_walls {
-                if c.span_h > 0 {
-                    write_u32_le(base, list_ptr + 0x0c, c.wall_cur_start);
-                    write_u32_le(base, list_ptr + 0x10, c.wall_cur_end);
-                    if c.wall_cur_start != c.wall_cur_end {
-                        let span_f = f64::from(c.span_h);
-                        let mut cur = c.wall_cur_start;
-                        while cur < c.wall_cur_end {
-                            let entry_x = (read_u32_le(base, cur + 0x0c) as i32).wrapping_add(c.x);
-                            write_u32_le(base, cur + 0x1c, entry_x as u32);
-                            let t_f32 = read_f32_bits(base, cur + 0x10);
-                            let dy_e = ((span_f * f64::from(t_f32)) as i64) as i32;
-                            write_u32_le(base, cur + 0x18, dy_e.wrapping_add(c.y_unclipped) as u32);
-                            let mut entry_h = read_u32_le(base, cur + 0x08) as i32;
-                            if dec_wall_h != 0 {
-                                entry_h = entry_h.wrapping_sub(1);
-                                if entry_h == 0 {
-                                    entry_h = 1;
-                                }
-                            }
-                            write_u32_le(base, cur + 0x24, entry_h as u32);
-                            let mut u_idx = (c.u_val.wrapping_add(c.u_step.wrapping_mul(dy_e)) >> 8)
-                                .wrapping_add(read_u32_le(base, cur + 0x14) as i32);
-                            if u_idx < 0 {
-                                u_idx = 0;
-                            } else if u_idx >= tex_u_max {
-                                u_idx = tex_u_max - 1;
-                            }
-                            let mut v_idx = c.v_val.wrapping_add(c.v_step.wrapping_mul(dy_e)) >> 8;
-                            if v_idx < 0 {
-                                v_idx = 0;
-                            } else if v_idx >= tex_v_max {
-                                v_idx = tex_v_max - 1;
-                            }
-                            let row = read_u32_le(base, tex_rows_0.wrapping_add((v_idx as u32) << 2));
-                            let px = read_u16_le(base, row.wrapping_add((u_idx as u32) << 4));
-                            write_u16_le(base, cur + 0x20, px);
-                            cur += 40;
-                        }
-                    }
-                } else {
+    if crate::iso_parallel::is_parallel_iso_enabled() && !has_walls {
+        // 1. When `!has_walls`, `IsoUvSpan` only resets `list[+0x0c/+0x10]` when `clipped` (~0.5 us),
+        //    leaving ~95% of the tile time in pure floor pixel + Z writes. Collect exact
+        //    [y_min, y_max) and [x_min, x_max_end) bounds for horizontal-band splitting.
+        let mut y_min = i32::MAX;
+        let mut y_max = i32::MIN;
+        let mut x_min = i32::MAX;
+        let mut x_max_end = i32::MIN;
+        let mut work_px = 0u64;
+
+        unsafe {
+            for c in &cols[..num_cols] {
+                if clipped {
+                    let list_ptr = this.wrapping_add(0xe0 + u32::from(c.col_idx) * 20);
                     let end_p = read_u32_le(base, list_ptr + 0x04);
                     write_u32_le(base, list_ptr + 0x0c, end_p);
                     write_u32_le(base, list_ptr + 0x10, end_p);
                 }
-            } else if clipped {
-                // In `0x49dc44`, `0x49d914` is still called when `[this+0x370] == 0` and resets cur_start/end.
-                let end_p = read_u32_le(base, list_ptr + 0x04);
-                write_u32_le(base, list_ptr + 0x0c, end_p);
-                write_u32_le(base, list_ptr + 0x10, end_p);
-            }
-
-            // 2. IsoFloorSpan (`0x49db98`): single-pass 4-pixel RGB565 + 8-byte Z fill.
-            if c.h_draw > 0 {
-                let mut u_cur = c.u_draw;
-                let mut v_cur = c.v_draw;
-                let u_step = c.u_step;
-                let v_step = c.v_step;
-                let mut parity = c.y_draw.wrapping_add(c.h_draw) & 1;
-                let mut dc = color_base
-                    .wrapping_add((c.y_draw.wrapping_mul(color_pitch)) as u32)
-                    .wrapping_add((c.x.wrapping_mul(2)) as u32);
-                let mut dz = z_base
-                    .wrapping_add((c.y_draw.wrapping_mul(z_pitch)) as u32)
-                    .wrapping_add((c.x.wrapping_mul(2)) as u32);
-
-                for _ in 0..(c.h_draw as u32) {
-                    let ui = u_cur >> 8;
-                    let vi = v_cur >> 8;
-                    u_cur = u_cur.wrapping_add(u_step);
-                    v_cur = v_cur.wrapping_add(v_step);
-                    let row = *tex_row_cache.get_unchecked(vi as usize);
-                    let tex_addr = row.wrapping_add(((parity + ui * 2) as u32) << 3);
-                    std::ptr::copy_nonoverlapping(
-                        base.add(tex_addr as usize),
-                        base.add(dc as usize),
-                        8,
-                    );
-                    write_u32_le(base, dz, z0);
-                    write_u32_le(base, dz.wrapping_add(4), z1);
-                    parity ^= 1;
-                    dc = dc.wrapping_add(cp_u);
-                    dz = dz.wrapping_add(zp_u);
+                if c.h_draw > 0 {
+                    y_min = y_min.min(c.y_draw);
+                    y_max = y_max.max(c.y_draw.saturating_add(c.h_draw));
+                    x_min = x_min.min(c.x);
+                    x_max_end = x_max_end.max(c.x.saturating_add(4));
+                    work_px += (c.h_draw as u64) * 4;
                 }
             }
+        }
 
-            // 3. IsoWallCols (`0x49da72`): vertical wall color + Z columns drawn over floor.
-            if has_walls && !use_alt && c.span_h > 0 && c.wall_cur_start != c.wall_cur_end {
-                let mut cur = c.wall_cur_start;
-                while cur < c.wall_cur_end {
-                    let y_bot = read_u32_le(base, cur + 0x18) as i32;
-                    let x = read_u32_le(base, cur + 0x1c) as i32;
-                    let color = (read_u16_le(base, cur + 0x20) as u16).to_le_bytes();
-                    let h = read_u32_le(base, cur + 0x24) as i32;
-                    let (y_start, mut count) = if clipped {
-                        let y_top = y_bot.wrapping_sub(h).wrapping_add(1);
-                        if x < 0 || x >= clip_x_max || y_bot < clip_y_min || y_top >= clip_y_max {
-                            cur += 40;
-                            continue;
-                        }
-                        let y0 = y_top.max(clip_y_min);
-                        let y1 = y_bot.min(clip_y_max - 1);
-                        if y1 < y0 {
-                            cur += 40;
-                            continue;
-                        }
-                        (y1, (y1 - y0 + 1) as u32)
-                    } else {
-                        if h <= 0 {
-                            cur += 40;
-                            continue;
-                        }
-                        (y_bot, h as u32)
-                    };
-                    let mut c_addr = color_base
-                        .wrapping_add((y_start as u32).wrapping_mul(cp_u))
-                        .wrapping_add((x as u32) << 1);
-                    let mut z_addr = z_base
-                        .wrapping_add((y_start as u32).wrapping_mul(zp_u))
-                        .wrapping_add((x as u32) << 1);
-                    while count > 0 {
-                        let cp = base.add(c_addr as usize);
-                        *cp = color[0];
-                        *cp.add(1) = color[1];
-                        let zp = base.add(z_addr as usize);
-                        *zp = z_wall_bytes[0];
-                        *zp.add(1) = z_wall_bytes[1];
-                        count -= 1;
-                        if count > 0 {
-                            c_addr = c_addr.wrapping_sub(cp_u);
-                            z_addr = z_addr.wrapping_sub(zp_u);
+        let max_bands = crate::iso_parallel::pool_max_bands();
+        let span_rows = if y_max > y_min {
+            y_max.saturating_sub(y_min)
+        } else {
+            0
+        };
+        let row_span_bytes = if x_max_end > x_min {
+            i64::from(x_max_end - x_min) * 2
+        } else {
+            0
+        };
+        let row_disjoint = color_pitch > 0
+            && z_pitch > 0
+            && row_span_bytes <= i64::from(color_pitch.min(z_pitch));
+
+        let cols_slice = &cols[..num_cols];
+        let base_ptr = crate::iso_parallel::SendSyncPtr(base);
+        let run_band = |band_y0: i32, band_y1: i32| {
+            let b = base_ptr.as_ptr();
+            unsafe {
+                for c in cols_slice {
+                    // IsoFloorSpan (`0x49db98`) clipped to [band_y0, band_y1).
+                    if c.h_draw > 0 {
+                        let col_y0 = c.y_draw;
+                        let col_y1 = c.y_draw.wrapping_add(c.h_draw);
+                        let y0 = col_y0.max(band_y0);
+                        let y1 = col_y1.min(band_y1);
+                        if y0 < y1 {
+                            let dy = y0.wrapping_sub(col_y0);
+                            let mut u_cur = c.u_draw.wrapping_add(c.u_step.wrapping_mul(dy));
+                            let mut v_cur = c.v_draw.wrapping_add(c.v_step.wrapping_mul(dy));
+                            let u_step = c.u_step;
+                            let v_step = c.v_step;
+                            let mut parity =
+                                c.y_draw.wrapping_add(c.h_draw).wrapping_add(dy) & 1;
+                            let mut dc = color_base
+                                .wrapping_add((y0.wrapping_mul(color_pitch)) as u32)
+                                .wrapping_add((c.x.wrapping_mul(2)) as u32);
+                            let mut dz = z_base
+                                .wrapping_add((y0.wrapping_mul(z_pitch)) as u32)
+                                .wrapping_add((c.x.wrapping_mul(2)) as u32);
+
+                            for _ in 0..((y1 - y0) as u32) {
+                                let ui = u_cur >> 8;
+                                let vi = v_cur >> 8;
+                                u_cur = u_cur.wrapping_add(u_step);
+                                v_cur = v_cur.wrapping_add(v_step);
+                                let row = *tex_row_cache.get_unchecked(vi as usize);
+                                let tex_addr = row.wrapping_add(((parity + ui * 2) as u32) << 3);
+                                std::ptr::copy_nonoverlapping(
+                                    b.add(tex_addr as usize),
+                                    b.add(dc as usize),
+                                    8,
+                                );
+                                write_u32_le(b, dz, z0);
+                                write_u32_le(b, dz.wrapping_add(4), z1);
+                                parity ^= 1;
+                                dc = dc.wrapping_add(cp_u);
+                                dz = dz.wrapping_add(zp_u);
+                            }
                         }
                     }
-                    cur += 40;
+                }
+            }
+        };
+
+        if max_bands >= 2 && span_rows >= 12 && work_px >= 1024 && row_disjoint {
+            let active_bands = ((span_rows / 4) as usize).clamp(2, max_bands);
+            crate::iso_parallel::record_floor_parallel();
+            crate::iso_parallel::dispatch_bands(active_bands, &|band_idx| {
+                let (by0, by1) =
+                    crate::iso_parallel::band_range_i32(y_min, y_max, active_bands, band_idx);
+                run_band(by0, by1);
+            });
+        } else {
+            crate::iso_parallel::record_small_fallback();
+            if y_max > y_min {
+                run_band(y_min, y_max);
+            }
+        }
+    } else {
+        unsafe {
+            for c in &cols[..num_cols] {
+                let list_ptr = this.wrapping_add(0xe0 + u32::from(c.col_idx) * 20);
+
+                // 1. IsoUvSpan (`0x49d914`): updates `list[+0x0c/+0x10]` and wall entry structs.
+                if has_walls {
+                    if c.span_h > 0 {
+                        write_u32_le(base, list_ptr + 0x0c, c.wall_cur_start);
+                        write_u32_le(base, list_ptr + 0x10, c.wall_cur_end);
+                        if c.wall_cur_start != c.wall_cur_end {
+                            let span_f = f64::from(c.span_h);
+                            let mut cur = c.wall_cur_start;
+                            while cur < c.wall_cur_end {
+                                let entry_x =
+                                    (read_u32_le(base, cur + 0x0c) as i32).wrapping_add(c.x);
+                                write_u32_le(base, cur + 0x1c, entry_x as u32);
+                                let t_f32 = read_f32_bits(base, cur + 0x10);
+                                let dy_e = ((span_f * f64::from(t_f32)) as i64) as i32;
+                                write_u32_le(
+                                    base,
+                                    cur + 0x18,
+                                    dy_e.wrapping_add(c.y_unclipped) as u32,
+                                );
+                                let mut entry_h = read_u32_le(base, cur + 0x08) as i32;
+                                if dec_wall_h != 0 {
+                                    entry_h = entry_h.wrapping_sub(1);
+                                    if entry_h == 0 {
+                                        entry_h = 1;
+                                    }
+                                }
+                                write_u32_le(base, cur + 0x24, entry_h as u32);
+                                let mut u_idx = (c.u_val.wrapping_add(c.u_step.wrapping_mul(dy_e))
+                                    >> 8)
+                                    .wrapping_add(read_u32_le(base, cur + 0x14) as i32);
+                                if u_idx < 0 {
+                                    u_idx = 0;
+                                } else if u_idx >= tex_u_max {
+                                    u_idx = tex_u_max - 1;
+                                }
+                                let mut v_idx =
+                                    c.v_val.wrapping_add(c.v_step.wrapping_mul(dy_e)) >> 8;
+                                if v_idx < 0 {
+                                    v_idx = 0;
+                                } else if v_idx >= tex_v_max {
+                                    v_idx = tex_v_max - 1;
+                                }
+                                let row =
+                                    read_u32_le(base, tex_rows_0.wrapping_add((v_idx as u32) << 2));
+                                let px = read_u16_le(base, row.wrapping_add((u_idx as u32) << 4));
+                                write_u16_le(base, cur + 0x20, px);
+                                cur += 40;
+                            }
+                        }
+                    } else {
+                        let end_p = read_u32_le(base, list_ptr + 0x04);
+                        write_u32_le(base, list_ptr + 0x0c, end_p);
+                        write_u32_le(base, list_ptr + 0x10, end_p);
+                    }
+                } else if clipped {
+                    // In `0x49dc44`, `0x49d914` is still called when `[this+0x370] == 0` and resets cur_start/end.
+                    let end_p = read_u32_le(base, list_ptr + 0x04);
+                    write_u32_le(base, list_ptr + 0x0c, end_p);
+                    write_u32_le(base, list_ptr + 0x10, end_p);
+                }
+
+                // 2. IsoFloorSpan (`0x49db98`): single-pass 4-pixel RGB565 + 8-byte Z fill.
+                if c.h_draw > 0 {
+                    let mut u_cur = c.u_draw;
+                    let mut v_cur = c.v_draw;
+                    let u_step = c.u_step;
+                    let v_step = c.v_step;
+                    let mut parity = c.y_draw.wrapping_add(c.h_draw) & 1;
+                    let mut dc = color_base
+                        .wrapping_add((c.y_draw.wrapping_mul(color_pitch)) as u32)
+                        .wrapping_add((c.x.wrapping_mul(2)) as u32);
+                    let mut dz = z_base
+                        .wrapping_add((c.y_draw.wrapping_mul(z_pitch)) as u32)
+                        .wrapping_add((c.x.wrapping_mul(2)) as u32);
+
+                    for _ in 0..(c.h_draw as u32) {
+                        let ui = u_cur >> 8;
+                        let vi = v_cur >> 8;
+                        u_cur = u_cur.wrapping_add(u_step);
+                        v_cur = v_cur.wrapping_add(v_step);
+                        let row = *tex_row_cache.get_unchecked(vi as usize);
+                        let tex_addr = row.wrapping_add(((parity + ui * 2) as u32) << 3);
+                        std::ptr::copy_nonoverlapping(
+                            base.add(tex_addr as usize),
+                            base.add(dc as usize),
+                            8,
+                        );
+                        write_u32_le(base, dz, z0);
+                        write_u32_le(base, dz.wrapping_add(4), z1);
+                        parity ^= 1;
+                        dc = dc.wrapping_add(cp_u);
+                        dz = dz.wrapping_add(zp_u);
+                    }
+                }
+
+                // 3. IsoWallCols (`0x49da72`): vertical wall color + Z columns drawn over floor.
+                if has_walls && !use_alt && c.span_h > 0 && c.wall_cur_start != c.wall_cur_end {
+                    let mut cur = c.wall_cur_start;
+                    while cur < c.wall_cur_end {
+                        let y_bot = read_u32_le(base, cur + 0x18) as i32;
+                        let x = read_u32_le(base, cur + 0x1c) as i32;
+                        let color = (read_u16_le(base, cur + 0x20) as u16).to_le_bytes();
+                        let h = read_u32_le(base, cur + 0x24) as i32;
+                        let (y_start, mut count) = if clipped {
+                            let y_top = y_bot.wrapping_sub(h).wrapping_add(1);
+                            if x < 0
+                                || x >= clip_x_max
+                                || y_bot < clip_y_min
+                                || y_top >= clip_y_max
+                            {
+                                cur += 40;
+                                continue;
+                            }
+                            let y0 = y_top.max(clip_y_min);
+                            let y1 = y_bot.min(clip_y_max - 1);
+                            if y1 < y0 {
+                                cur += 40;
+                                continue;
+                            }
+                            (y1, (y1 - y0 + 1) as u32)
+                        } else {
+                            if h <= 0 {
+                                cur += 40;
+                                continue;
+                            }
+                            (y_bot, h as u32)
+                        };
+                        let mut c_addr = color_base
+                            .wrapping_add((y_start as u32).wrapping_mul(cp_u))
+                            .wrapping_add((x as u32) << 1);
+                        let mut z_addr = z_base
+                            .wrapping_add((y_start as u32).wrapping_mul(zp_u))
+                            .wrapping_add((x as u32) << 1);
+                        while count > 0 {
+                            let cp = base.add(c_addr as usize);
+                            *cp = color[0];
+                            *cp.add(1) = color[1];
+                            let zp = base.add(z_addr as usize);
+                            *zp = z_wall_bytes[0];
+                            *zp.add(1) = z_wall_bytes[1];
+                            count -= 1;
+                            if count > 0 {
+                                c_addr = c_addr.wrapping_sub(cp_u);
+                                z_addr = z_addr.wrapping_sub(zp_u);
+                            }
+                        }
+                        cur += 40;
+                    }
                 }
             }
         }
@@ -10988,5 +11621,893 @@ mod tests {
             0x07E0,
             "stale win+0x1ec or Pass 0 leaked red into world_fb during g_scrolling!"
         );
+    }
+
+    static PAR_ISO_TEST_MU: Mutex<()> = Mutex::new(());
+
+    struct ParIsoGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+    impl ParIsoGuard {
+        fn lock() -> Self {
+            let g = PAR_ISO_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
+            crate::iso_parallel::set_parallel_iso_enabled(false);
+            Self { _lock: g }
+        }
+    }
+    impl Drop for ParIsoGuard {
+        fn drop(&mut self) {
+            crate::iso_parallel::set_parallel_iso_enabled(false);
+        }
+    }
+
+    #[test]
+    fn parallel_iso_pool_rapid_stress_and_park_wakeup() {
+        for iter in 0..200usize {
+            let bands = 1 + (iter % 4);
+            let active = bands.clamp(1, crate::iso_parallel::pool_max_bands());
+            let out = std::sync::Mutex::new([0u32; 4]);
+            crate::iso_parallel::dispatch_bands(active, &|b| {
+                let (r0, r1) = crate::iso_parallel::band_range_usize(137, active, b);
+                let mut sum = 0u32;
+                for r in r0..r1 {
+                    sum = sum.wrapping_add((r as u32) * 3 + 1);
+                }
+                out.lock().unwrap()[b] = sum;
+            });
+            let results = *out.lock().unwrap();
+            let got: u32 = results[..active].iter().copied().sum();
+            let expected: u32 = (0..137u32).map(|r| r * 3 + 1).sum();
+            assert_eq!(got, expected, "mismatch on iter={iter} bands={active}");
+            if iter == 100 {
+                // Allow workers to exhaust spin budget and park on Condvar, then wake cleanly.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_iso_floor_tile_bit_exact_parity() {
+        let _guard = ParIsoGuard::lock();
+        struct MockHost {
+            regs: [u32; 16],
+            mem: Vec<u8>,
+        }
+        impl KernelHost for MockHost {
+            fn k_get_reg(&mut self, idx: usize) -> u32 {
+                self.regs[idx]
+            }
+            fn k_set_reg(&mut self, idx: usize, val: u32) {
+                self.regs[idx] = val;
+            }
+            fn k_mem(&mut self) -> &[u8] {
+                &self.mem
+            }
+            fn k_mem_mut(&mut self) -> &mut [u8] {
+                &mut self.mem
+            }
+        }
+
+        let this_va = 0x1c000u32;
+        let heights_va = 0x1b000u32;
+        let tex_rows_0 = 0x14000u32;
+        let color_fb = 0x100000u32;
+        let z_fb = 0x200000u32;
+        let esp = 0x8000u32;
+
+        // Test matrix: (clipped, zoom, has_walls, clip_rect [top,left,bottom,right], x_base, y_base)
+        // Covers: zoom 3 (128px wide, ~70 rows -> 4 bands), prime clip heights (uneven bands),
+        // tiny 3-row clipped sliver (< num_workers fallback), unclipped with walls, interleaved heap.
+        let cases: &[(bool, u32, bool, [u16; 4], i32, i32)] = &[
+            (false, 3, true, [0, 0, 300, 400], 80, 160),
+            (true, 3, true, [111, 90, 148, 200], 80, 160), // 37 rows (prime) + X/Y clip + walls
+            (true, 3, false, [100, 60, 173, 220], 80, 160), // 73 rows, no walls
+            (true, 2, true, [140, 80, 143, 180], 80, 160), // 3 rows (< num_workers -> 1-core fallback)
+            (false, 1, false, [0, 0, 300, 400], 40, 100),  // small zoom=1
+        ];
+
+        let floor_par_before = crate::iso_parallel::parallel_iso_stats().0;
+
+        for &(clipped, zoom, has_walls, clip_rect, x_base, y_base) in cases {
+            let init_mem = |mem: &mut [u8]| {
+                mem.fill(0x5a);
+                let pitch = 800u32; // 400 px * 2 bytes
+                put_u32(mem, 0x6f0bbc, pitch);
+                put_u16(mem, 0x6f0bc0, clip_rect[0]);
+                put_u16(mem, 0x6f0bc2, clip_rect[1]);
+                put_u16(mem, 0x6f0bc4, clip_rect[2]);
+                put_u16(mem, 0x6f0bc6, clip_rect[3]);
+                put_u32(mem, 0x6f0bcc, color_fb);
+                put_u32(mem, 0x6f0bd0, z_fb);
+                put_u32(mem, 0x6f0bd4, pitch);
+
+                mem[heights_va as usize..heights_va as usize + 4].copy_from_slice(&[2, 5, 3, 1]);
+                mem[(this_va + 0x0c) as usize..(this_va + 0x10) as usize]
+                    .copy_from_slice(&[1, 14, 11, 4]);
+                mem[(this_va + 0x360) as usize..(this_va + 0x364) as usize]
+                    .copy_from_slice(&[1, 7, 15, 9]);
+                put_u32(mem, (this_va + 0x18) as usize, 0x0456_0123);
+                put_u32(mem, (this_va + 0x1c) as usize, 0x0abc_0789);
+                put_u32(mem, (this_va + 0x4c) as usize, 16);
+                put_u32(mem, (this_va + 0x70) as usize, tex_rows_0);
+                put_u32(mem, (this_va + 0x78) as usize, tex_rows_0);
+                put_u32(mem, (this_va + 0x7c) as usize, 16);
+                put_u32(mem, (this_va + 0x370) as usize, if has_walls { 10 } else { 0 });
+                put_u32(mem, (this_va + 0x374) as usize, 5);
+                mem[(this_va + 0x378) as usize] = 0;
+                put_u32(mem, (this_va + 0x37c) as usize, 0);
+
+                // Interleaved texture rows straddling color_fb/z_fb.
+                for r in 0..20usize {
+                    let row_addr = if r < 10 {
+                        0x10000u32 + (r as u32) * 512
+                    } else {
+                        0x300000u32 + ((r - 10) as u32) * 512
+                    };
+                    put_u32(mem, tex_rows_0 as usize + r * 4, row_addr);
+                    for b in 0..512usize {
+                        mem[row_addr as usize + b] = ((r * 17 + b * 7 + 3) & 0xff) as u8;
+                    }
+                }
+                for col_idx in 0..32u32 {
+                    let lp = this_va + 0xe0 + col_idx * 20;
+                    let base_e = 0x30000 + col_idx * 120;
+                    put_u32(mem, lp as usize, base_e);
+                    put_u32(mem, (lp + 4) as usize, base_e + 120);
+                    for ei in 0..3u32 {
+                        let ep = (base_e + ei * 40) as usize;
+                        put_u32(mem, ep + 0x04, [2, 7, 12][ei as usize]);
+                        put_u32(mem, ep + 0x08, 7 + (col_idx % 5));
+                        put_u32(mem, ep + 0x0c, col_idx % 3);
+                        put_u32(mem, ep + 0x10, 0.45f32.to_bits());
+                        put_u32(mem, ep + 0x14, 0);
+                    }
+                }
+
+                put_u32(mem, esp as usize, 0xdead_beef);
+                put_u32(mem, (esp + 4) as usize, x_base as u32);
+                put_u32(mem, (esp + 8) as usize, y_base as u32);
+                put_u32(mem, (esp + 12) as usize, heights_va);
+                put_u32(mem, (esp + 16) as usize, zoom);
+            };
+
+            let mut h_single = MockHost {
+                regs: [0u32; 16],
+                mem: vec![0u8; 0x700000],
+            };
+            init_mem(&mut h_single.mem);
+            h_single.regs[ECX] = this_va;
+            h_single.regs[ESP] = esp;
+
+            let mut h_par = MockHost {
+                regs: h_single.regs,
+                mem: h_single.mem.clone(),
+            };
+
+            crate::iso_parallel::set_parallel_iso_enabled(false);
+            let rc_s = iso_floor_tile_whole(&mut h_single, clipped);
+            crate::iso_parallel::set_parallel_iso_enabled(true);
+            let rc_p = iso_floor_tile_whole(&mut h_par, clipped);
+            crate::iso_parallel::set_parallel_iso_enabled(false);
+
+            assert_eq!(rc_s, 1);
+            assert_eq!(rc_p, 1);
+            assert_eq!(h_single.regs, h_par.regs, "register mismatch for zoom={zoom} clipped={clipped}");
+            assert_eq!(h_single.mem, h_par.mem, "bit-exact RAM mismatch for zoom={zoom} clipped={clipped}");
+        }
+
+        if crate::iso_parallel::pool_max_bands() >= 2 {
+            assert!(
+                crate::iso_parallel::parallel_iso_stats().0 > floor_par_before,
+                "expected at least one parallel floor tile dispatch on multi-core host"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_iso_sprite_zblit_bit_exact_parity() {
+        let _guard = ParIsoGuard::lock();
+        let mem_size = (BLEND + 32768 + 0x40000) as usize;
+        let color_base = 0x10000u32;
+        let z_base = 0x40000u32;
+        let pal = 0x8000u32;
+        let z_lut = 0x8400u32;
+        let spr = 0x9000u32;
+        let width = 48u32;
+        let height = 37u32; // prime height -> uneven bands
+        let stride = 128u32 * 2; // padded pitch > width * 2
+
+        let build_mem = |h_rows: u32| -> Vec<u8> {
+            let mut mem = vec![0u8; mem_size];
+            for t1 in 0..32usize {
+                for a in 0..32usize {
+                    for b in 0..32usize {
+                        let idx = ((a + (t1 << 5)) << 5) + b;
+                        mem[BLEND as usize + idx] = ((a * 3 + b * 5) >> 3) as u8;
+                    }
+                }
+            }
+            for i in 0..256usize {
+                put_u16(&mut mem, pal as usize + i * 2, ((i * 257) ^ 0x1357) as u16);
+                put_u16(&mut mem, z_lut as usize + i * 2, (i as u16).wrapping_mul(7));
+            }
+            for y in 0..64u32 {
+                for x in 0..128u32 {
+                    put_u16(&mut mem, (color_base + y * stride + x * 2) as usize, ((x + y * 3) & 0xffff) as u16);
+                    put_u16(&mut mem, (z_base + y * stride + x * 2) as usize, (120 + (x * 5 + y * 3) % 300) as u16);
+                }
+            }
+            put_u16(&mut mem, spr as usize, width as u16);
+            put_u16(&mut mem, spr as usize + 2, h_rows as u16);
+            let mut p = (spr + 0x10) as usize;
+            let mut y = 0u32;
+            while y < h_rows {
+                if y == 11 && y + 2 < h_rows {
+                    // Empty row skip (0x8000 | 2)
+                    put_u16(&mut mem, p, 0x8000 | 2);
+                    p += 2;
+                    y += 2;
+                    continue;
+                }
+                let row_hdr_pos = p;
+                p += 2;
+                // Transparent skip 3 px
+                put_u16(&mut mem, p, 0x6000 | 3);
+                p += 2;
+                // Opaque 20 px
+                put_u16(&mut mem, p, 0x2000 | 20);
+                p += 2;
+                for i in 0..20u8 {
+                    mem[p] = ((y as u8).wrapping_add(i * 3)) & 0x3f;
+                    mem[p + 1] = ((y as u8).wrapping_mul(5).wrapping_add(i)) & 0xff;
+                    p += 2;
+                }
+                // Alpha 15 px (odd count -> tests alignment padding)
+                put_u16(&mut mem, p, 0x4000 | 15);
+                p += 2;
+                for i in 0..15u8 {
+                    mem[p] = ((y as u8).wrapping_add(i * 2)) & 0x3f;
+                    mem[p + 1] = (i * 11) & 0xff;
+                    mem[p + 2] = [0, 7, 8, 64, 128, 247, 248, 255][(i as usize + y as usize) % 8];
+                    p += 3;
+                }
+                mem[p] = 0; // alignment pad for odd count 15
+                p += 1;
+                let row_len = (p - row_hdr_pos) as u16;
+                put_u16(&mut mem, row_hdr_pos, row_len);
+                y += 1;
+            }
+            put_u16(&mut mem, p, 0xa000);
+            mem
+        };
+
+        let spr_par_before = crate::iso_parallel::parallel_iso_stats().1;
+        let test_configs: &[(u32, Option<(u32, u32, u32, u32)>)] = &[
+            (height, None),                  // unclipped 48x37 (parallel)
+            (height, Some((5, 3, 7, 4))),    // clipped 36x30 (parallel)
+            (3, None),                       // tiny 3-row (< num_workers fallback)
+        ];
+
+        for &(h_rows, clip) in test_configs {
+            let mut mem_s = build_mem(h_rows);
+            let mut mem_p = mem_s.clone();
+
+            crate::iso_parallel::set_parallel_iso_enabled(false);
+            let ok_s = unsafe {
+                iso_sprite_z_blit_whole_inner(
+                    mem_s.as_mut_ptr(),
+                    mem_s.len(),
+                    color_base,
+                    stride,
+                    z_base,
+                    stride,
+                    spr,
+                    pal,
+                    25,
+                    z_lut,
+                    clip,
+                )
+            };
+            crate::iso_parallel::set_parallel_iso_enabled(true);
+            let ok_p = unsafe {
+                iso_sprite_z_blit_whole_inner(
+                    mem_p.as_mut_ptr(),
+                    mem_p.len(),
+                    color_base,
+                    stride,
+                    z_base,
+                    stride,
+                    spr,
+                    pal,
+                    25,
+                    z_lut,
+                    clip,
+                )
+            };
+            crate::iso_parallel::set_parallel_iso_enabled(false);
+
+            assert!(ok_s && ok_p);
+            assert_eq!(mem_s, mem_p, "bit-exact sprite zblit mismatch for h={h_rows} clip={clip:?}");
+        }
+
+        if crate::iso_parallel::pool_max_bands() >= 2 {
+            assert!(
+                crate::iso_parallel::parallel_iso_stats().1 > spr_par_before,
+                "expected at least one parallel sprite zblit dispatch on multi-core host"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_iso_zmask_draw_whole_bit_exact_parity() {
+        let _guard = ParIsoGuard::lock();
+        struct MockHost {
+            regs: [u32; 16],
+            mem: Vec<u8>,
+        }
+        impl KernelHost for MockHost {
+            fn k_get_reg(&mut self, idx: usize) -> u32 {
+                self.regs[idx]
+            }
+            fn k_set_reg(&mut self, idx: usize, val: u32) {
+                self.regs[idx] = val;
+            }
+            fn k_mem(&mut self) -> &[u8] {
+                &self.mem
+            }
+            fn k_mem_mut(&mut self) -> &mut [u8] {
+                &mut self.mem
+            }
+        }
+
+        const MASK_BUF: u32 = 0x6c76a8;
+        let esp = 0x8000u32;
+        let color_spr = 0x10000u32;
+        let mask_spr = 0x10040u32;
+        let clip_rect = 0x10080u32;
+        let draw_ctx = 0x10100u32;
+        let z_table_obj = 0x10200u32;
+        let row_tbl = 0x10300u32;
+        let pal_base = 0x11000u32;
+        let src_z_row = 0x12000u32;
+        let mask_stream = 0x14000u32;
+        let color_stream = 0x20000u32;
+        let dst_color = 0x40000u32;
+        let dst_z = 0x80000u32;
+
+        let width = 48i32;
+        let height = 37i32; // prime height -> uneven bands
+        let stride_px = 64i32;
+
+        let build_host = |clip: [i32; 4], total_h: i32| -> MockHost {
+            let mut mem = vec![0u8; 0x700000];
+            // Initialize MASK_BUF to 0xff (real Sims.exe invariant)
+            mem[MASK_BUF as usize..MASK_BUF as usize + 4096].fill(0xff);
+            for i in 0..256usize {
+                put_u16(&mut mem, pal_base as usize + i * 2, ((i * 131) ^ 0x2468) as u16);
+            }
+            for x in 0..64usize {
+                put_u16(&mut mem, src_z_row as usize + x * 2, (50 + x * 3) as u16);
+            }
+            for r in 0..128usize {
+                put_u16(&mut mem, row_tbl as usize + r * 2, (r * 2) as u16);
+            }
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let off = (y * stride_px as usize + x) * 2;
+                    put_u16(&mut mem, dst_color as usize + off, ((x * 7 + y * 13) & 0xffff) as u16);
+                    put_u16(&mut mem, dst_z as usize + off, (100 + (x * 5 + y) % 120) as u16);
+                }
+            }
+
+            // Encode `total_h` SPR2 rows into mask_stream & color_stream (mixing cmd 1/2/3/4/9).
+            let mut mp = mask_stream as usize;
+            let mut cp = color_stream as usize;
+            let mut r = 0i32;
+            while r < total_h {
+                if r == 10 && r + 2 < total_h {
+                    // 2 empty rows via cmd 9
+                    mem[mp] = 9;
+                    mem[mp + 1] = 2;
+                    mp += 2;
+                    mem[cp] = 9;
+                    mem[cp + 1] = 2;
+                    cp += 2;
+                    r += 2;
+                    continue;
+                }
+                // Row start (cmd 4)
+                mem[mp] = 4;
+                mem[mp + 1] = 0;
+                mp += 2;
+                mem[cp] = 4;
+                mem[cp + 1] = 0;
+                cp += 2;
+                // Skip 4 px (cmd 1)
+                mem[mp] = 1;
+                mem[mp + 1] = 4;
+                mp += 2;
+                mem[cp] = 1;
+                mem[cp + 1] = 4;
+                cp += 2;
+                // Literal 36 px (cmd 3)
+                mem[mp] = 3;
+                mem[mp + 1] = 36;
+                mp += 2;
+                for x in 0..36usize {
+                    mem[mp + x] = if (x + r as usize) % 5 == 0 { 0xff } else { 0x00 };
+                }
+                mp += 36;
+                mem[cp] = 3;
+                mem[cp + 1] = 36;
+                cp += 2;
+                for x in 0..36usize {
+                    mem[cp + x] = ((r as usize * 7 + x * 3) & 0xff) as u8;
+                }
+                cp += 36;
+                r += 1;
+            }
+            // EOF (cmd 5)
+            mem[mp] = 5;
+            mem[mp + 1] = 0;
+            mem[cp] = 5;
+            mem[cp + 1] = 0;
+
+            // Populate Spr2 structs (vtable = SPR2_VTABLE_VA)
+            put_u32(&mut mem, mask_spr as usize, SPR2_VTABLE_VA);
+            put_u32(&mut mem, (mask_spr + 0x08) as usize, mask_stream);
+            put_u32(&mut mem, (mask_spr + 0x0c) as usize, 0);
+            put_u32(&mut mem, (mask_spr + 0x14) as usize, 0);
+
+            put_u32(&mut mem, color_spr as usize, SPR2_VTABLE_VA);
+            put_u32(&mut mem, (color_spr + 0x08) as usize, color_stream);
+            put_u32(&mut mem, (color_spr + 0x0c) as usize, 0);
+            put_u32(&mut mem, (color_spr + 0x10) as usize, pal_base);
+            put_u32(&mut mem, (color_spr + 0x14) as usize, 0);
+
+            for (i, &v) in clip.iter().enumerate() {
+                put_u32(&mut mem, clip_rect as usize + i * 4, v as u32);
+            }
+            put_u32(&mut mem, (draw_ctx + 0x20) as usize, 2); // zoom = 2
+            put_u32(&mut mem, (draw_ctx + 0x24) as usize, 80); // ctx_y_off
+            put_u32(&mut mem, (draw_ctx + 0x28) as usize, 10); // ctx_z_add
+            put_u32(&mut mem, (draw_ctx + 0x44) as usize, z_table_obj);
+            put_u32(&mut mem, (z_table_obj + 4 + (3 - 2) * 4) as usize, row_tbl);
+
+            put_u32(&mut mem, esp as usize, 0x1234_5678);
+            put_u32(&mut mem, (esp + 0x08) as usize, 5); // y_init
+            put_u32(&mut mem, (esp + 0x0c) as usize, width as u32);
+            put_u32(&mut mem, (esp + 0x10) as usize, total_h as u32);
+            put_u32(&mut mem, (esp + 0x14) as usize, color_spr);
+            put_u32(&mut mem, (esp + 0x18) as usize, mask_spr);
+            put_u32(&mut mem, (esp + 0x1c) as usize, dst_color);
+            put_u32(&mut mem, (esp + 0x20) as usize, stride_px as u32);
+            put_u32(&mut mem, (esp + 0x24) as usize, dst_z);
+            put_u32(&mut mem, (esp + 0x28) as usize, stride_px as u32);
+            put_u32(&mut mem, (esp + 0x2c) as usize, clip_rect);
+            put_u32(&mut mem, (esp + 0x30) as usize, src_z_row);
+            put_u32(&mut mem, (esp + 0x34) as usize, draw_ctx);
+            put_u32(&mut mem, (esp + 0x38) as usize, 15); // z_offset
+
+            let mut regs = [0u32; 16];
+            regs[ESP] = esp;
+            MockHost { regs, mem }
+        };
+
+        let zmask_par_before = crate::iso_parallel::parallel_iso_stats().2;
+        let cases: &[([i32; 4], i32)] = &[
+            ([0, 0, 0, 0], height),      // full 48x37 (parallel)
+            ([5, 3, 6, 4], height),      // clipped 37x30 (parallel)
+            ([0, 0, 0, 0], 3),           // tiny 3-row (< num_workers fallback)
+        ];
+
+        for &(clip, h) in cases {
+            let mut h_s = build_host(clip, h);
+            let mut h_p = MockHost {
+                regs: h_s.regs,
+                mem: h_s.mem.clone(),
+            };
+
+            crate::iso_parallel::set_parallel_iso_enabled(false);
+            let rc_s = iso_z_mask_draw_whole(&mut h_s);
+            crate::iso_parallel::set_parallel_iso_enabled(true);
+            let rc_p = iso_z_mask_draw_whole(&mut h_p);
+            crate::iso_parallel::set_parallel_iso_enabled(false);
+
+            assert_eq!(rc_s, 1);
+            assert_eq!(rc_p, 1);
+            assert_eq!(h_s.regs, h_p.regs);
+            let fb_len = (64 * stride_px as usize) * 2;
+            assert_eq!(
+                &h_s.mem[dst_color as usize..dst_color as usize + fb_len],
+                &h_p.mem[dst_color as usize..dst_color as usize + fb_len],
+                "dst_color mismatch for clip={clip:?} h={h}"
+            );
+            assert_eq!(
+                &h_s.mem[dst_z as usize..dst_z as usize + fb_len],
+                &h_p.mem[dst_z as usize..dst_z as usize + fb_len],
+                "dst_z mismatch for clip={clip:?} h={h}"
+            );
+            assert_eq!(
+                &h_s.mem[mask_spr as usize..mask_spr as usize + 0x18],
+                &h_p.mem[mask_spr as usize..mask_spr as usize + 0x18],
+                "mask_spr state mismatch"
+            );
+            assert_eq!(
+                &h_s.mem[color_spr as usize..color_spr as usize + 0x18],
+                &h_p.mem[color_spr as usize..color_spr as usize + 0x18],
+                "color_spr state mismatch"
+            );
+            assert_eq!(
+                &h_s.mem[MASK_BUF as usize..MASK_BUF as usize + 4096],
+                &h_p.mem[MASK_BUF as usize..MASK_BUF as usize + 4096],
+                "MASK_BUF must remain 0xff"
+            );
+        }
+
+        if crate::iso_parallel::pool_max_bands() >= 2 {
+            assert!(
+                crate::iso_parallel::parallel_iso_stats().2 > zmask_par_before,
+                "expected at least one parallel zmask dispatch on multi-core host"
+            );
+        }
+    }
+
+    /// Real-hardware A/B benchmark (`--ignored bench_parallel_iso_ab_hardware --nocapture`)
+    /// simulating 100 Lot frames with the exact per-frame call distribution from
+    /// `build_cache/r36h_m22_wasm2c_profile.log` (68x op=44, 4x op=43, 32x op=41, 16x op=29, 6x op=28)
+    /// using an ABBA interleaved protocol to eliminate cache & thermal bias.
+    #[test]
+    #[ignore]
+    fn bench_parallel_iso_ab_hardware() {
+        let _guard = ParIsoGuard::lock();
+        struct MockHost {
+            regs: [u32; 16],
+            mem: Vec<u8>,
+        }
+        impl KernelHost for MockHost {
+            fn k_get_reg(&mut self, idx: usize) -> u32 {
+                self.regs[idx]
+            }
+            fn k_set_reg(&mut self, idx: usize, val: u32) {
+                self.regs[idx] = val;
+            }
+            fn k_mem(&mut self) -> &[u8] {
+                &self.mem
+            }
+            fn k_mem_mut(&mut self) -> &mut [u8] {
+                &mut self.mem
+            }
+        }
+
+        // 800x600 RGB565 color + Z framebuffers (1600 bytes/row, exact Sims 1 layout)
+        const MASK_BUF: u32 = 0x6c76a8;
+        let pitch_px = 800u32;
+        let pitch_b = pitch_px * 2;
+        let color_fb = 0x100000u32;
+        let z_fb = 0x300000u32;
+        let this_va = 0x1c000u32;
+        let heights_va = 0x1b000u32;
+        let tex_rows_0 = 0x14000u32;
+        let esp = 0x8000u32;
+
+        // Sprite zblit addresses
+        let pal = 0x20000u32;
+        let z_lut = 0x20400u32;
+        let spr_64x64 = 0x22000u32;
+        let spr_64x96 = 0x50000u32;
+
+        // ZMask addresses
+        let color_spr = 0x10000u32;
+        let mask_spr = 0x10040u32;
+        let clip_rect = 0x10080u32;
+        let draw_ctx = 0x10100u32;
+        let z_table_obj = 0x10200u32;
+        let row_tbl = 0x10300u32;
+        let src_z_row = 0x12000u32;
+        let mask_stream = 0x80000u32;
+        let color_stream = 0x90000u32;
+
+        let mut h = MockHost {
+            regs: [0u32; 16],
+            mem: vec![0u8; 0x700000],
+        };
+        let mem = &mut h.mem;
+        mem[MASK_BUF as usize..MASK_BUF as usize + 4096].fill(0xff);
+
+        // Floor globals (800x600)
+        put_u32(mem, 0x6f0bbc, pitch_b);
+        put_u16(mem, 0x6f0bc0, 0);
+        put_u16(mem, 0x6f0bc2, 0);
+        put_u16(mem, 0x6f0bc4, 600);
+        put_u16(mem, 0x6f0bc6, 800);
+        put_u32(mem, 0x6f0bcc, color_fb);
+        put_u32(mem, 0x6f0bd0, z_fb);
+        put_u32(mem, 0x6f0bd4, pitch_b);
+
+        mem[heights_va as usize..heights_va as usize + 4].copy_from_slice(&[2, 5, 3, 1]);
+        mem[(this_va + 0x0c) as usize..(this_va + 0x10) as usize].copy_from_slice(&[1, 14, 11, 4]);
+        mem[(this_va + 0x360) as usize..(this_va + 0x364) as usize].copy_from_slice(&[1, 7, 15, 9]);
+        put_u32(mem, (this_va + 0x18) as usize, 0x0456_0123);
+        put_u32(mem, (this_va + 0x1c) as usize, 0x0abc_0789);
+        put_u32(mem, (this_va + 0x4c) as usize, 16);
+        put_u32(mem, (this_va + 0x70) as usize, tex_rows_0);
+        put_u32(mem, (this_va + 0x78) as usize, tex_rows_0);
+        put_u32(mem, (this_va + 0x7c) as usize, 16);
+        put_u32(mem, (this_va + 0x370) as usize, 0); // pure floor tile (no walls)
+        put_u32(mem, (this_va + 0x374) as usize, 5);
+        mem[(this_va + 0x378) as usize] = 0;
+        put_u32(mem, (this_va + 0x37c) as usize, 0);
+
+        for r in 0..20usize {
+            let row_addr = 0x600000u32 + (r as u32) * 512;
+            put_u32(mem, tex_rows_0 as usize + r * 4, row_addr);
+            for b in 0..512usize {
+                mem[row_addr as usize + b] = ((r * 17 + b * 7 + 3) & 0xff) as u8;
+            }
+        }
+        for col_idx in 0..32u32 {
+            let lp = this_va + 0xe0 + col_idx * 20;
+            let base_e = 0x620000 + col_idx * 120;
+            put_u32(mem, lp as usize, base_e);
+            put_u32(mem, (lp + 4) as usize, base_e + 120);
+            for ei in 0..3u32 {
+                let ep = (base_e + ei * 40) as usize;
+                put_u32(mem, ep + 0x04, [2, 7, 12][ei as usize]);
+                put_u32(mem, ep + 0x08, 6);
+                put_u32(mem, ep + 0x0c, 0);
+                put_u32(mem, ep + 0x10, 0.5f32.to_bits());
+                put_u32(mem, ep + 0x14, 0);
+            }
+        }
+
+        // BLEND, pal, z_lut
+        for i in 0..32768usize {
+            mem[BLEND as usize + i] = (i & 31) as u8;
+        }
+        for i in 0..256usize {
+            put_u16(mem, pal as usize + i * 2, ((i * 257) ^ 0x1357) as u16);
+            put_u16(mem, z_lut as usize + i * 2, (i as u16).wrapping_mul(5));
+        }
+
+        let build_spr = |mem: &mut [u8], spr_addr: u32, w: u32, ht: u32| {
+            put_u16(mem, spr_addr as usize, w as u16);
+            put_u16(mem, spr_addr as usize + 2, ht as u16);
+            let mut p = (spr_addr + 0x10) as usize;
+            for y in 0..ht {
+                let hdr = p;
+                p += 2;
+                put_u16(mem, p, 0x2000 | 40);
+                p += 2;
+                for x in 0..40u8 {
+                    mem[p] = ((y as u8).wrapping_add(x)) & 0x3f;
+                    mem[p + 1] = (x * 5) & 0xff;
+                    p += 2;
+                }
+                put_u16(mem, p, 0x4000 | 16);
+                p += 2;
+                for x in 0..16u8 {
+                    mem[p] = ((y as u8).wrapping_add(x)) & 0x3f;
+                    mem[p + 1] = (x * 7) & 0xff;
+                    mem[p + 2] = 128;
+                    p += 3;
+                }
+                let rlen = (p - hdr) as u16;
+                put_u16(mem, hdr, rlen);
+            }
+            put_u16(mem, p, 0xa000);
+        };
+        build_spr(mem, spr_64x64, 64, 64);
+        build_spr(mem, spr_64x96, 64, 96);
+
+        // Build 48x64 ZMask sprite stream
+        for x in 0..64usize {
+            put_u16(mem, src_z_row as usize + x * 2, (50 + x * 2) as u16);
+        }
+        for r in 0..128usize {
+            put_u16(mem, row_tbl as usize + r * 2, (r * 2) as u16);
+        }
+        let mut mp = mask_stream as usize;
+        let mut cp = color_stream as usize;
+        for r in 0..64usize {
+            mem[mp] = 4;
+            mem[mp + 1] = 0;
+            mp += 2;
+            mem[cp] = 4;
+            mem[cp + 1] = 0;
+            cp += 2;
+            mem[mp] = 3;
+            mem[mp + 1] = 48;
+            mp += 2;
+            for x in 0..48usize {
+                mem[mp + x] = if (x + r) % 4 == 0 { 0xff } else { 0x00 };
+            }
+            mp += 48;
+            mem[cp] = 3;
+            mem[cp + 1] = 48;
+            cp += 2;
+            for x in 0..48usize {
+                mem[cp + x] = ((r * 7 + x * 3) & 0xff) as u8;
+            }
+            cp += 48;
+        }
+        mem[mp] = 5;
+        mem[mp + 1] = 0;
+        mem[cp] = 5;
+        mem[cp + 1] = 0;
+        put_u32(mem, (draw_ctx + 0x20) as usize, 2);
+        put_u32(mem, (draw_ctx + 0x24) as usize, 80);
+        put_u32(mem, (draw_ctx + 0x28) as usize, 10);
+        put_u32(mem, (draw_ctx + 0x44) as usize, z_table_obj);
+        put_u32(mem, (z_table_obj + 4 + (3 - 2) * 4) as usize, row_tbl);
+
+        let run_frames = |h: &mut MockHost, par: bool, frames: usize| -> (f64, f64, f64, f64, f64) {
+            crate::iso_parallel::set_parallel_iso_enabled(par);
+            let mut t44 = 0u128;
+            let mut t43 = 0u128;
+            let mut t41 = 0u128;
+            let mut t29 = 0u128;
+            let mut t28 = 0u128;
+
+            for f in 0..frames {
+                // 68x op=44 (IsoFloorTileClipped, zoom=3)
+                let t0 = Instant::now();
+                for i in 0..68usize {
+                    let x = 64 + ((i * 37 + f * 13) % 580) as u32;
+                    let y = 120 + ((i * 29 + f * 7) % 360) as u32;
+                    put_u32(&mut h.mem, esp as usize, 0xdead_beef);
+                    put_u32(&mut h.mem, (esp + 4) as usize, x);
+                    put_u32(&mut h.mem, (esp + 8) as usize, y);
+                    put_u32(&mut h.mem, (esp + 12) as usize, heights_va);
+                    put_u32(&mut h.mem, (esp + 16) as usize, 3);
+                    h.regs[ECX] = this_va;
+                    h.regs[ESP] = esp;
+                    assert_eq!(iso_floor_tile_whole(h, true), 1);
+                }
+                t44 += t0.elapsed().as_nanos();
+
+                // 4x op=43 (IsoFloorTileUnclipped, zoom=3)
+                let t0 = Instant::now();
+                for i in 0..4usize {
+                    let x = 120 + ((i * 110) % 450) as u32;
+                    let y = 180 + ((i * 70) % 260) as u32;
+                    put_u32(&mut h.mem, esp as usize, 0xdead_beef);
+                    put_u32(&mut h.mem, (esp + 4) as usize, x);
+                    put_u32(&mut h.mem, (esp + 8) as usize, y);
+                    put_u32(&mut h.mem, (esp + 12) as usize, heights_va);
+                    put_u32(&mut h.mem, (esp + 16) as usize, 3);
+                    h.regs[ECX] = this_va;
+                    h.regs[ESP] = esp;
+                    assert_eq!(iso_floor_tile_whole(h, false), 1);
+                }
+                t43 += t0.elapsed().as_nanos();
+
+                // 32x op=41 (IsoZMaskDrawWhole, 48x64)
+                let t0 = Instant::now();
+                for i in 0..32usize {
+                    put_u32(&mut h.mem, mask_spr as usize, SPR2_VTABLE_VA);
+                    put_u32(&mut h.mem, (mask_spr + 0x08) as usize, mask_stream);
+                    put_u32(&mut h.mem, (mask_spr + 0x0c) as usize, 0);
+                    put_u32(&mut h.mem, (mask_spr + 0x14) as usize, 0);
+                    put_u32(&mut h.mem, color_spr as usize, SPR2_VTABLE_VA);
+                    put_u32(&mut h.mem, (color_spr + 0x08) as usize, color_stream);
+                    put_u32(&mut h.mem, (color_spr + 0x0c) as usize, 0);
+                    put_u32(&mut h.mem, (color_spr + 0x10) as usize, pal);
+                    put_u32(&mut h.mem, (color_spr + 0x14) as usize, 0);
+                    for j in 0..4usize {
+                        put_u32(&mut h.mem, clip_rect as usize + j * 4, 0);
+                    }
+                    let y_off = ((i * 17) % 400) as u32;
+                    let x_off = ((i * 23) % 700) as u32;
+                    let dc = color_fb + y_off * pitch_b + x_off * 2;
+                    let dz = z_fb + y_off * pitch_b + x_off * 2;
+                    put_u32(&mut h.mem, esp as usize, 0x1234_5678);
+                    put_u32(&mut h.mem, (esp + 0x08) as usize, 5);
+                    put_u32(&mut h.mem, (esp + 0x0c) as usize, 48);
+                    put_u32(&mut h.mem, (esp + 0x10) as usize, 64);
+                    put_u32(&mut h.mem, (esp + 0x14) as usize, color_spr);
+                    put_u32(&mut h.mem, (esp + 0x18) as usize, mask_spr);
+                    put_u32(&mut h.mem, (esp + 0x1c) as usize, dc);
+                    put_u32(&mut h.mem, (esp + 0x20) as usize, pitch_px);
+                    put_u32(&mut h.mem, (esp + 0x24) as usize, dz);
+                    put_u32(&mut h.mem, (esp + 0x28) as usize, pitch_px);
+                    put_u32(&mut h.mem, (esp + 0x2c) as usize, clip_rect);
+                    put_u32(&mut h.mem, (esp + 0x30) as usize, src_z_row);
+                    put_u32(&mut h.mem, (esp + 0x34) as usize, draw_ctx);
+                    put_u32(&mut h.mem, (esp + 0x38) as usize, 15);
+                    h.regs[ESP] = esp;
+                    assert_eq!(iso_z_mask_draw_whole(h), 1);
+                }
+                t41 += t0.elapsed().as_nanos();
+
+                // 16x op=29 (IsoSpriteZBlitClipped, 64x64)
+                let t0 = Instant::now();
+                for i in 0..16usize {
+                    let y_off = ((i * 29) % 450) as u32;
+                    let x_off = ((i * 41) % 700) as u32;
+                    let dc = color_fb + y_off * pitch_b + x_off * 2;
+                    let dz = z_fb + y_off * pitch_b + x_off * 2;
+                    assert!(unsafe {
+                        iso_sprite_z_blit_whole_inner(
+                            h.mem.as_mut_ptr(),
+                            h.mem.len(),
+                            dc,
+                            pitch_b,
+                            dz,
+                            pitch_b,
+                            spr_64x64,
+                            pal,
+                            20,
+                            z_lut,
+                            Some((2, 2, 2, 2)),
+                        )
+                    });
+                }
+                t29 += t0.elapsed().as_nanos();
+
+                // 6x op=28 (IsoSpriteZBlitWhole, 64x96)
+                let t0 = Instant::now();
+                for i in 0..6usize {
+                    let y_off = ((i * 53) % 450) as u32;
+                    let x_off = ((i * 97) % 700) as u32;
+                    let dc = color_fb + y_off * pitch_b + x_off * 2;
+                    let dz = z_fb + y_off * pitch_b + x_off * 2;
+                    assert!(unsafe {
+                        iso_sprite_z_blit_whole_inner(
+                            h.mem.as_mut_ptr(),
+                            h.mem.len(),
+                            dc,
+                            pitch_b,
+                            dz,
+                            pitch_b,
+                            spr_64x96,
+                            pal,
+                            20,
+                            z_lut,
+                            None,
+                        )
+                    });
+                }
+                t28 += t0.elapsed().as_nanos();
+            }
+
+            let d = (frames as f64) * 1e6;
+            (t44 as f64 / d, t43 as f64 / d, t41 as f64 / d, t29 as f64 / d, t28 as f64 / d)
+        };
+
+        // Warmup (both 1-core and 4-core)
+        let _ = run_frames(&mut h, false, 10);
+        let _ = run_frames(&mut h, true, 10);
+
+        // ABBA interleaved 100-frame benchmark
+        let a1 = run_frames(&mut h, false, 100);
+        let b1 = run_frames(&mut h, true, 100);
+        let b2 = run_frames(&mut h, true, 100);
+        let a2 = run_frames(&mut h, false, 100);
+
+        let avg = |x: (f64, f64, f64, f64, f64), y: (f64, f64, f64, f64, f64)| {
+            (
+                (x.0 + y.0) * 0.5,
+                (x.1 + y.1) * 0.5,
+                (x.2 + y.2) * 0.5,
+                (x.3 + y.3) * 0.5,
+                (x.4 + y.4) * 0.5,
+            )
+        };
+        let a = avg(a1, a2);
+        let b = avg(b1, b2);
+        let a_tot = a.0 + a.1 + a.2 + a.3 + a.4;
+        let b_tot = b.0 + b.1 + b.2 + b.3 + b.4;
+        let pct = (a_tot - b_tot) / a_tot * 100.0;
+
+        println!("=== ABBA Hardware Iso Benchmark (200 frames each, bands={}) ===", crate::iso_parallel::pool_max_bands());
+        println!("  op=44 FloorClipped  (68/f): 1-core={:.3} ms/f ({:.1} us/c) | 4-core={:.3} ms/f ({:.1} us/c) | {:+.1}%", a.0, a.0*1000.0/68.0, b.0, b.0*1000.0/68.0, (a.0-b.0)/a.0*100.0);
+        println!("  op=43 FloorUnclip   ( 4/f): 1-core={:.3} ms/f ({:.1} us/c) | 4-core={:.3} ms/f ({:.1} us/c) | {:+.1}%", a.1, a.1*1000.0/4.0, b.1, b.1*1000.0/4.0, (a.1-b.1)/a.1*100.0);
+        println!("  op=41 ZMaskDraw     (32/f): 1-core={:.3} ms/f ({:.1} us/c) | 4-core={:.3} ms/f ({:.1} us/c) | {:+.1}%", a.2, a.2*1000.0/32.0, b.2, b.2*1000.0/32.0, (a.2-b.2)/a.2*100.0);
+        println!("  op=29 SprZBlitClip  (16/f): 1-core={:.3} ms/f ({:.1} us/c) | 4-core={:.3} ms/f ({:.1} us/c) | {:+.1}%", a.3, a.3*1000.0/16.0, b.3, b.3*1000.0/16.0, (a.3-b.3)/a.3*100.0);
+        println!("  op=28 SprZBlitWhole ( 6/f): 1-core={:.3} ms/f ({:.1} us/c) | 4-core={:.3} ms/f ({:.1} us/c) | {:+.1}%", a.4, a.4*1000.0/6.0, b.4, b.4*1000.0/6.0, (a.4-b.4)/a.4*100.0);
+        println!("  TOTAL (126 calls/f)       : 1-core={:.3} ms/f | 4-core={:.3} ms/f | reduction={:+.1}%", a_tot, b_tot, pct);
+        let (pf, ps, pz, pfb) = crate::iso_parallel::parallel_iso_stats();
+        println!("  ParallelIso stats: floor_par={pf}, sprite_par={ps}, zmask_par={pz}, small_1core={pfb}");
     }
 }

@@ -15,6 +15,7 @@ mod display;
 mod files;
 mod host_memory;
 mod input;
+mod iso_parallel;
 mod kernels;
 mod linker;
 mod osk;
@@ -211,6 +212,10 @@ struct Args {
     /// Disable host-side C overrides (`overrides/src/*.c`) when running a `wasm2c` `.so` guest.
     #[arg(long, default_value_t = false)]
     no_c_overrides: bool,
+
+    /// Enable multi-core horizontal-band parallelism for 2D isometric kernels (`op=43/44`, `op=28/29`, `op=41`).
+    #[arg(long, default_value_t = false)]
+    parallel_iso: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,8 +431,9 @@ fn main() -> Result<()> {
         !args.no_gpu_smooth_pan,
         pan_lod_mode,
     );
+    iso_parallel::set_parallel_iso_enabled(args.parallel_iso);
     println!(
-        "[pan] mode={} speed={:.0} px/s invert={} gpu_smooth_pan={} pass0_skip={} iso_cull={} pan_lod={}",
+        "[pan] mode={} speed={:.0} px/s invert={} gpu_smooth_pan={} pass0_skip={} iso_cull={} parallel_iso={} pan_lod={}",
         pan_mode.as_str(),
         args.pan_speed.clamp(120.0, 800.0),
         if pan_invert { "on" } else { "off" },
@@ -438,6 +444,7 @@ fn main() -> Result<()> {
         },
         if !args.no_pass0_skip { "on" } else { "off" },
         if !args.no_iso_cull { "on" } else { "off" },
+        if args.parallel_iso { "on" } else { "off" },
         pan_lod_mode.as_str()
     );
     let t_fs = Instant::now();
