@@ -7,8 +7,10 @@
 //!
 //! Supports Linux and Windows (`drag-and-drop` a `The Sims` folder onto the `.exe` on Windows).
 
+mod wasm2c_builder;
+
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use sims_compiler::{complete_profile_json, Compiler};
 use std::fs::{self, File};
@@ -16,10 +18,22 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendMode {
+    /// Automatically prefer wasm2c (.so) when a local toolchain/ is found, else build Wasmtime AOT (.cwasm)
+    Auto,
+    /// Build sharded wasm2c native shared library (sims_guest.<arch>.so) with C overrides
+    Wasm2c,
+    /// Build Wasmtime AOT binary (sims_guest.<arch>.cwasm)
+    Cwasm,
+    /// Build both .so and .cwasm
+    Both,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "sims-builder",
-    about = "Build R36H/R36S ARM64 AOT guest artifacts from your local copy of The Sims 1: Complete Collection (v1.9.1.0)"
+    about = "Build R36H/R36S ARM64 guest artifacts from your local copy of The Sims 1: Complete Collection (v1.9.1.0)"
 )]
 struct Args {
     /// Path to your local The Sims: Complete Collection folder (containing Sims.exe, gimex.dll, ijl10.dll)
@@ -28,15 +42,27 @@ struct Args {
     /// Output directory for generated artifacts (default: ./sims_r36h_out)
     out_dir: Option<PathBuf>,
 
-    /// Target triple for Wasmtime AOT precompilation
+    /// Target triple for guest compilation
     #[arg(long, default_value = "aarch64-unknown-linux-gnu")]
     target: String,
+
+    /// Guest output backend: auto (prefers wasm2c .so if toolchain/ present), wasm2c, cwasm, or both
+    #[arg(long, value_enum, default_value_t = BackendMode::Auto)]
+    backend: BackendMode,
+
+    /// Optional path to portable wasm2c + clang + sysroot toolchain directory
+    #[arg(long)]
+    toolchain_dir: Option<PathBuf>,
+
+    /// Parallel compile jobs for wasm2c C shards (default: CPU core count)
+    #[arg(long, short = 'j')]
+    jobs: Option<usize>,
 
     /// Also save the intermediate sims_guest.wasm file
     #[arg(long, default_value_t = false)]
     keep_wasm: bool,
 
-    /// Skip Wasmtime AOT .cwasm compilation (only emit .wasm, .meta.json, .blocks.bin)
+    /// Skip step 3 (AOT / wasm2c compilation; only emit .wasm, .meta.json, .blocks.bin)
     #[arg(long, default_value_t = false)]
     no_aot: bool,
 
@@ -217,7 +243,32 @@ fn run(args: &Args) -> Result<PathBuf> {
         artifact.metadata.blocks_by_func.len()
     );
 
-    if args.keep_wasm || args.no_aot {
+    let discovered_tc =
+        wasm2c_builder::discover_toolchain(args.toolchain_dir.as_deref(), &args.target);
+    let (build_so, build_cwasm) = if args.no_aot && args.backend == BackendMode::Auto {
+        (false, false)
+    } else {
+        match args.backend {
+            BackendMode::Auto => {
+                if discovered_tc.is_some() {
+                    (true, false)
+                } else {
+                    (false, true)
+                }
+            }
+            BackendMode::Wasm2c => (true, false),
+            BackendMode::Cwasm => (false, true),
+            BackendMode::Both => (true, true),
+        }
+    };
+
+    if build_so && discovered_tc.is_none() {
+        anyhow::bail!(
+            "wasm2c toolchain not found (place `toolchain/` next to sims-builder, pass `--toolchain-dir`, or use `--backend cwasm`)"
+        );
+    }
+
+    let kept_wasm_path = if args.keep_wasm || (args.no_aot && !build_so) {
         let wasm_path = out_dir.join("sims_guest.wasm");
         fs::write(&wasm_path, &artifact.wasm)
             .with_context(|| format!("write {}", wasm_path.display()))?;
@@ -226,9 +277,47 @@ fn run(args: &Args) -> Result<PathBuf> {
             wasm_path.display(),
             artifact.wasm.len() as f64 / 1_048_576.0
         );
+        Some(wasm_path)
+    } else {
+        None
+    };
+
+    if !build_so && !build_cwasm {
+        println!("\n[3/3] Skipped backend compilation (--no-aot).");
     }
 
-    if !args.no_aot {
+    if build_so {
+        let tc = discovered_tc.as_ref().expect("checked above");
+        println!(
+            "\n[3/3] Building sharded wasm2c native shared library ({})...",
+            wasm2c_builder::so_filename_for_target(&args.target)
+        );
+        println!("      Toolchain: wasm2c={} clang={}", tc.wasm2c.display(), tc.clang.display());
+        let jobs = args.jobs.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        });
+        let temp_wasm = if kept_wasm_path.is_none() {
+            let p = out_dir.join(".sims_guest_tmp.wasm");
+            fs::write(&p, &artifact.wasm)
+                .with_context(|| format!("write {}", p.display()))?;
+            Some(p)
+        } else {
+            None
+        };
+        let wasm_input = kept_wasm_path
+            .as_deref()
+            .or(temp_wasm.as_deref())
+            .expect("wasm input path");
+        let res = wasm2c_builder::build_wasm2c_so(tc, wasm_input, &out_dir, &args.target, jobs);
+        if let Some(p) = temp_wasm {
+            let _ = fs::remove_file(p);
+        }
+        res?;
+    }
+
+    if build_cwasm {
         #[cfg(feature = "jit")]
         {
             println!(
@@ -262,11 +351,9 @@ fn run(args: &Args) -> Result<PathBuf> {
         #[cfg(not(feature = "jit"))]
         {
             anyhow::bail!(
-                "AOT compilation requires building sims-builder with `--features jit` (or pass --no-aot)"
+                "AOT compilation requires building sims-builder with `--features jit` (or pass --backend wasm2c / --no-aot)"
             );
         }
-    } else {
-        println!("\n[3/3] Skipped AOT compilation (--no-aot).");
     }
 
     println!("\n=== BUILD COMPLETE in {:.2?} ===", total_t0.elapsed());

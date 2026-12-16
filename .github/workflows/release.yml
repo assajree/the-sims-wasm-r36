@@ -2,12 +2,14 @@ name: Release R36H Port
 
 on:
   push:
+    branches:
+      - "r36h-port"
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.4.1)"
         required: true
         type: string
 
@@ -116,10 +118,10 @@ jobs:
                         (or run: sims-builder-win-x86_64.exe "C:\Path\To\The Sims" .\out)
                Linux:   ./sims-builder-linux-x86_64 "/path/to/The Sims" ./out
 
-          3. Copy the 3 generated files into /roms/ports/sims/:
-               - sims_guest.aarch64.cwasm
-               - sims_guest.meta.json
-               - sims_guest.blocks.bin
+          3. Supply the compiled guest files in /roms/ports/sims/:
+               - Option A (Recommended, Docker): sims_guest.aarch64.so + sims_guest.meta.json + sims_guest.blocks.bin
+               - Option B (No Docker, sims-builder): sims_guest.aarch64.cwasm + sims_guest.meta.json + sims_guest.blocks.bin
+             (SIMS_BACKEND="auto" automatically prefers .so if present, else falls back to .cwasm)
 
           4. Copy your original The Sims: Complete Collection game files into:
                /roms/ports/sims/gamedata/
@@ -142,8 +144,41 @@ jobs:
           name: r36h-zip
           path: out-r36h/*.zip
 
+  build-arm64-sysroot:
+    name: Build Portable ARM64 Sysroot
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Package minimal aarch64-linux-gnu sysroot (symlink-free for Windows ZIP)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          SR="arm64-sysroot"
+          mkdir -p "$SR/usr/include" "$SR/usr/lib"
+          cp -a /usr/aarch64-linux-gnu/include/* "$SR/usr/include/"
+          for f in crti.o crtn.o libc.so.6 libc_nonshared.a libm.so.6 libpthread.so.0 ld-linux-aarch64.so.1; do
+            cp -L "/usr/aarch64-linux-gnu/lib/$f" "$SR/usr/lib/"
+          done
+          GCC_DIR="$(dirname "$(aarch64-linux-gnu-gcc -print-libgcc-file-name)")"
+          for f in crtbeginS.o crtendS.o libgcc.a; do
+            cp -L "$GCC_DIR/$f" "$SR/usr/lib/"
+          done
+          cp -L /usr/aarch64-linux-gnu/lib/libgcc_s.so.1 "$SR/usr/lib/" 2>/dev/null || cp -L "$GCC_DIR/libgcc_s.so.1" "$SR/usr/lib/"
+          sed 's|/usr/aarch64-linux-gnu/lib/|/usr/lib/|g' /usr/aarch64-linux-gnu/lib/libc.so > "$SR/usr/lib/libc.so"
+          printf 'OUTPUT_FORMAT(elf64-littleaarch64)\nGROUP ( /usr/lib/libm.so.6 )\n' > "$SR/usr/lib/libm.so"
+          printf 'OUTPUT_FORMAT(elf64-littleaarch64)\nGROUP ( /usr/lib/libpthread.so.0 )\n' > "$SR/usr/lib/libpthread.so"
+          printf 'OUTPUT_FORMAT(elf64-littleaarch64)\nGROUP ( /usr/lib/libgcc_s.so.1 )\n' > "$SR/usr/lib/libgcc_s.so"
+          tar -czf arm64-sysroot.tar.gz "$SR"
+          ls -lh arm64-sysroot.tar.gz
+
+      - name: Upload arm64-sysroot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-sysroot
+          path: arm64-sysroot.tar.gz
+
   build-builder-linux:
     name: Build Guest Builder (Linux x86_64)
+    needs: [build-arm64-sysroot]
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -168,14 +203,51 @@ jobs:
           chmod 755 ../../out-linux/sims-builder-linux-x86_64
           ls -lh ../../out-linux/sims-builder-linux-x86_64
 
-      - name: Upload Linux builder artifact
+      - name: Download arm64-sysroot
+        uses: actions/download-artifact@v4
+        with:
+          name: arm64-sysroot
+          path: /tmp/sysroot-dl
+
+      - name: Package sims-wasm2c-builder-linux-x86_64.tar.gz
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm curl ca-certificates
+          KIT="wasm2c-kit-linux"
+          TC="$KIT/toolchain"
+          mkdir -p "$TC/bin" "$TC/wabt/include" "$TC/wabt/wasm2c" "$TC/sysroot"
+          cp out-linux/sims-builder-linux-x86_64 "$KIT/sims-builder-linux-x86_64"
+
+          curl -fsSL "https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-linux-x64.tar.gz" -o /tmp/wabt.tar.gz
+          mkdir -p /tmp/wabt
+          tar -xzf /tmp/wabt.tar.gz --strip-components=1 -C /tmp/wabt
+          cp /tmp/wabt/bin/wasm2c "$TC/bin/wasm2c"
+          cp -r /tmp/wabt/include/* "$TC/wabt/include/"
+          cp -r /tmp/wabt/share/wabt/wasm2c/* "$TC/wabt/wasm2c/"
+
+          cp "$(readlink -f "$(which clang)")" "$TC/bin/clang"
+          cp "$(readlink -f "$(which lld)")" "$TC/bin/ld.lld"
+          cp "$(readlink -f "$(which llvm-strip)")" "$TC/bin/llvm-strip"
+          CLANG_RES="$(clang -print-resource-dir)"
+          mkdir -p "$TC/lib/clang/$(basename "$CLANG_RES")"
+          cp -r "$CLANG_RES/include" "$TC/lib/clang/$(basename "$CLANG_RES")/include"
+
+          tar -xzf /tmp/sysroot-dl/arm64-sysroot.tar.gz --strip-components=1 -C "$TC/sysroot"
+          chmod 755 "$KIT/sims-builder-linux-x86_64" "$TC/bin/"*
+          tar -czf out-linux/sims-wasm2c-builder-linux-x86_64.tar.gz -C "$KIT" .
+          ls -lh out-linux/
+
+      - name: Upload Linux builder artifacts
         uses: actions/upload-artifact@v4
         with:
           name: builder-linux
-          path: out-linux/sims-builder-linux-x86_64
+          path: |
+            out-linux/sims-builder-linux-x86_64
+            out-linux/sims-wasm2c-builder-linux-x86_64.tar.gz
 
   build-builder-windows:
     name: Build Guest Builder (Windows x86_64)
+    needs: [build-arm64-sysroot]
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -197,17 +269,73 @@ jobs:
           cargo build --release --features jit --bin compile_guest
           New-Item -ItemType Directory -Force -Path ../../out-win | Out-Null
           Copy-Item target/release/compile_guest.exe ../../out-win/sims-builder-win-x86_64.exe
+          & ../../out-win/sims-builder-win-x86_64.exe --help | Select-Object -First 5
           Get-Item ../../out-win/sims-builder-win-x86_64.exe
 
-      - name: Upload Windows builder artifact
+      - name: Download arm64-sysroot
+        uses: actions/download-artifact@v4
+        with:
+          name: arm64-sysroot
+          path: tmp-sysroot-dl
+
+      - name: Package sims-wasm2c-builder-win-x86_64.zip
+        shell: pwsh
+        run: |
+          $kit = "wasm2c-kit-win"
+          $tc = "$kit\toolchain"
+          New-Item -ItemType Directory -Force -Path "$tc\bin", "$tc\wabt\include", "$tc\wabt\wasm2c", "$tc\sysroot" | Out-Null
+          Copy-Item out-win\sims-builder-win-x86_64.exe "$kit\sims-builder-win-x86_64.exe"
+
+          Invoke-WebRequest -Uri "https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-windows-x64.tar.gz" -OutFile "wabt.tar.gz"
+          New-Item -ItemType Directory -Force -Path tmp-wabt | Out-Null
+          tar -xzf wabt.tar.gz --strip-components=1 -C tmp-wabt
+          Copy-Item tmp-wabt\bin\wasm2c.exe "$tc\bin\wasm2c.exe"
+          Copy-Item tmp-wabt\include\* "$tc\wabt\include\" -Recurse
+          Copy-Item tmp-wabt\share\wabt\wasm2c\* "$tc\wabt\wasm2c\" -Recurse
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path "$llvmBin\clang.exe")) {
+            choco install llvm -y --no-progress
+          }
+          Copy-Item "$llvmBin\clang.exe" "$tc\bin\clang.exe"
+          Copy-Item "$llvmBin\lld.exe" "$tc\bin\ld.lld.exe"
+          if (Test-Path "$llvmBin\llvm-strip.exe") {
+            Copy-Item "$llvmBin\llvm-strip.exe" "$tc\bin\llvm-strip.exe"
+          }
+          Get-ChildItem "$llvmBin\*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "$tc\bin\"
+          }
+          $clangRes = (& "$llvmBin\clang.exe" -print-resource-dir).Trim()
+          $clangVer = Split-Path $clangRes -Leaf
+          New-Item -ItemType Directory -Force -Path "$tc\lib\clang\$clangVer" | Out-Null
+          Copy-Item "$clangRes\include" "$tc\lib\clang\$clangVer\include" -Recurse
+
+          tar -xzf tmp-sysroot-dl\arm64-sysroot.tar.gz --strip-components=1 -C "$tc\sysroot"
+
+          @"
+          The Sims 1 (R36H / R36S) - Portable wasm2c Builder (Windows x86_64)
+          ==================================================================
+          1. Extract ALL files in this zip (keep `toolchain\` next to `sims-builder-win-x86_64.exe`).
+          2. Drag & drop your legal "The Sims" Complete Collection folder onto `sims-builder-win-x86_64.exe`.
+             (Wait ~2-4 minutes; it automatically builds `sims_guest.aarch64.so` + `.meta.json` + `.blocks.bin`!)
+          3. Copy the 3 generated files from `sims_r36h_out\` into `/roms/ports/sims/` on your R36H SD card.
+          "@ | Set-Content -Path "$kit\README_WASM2C.txt" -Encoding ASCII
+
+          Compress-Archive -Path "$kit\*" -DestinationPath "out-win\sims-wasm2c-builder-win-x86_64.zip" -Force
+          Get-Item out-win\sims-wasm2c-builder-win-x86_64.zip
+
+      - name: Upload Windows builder artifacts
         uses: actions/upload-artifact@v4
         with:
           name: builder-windows
-          path: out-win/sims-builder-win-x86_64.exe
+          path: |
+            out-win/sims-builder-win-x86_64.exe
+            out-win/sims-wasm2c-builder-win-x86_64.zip
 
   publish-release:
     name: Publish GitHub Pre-release
     needs: [build-r36h-aarch64, build-builder-linux, build-builder-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -222,8 +350,8 @@ jobs:
         run: |
           mkdir -p dist
           cp dist-raw/r36h-zip/*.zip dist/
-          cp dist-raw/builder-linux/sims-builder-linux-x86_64 dist/
-          cp dist-raw/builder-windows/sims-builder-win-x86_64.exe dist/
+          cp dist-raw/builder-linux/* dist/
+          cp dist-raw/builder-windows/* dist/
           (cd dist && sha256sum * > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
@@ -239,8 +367,9 @@ jobs:
 
           ## What's Included
           * **\`sims-r36h-${TAG}.zip\`** — Ready-to-extract \`/roms/ports/\` package (\`sims.sh\`, \`Sims_Config.sh\`, \`images/{sims,Sims_Config}-thumb.png\`, \`sims/sims-r36h.aarch64\`, \`sims/sims.cfg\`, OFL \`NotoLoopedThai\` fonts, and \`README_INSTALL.txt\`).
-          * **\`sims-builder-win-x86_64.exe\`** — One-command Windows tool (supports drag & drop!) to compile your own legal *The Sims: Complete Collection (v1.9.1.0)* into \`sims_guest.aarch64.cwasm\`, \`sims_guest.meta.json\`, and \`sims_guest.blocks.bin\`.
-          * **\`sims-builder-linux-x86_64\`** — Same one-command builder for Linux x86_64.
+          * **\`sims-wasm2c-builder-win-x86_64.zip\`** *(Recommended for Windows)* — Portable Drag & Drop kit (\`sims-builder-win-x86_64.exe\` + bundled \`toolchain/\`) that compiles your legal *The Sims: Complete Collection (v1.9.1.0)* directly into **\`sims_guest.aarch64.so\`** (with 11 C/NEON overrides), \`sims_guest.meta.json\`, and \`sims_guest.blocks.bin\` — no Docker or Python required!
+          * **\`sims-wasm2c-builder-linux-x86_64.tar.gz\`** *(Recommended for Linux)* — Portable \`wasm2c\` builder kit for Linux x86_64.
+          * **\`sims-builder-win-x86_64.exe\` / \`sims-builder-linux-x86_64\`** — Standalone Wasmtime \`.cwasm\` fallback builders.
           * **\`SHA256SUMS.txt\`** — Checksums for all release assets.
 
           > **Legal Notice:** No EA game binaries, DLLs, assets, or precompiled \`.cwasm\` files are distributed in this release. You must supply your own legal copy of *The Sims 1: The Complete Collection (v1.9.1.0)* and compile it locally using \`sims-builder\`.

@@ -5,8 +5,12 @@ Entries are written in plain, player-friendly English for use in release notes.
 
 ## [Unreleased]
 
+### Added
+- Built-in sharded `wasm2c` + C-override patcher (`wasm2c_builder.rs`) inside `sims-builder` (`--backend auto|wasm2c|cwasm|both`), enabling Windows Drag & Drop and Linux single-command `sims_guest.aarch64.so` builds with a portable `toolchain/` kit (no Docker or Python required).
+
 ### Improved
 - Replaced the horizontal `y=500` GPU Smooth Pan split with True Curved-HUD separation (`op=46` clean World capture, `op=47` atomic frame publish, ARM64 NEON pixel-exact HUD mask + 3×3 hole-fill, and single-pass 3-texture Mali-G31 GLES2 compositing) supporting Full and Compact HUDs across Live/Buy/Build/Options (kept opt-in with `SIMS_GPU_SMOOTH_PAN="0"` default).
+- Aligned `ports/sims.sh` fallback `SIMS_FPS_CAP="20"` with `sims.cfg` and updated CI/install docs for dual-backend (`.so` / `.cwasm`) support.
 
 ## [0.4.0] - 2026-12-16
 

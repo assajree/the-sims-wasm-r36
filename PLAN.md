@@ -66,7 +66,8 @@ Eliminate Wasmtime FFI boundary overhead (`~60–65 ms/f` during Dense Pan) whil
 
 - [x] **Clean World vs Curved-HUD Separation (`op=46`/`47`, `smooth_pan.rs`, `display.rs`)**: Capture clean World RGB565 pixels at `0x4a90e7` (`HouseViewer::Draw`, before `cWinMgr` HUD composition, `g_scrolling`-gated dirty rects) + atomic publish at `0x5c8eb0` (`GraphicSystem::UpdateScreen`), compute per-frame ARM64 NEON `primary != world` mask with single-frame 3×3 hole-fill, and render in a single-pass 3-texture Mali-G31 GLES2 shader supporting Full (`500px`/`450px`) and Compact (`600px`) HUDs across Live/Buy/Build/Options + `warmboot.snap` auto-invalidate. Verified visually clean on physical R36H (`62/62` x86_64 + `56/56` ARM64 NEON tests); kept **opt-in (`SIMS_GPU_SMOOTH_PAN="0"` default)** per user preference.
 
-### Milestone 4: playOS E2E & `v0.4.0` Release Verification — ⏳ Planned
+### Milestone 4: playOS E2E & Release Verification (`v0.4.1` Prep) — 🔄 In Progress
 
-- [ ] **playOS E2E Verification**: Full `playfe` launch → gameplay → save → clean exit back to `playfe` within `0.1s` with zero orphan audio/input locks.
-- [ ] **CI & Release Docs**: Verify GitHub Actions (`build-r36h-aarch64` + `build-builder-windows` MSVC `build.rs` Linux-gate) and update `README.md` with `.so` / dual-backend instructions before tagging `v0.4.0`.
+- [x] **playOS E2E Verification (`ark@playos.local`)**: Verified `/roms/ports/` layout, permissions/Unix LF, zero-sysroot linkage (`libc`/`libm`/`libgcc_s`), `SIMS_BACKEND="auto"` (`sims_guest.aarch64.so` `11/11` overrides + `warmboot.snap` v6 `1.61s` restore), clean `exit 0` back to `playfe` with zero orphan audio/input locks, CPU/GPU/DMC governor restoration (`ondemand`/`simple_ondemand`/`dmc_ondemand`), `sims.sh` `SIMS_FPS_CAP="20"` sync, and `.bak` cleanup (`3.1G` free).
+- [x] **Release Docs & Workflow Alignment**: Updated `README.md`, `CHANGELOG.md`, `ports/sims/sims.cfg`, and `.github/workflows/release.yml` (`r36h-port` CI build-check trigger without auto-publish + dual-backend `README_INSTALL.txt`).
+- [ ] **Post-`74c62d1` CI Verification & Tag**: Push `r36h-port` to trigger GitHub Actions (`build-r36h-aarch64` + `build-builder-linux` + `build-builder-windows`) and confirm green before tagging `v0.4.1`.

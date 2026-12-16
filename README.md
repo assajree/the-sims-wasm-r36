@@ -40,7 +40,7 @@ Measured on a physical **R36H (`RK3326`, Quad-Core Cortex-A35 @ 1.3 GHz, Mali-G3
 * **Configurable Nostalgic Splash**: During warm-start, plays the classic `800×600` *Makin' Magic* loading screen (`setup.bmp` / `setupth.bmp`) with `Music/Modes/Load/loadloop.wav` and scrolling classic captions for `SIMS_SPLASH_SECONDS` (default `30 s`, press `Start` to skip immediately, or set `0` for instant entry).
 * **60 FPS Screen-Pixel 1:1 Cursor Overlay & GPU FPS OSD**: Intercepts `user32.dll!LoadCursorFromFileA` / `SetCursor` / `ShowCursor` and composites crisp `GL_NEAREST` `.cur` sprites on the GPU at 60 FPS independently of guest render rate, supporting both `0.8×` fit (`800×600 → 640×480`) and `1:1` pixel zoom (`Select + R3`), plus an optional top-right GPU FPS badge (`SIMS_SHOW_FPS="1"`).
 * **GPU-Composited On-Screen Keyboard (`R3`)**: Built-in handheld virtual keyboard (`QWERTY`, `0–9`, symbols, `Shift`, `Space`, `Del`, `OK`) toggled with `R3`, dockable at bottom or top (`L1`/`R1`), with OS-aware OK/Back buttons and near-zero CPU overhead.
-* **RK3326 Performance Suite**: 0-FFI `KernelHost` across all 45 native kernels (`op = 1..=45`), whole-function ARM64 NEON SPR2 & Floor/Terrain rasterizers, inline Wasm leaf kernels, isometric top-cull & empty-tile fast-skip (`SIMS_ISO_CULL`), native MP3 offload (`symphonia`), 4-band area-gated multi-core D3D rasterizer, Analog Direct-Delta Smooth Pan, configurable `10/15/20/30/60` FPS cap (`SIMS_FPS_CAP`), and `SIMS_PAN_LOD="auto"` dynamic pan LOD.
+* **RK3326 Performance Suite**: 0-FFI `KernelHost` across all 47 native kernels (`op = 1..=47`), whole-function ARM64 NEON SPR2 & Floor/Terrain rasterizers, inline Wasm leaf kernels, isometric top-cull & empty-tile fast-skip (`SIMS_ISO_CULL`), native MP3 offload (`symphonia`), 4-band area-gated multi-core D3D rasterizer, Analog Direct-Delta Smooth Pan, optional True Curved-HUD 60 FPS GPU Smooth Pan (`SIMS_GPU_SMOOTH_PAN="1"`, opt-in), configurable `10/15/20/30/60` FPS cap (`SIMS_FPS_CAP="20"` default), and `SIMS_PAN_LOD="auto"` dynamic pan LOD.
 * **Native Thai Localization (`SIMS_LANGUAGE=Thai`)**: Full `CP874` (TIS-620) & Thai locale (`0x41e`) support with a zero-sysroot pure-Rust GDI `DrawTextA` shaper/rasterizer (`rustybuzz` + `ab_glyph_rasterizer` + `NotoLoopedThai`), rendering Thai vowels and tone marks cleanly without C FreeType dependencies.
 * **On-Device Config TUI (`Sims_Config.sh`) & Zero-Sysroot Host**: Native `/dev/tty1` `dialog` + `gptokeyb` configurator (`controls.cfg`, `sims.cfg`, snapshot reset), dynamically loading `libSDL2-2.0.so.0` + GLES 2.0 via `dlopen` (`NEEDED`: `libc`, `libm`, `libgcc_s`).
 * **Strict Read-Only Game Data**: Original game files are never modified; all saves, registry writes, VFS caches, and snapshots are isolated inside `saves/`. Loose 1080p widescreen patch overrides under `UIGraphics/` are automatically ignored so the engine uses clean native `800×600` assets from `UIGraphics.far`.
@@ -68,14 +68,17 @@ You must own a copy of **The Sims 1: The Complete Collection (v1.9.1.0)**. This 
 
 > *The Sims: Legacy Collection* (Steam) and SafeDisc-encrypted executables are not supported.
 
-### Option 1 (Recommended): Native `wasm2c` (`.so`) via Docker
+### Option 1 (Recommended): Native `wasm2c` (`.so`) via Portable Builder (No Docker Required)
 
 Provides faster Pause/Buy (`59–60 FPS`), higher Pan FPS (**Pause Pan `16–20`**, **Buy Pan `20–22–26`**, **Play Dense Pan `14–18`**), smaller guest binary (`42 MiB` vs `78.5 MiB`), and 11 host-linked C/NEON overrides (`overrides/src/*.c`):
 
-1. Download `sims-r36h-v*.zip` from **[Releases](https://github.com/assajree/the-sims-wasm-r36/releases)** and extract it into `/roms/ports/` on your SD card (or copy `ports/` + your built `build_cache/sims-r36h.aarch64` when building from source).
-2. On your PC with Docker, follow **[Building from Source](#building-from-source-docker)** below to generate `sims_guest.aarch64.so`, `sims_guest.meta.json`, and `sims_guest.blocks.bin` in `build_cache/`.
-3. Copy those 3 generated files into `/roms/ports/sims/`.
-4. Copy your original game data into `/roms/ports/sims/gamedata/` and launch **sims** from the **Ports** menu (`SIMS_BACKEND="auto"` automatically selects `sims_guest.aarch64.so`).
+1. Download `sims-r36h-v*.zip` and the portable `wasm2c` builder for your PC (`sims-wasm2c-builder-win-x86_64.zip` for Windows or `sims-wasm2c-builder-linux-x86_64.tar.gz` for Linux) from **[Releases](https://github.com/assajree/the-sims-wasm-r36/releases)**.
+2. Extract `sims-r36h-v*.zip` into `/roms/ports/` on your SD card.
+3. Extract `sims-wasm2c-builder-*` on your PC (keep the `toolchain/` folder next to `sims-builder`), then compile your legal copy of *The Sims: Complete Collection*:
+   * **Windows**: **Drag & drop** your `The Sims` folder onto `sims-builder-win-x86_64.exe` (it automatically detects `toolchain/` and builds `sims_guest.aarch64.so` + `.meta.json` + `.blocks.bin` in `sims_r36h_out/`).
+   * **Linux**: `./sims-builder-linux-x86_64 "/path/to/The Sims" ./out`
+4. Copy the 3 generated files (`sims_guest.aarch64.so`, `sims_guest.meta.json`, `sims_guest.blocks.bin`) into `/roms/ports/sims/`.
+5. Copy your original game data into `/roms/ports/sims/gamedata/` and launch **sims** from the **Ports** menu (`SIMS_BACKEND="auto"` automatically selects `sims_guest.aarch64.so`).
 
 ### Option 2 (Alternative — No Docker Required): Wasmtime AOT (`.cwasm`) via `sims-builder`
 
@@ -139,7 +142,7 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 | `SIMS_PAN_MODE` | `smooth` | Right Stick camera pan mode (`smooth` Analog Direct-Delta or `classic` arrow keys) |
 | `SIMS_PAN_SPEED` | `320` | Max Analog Smooth Pan speed in guest px/sec (`120..800`) |
 | `SIMS_PAN_INVERT` | `1` | Invert Right Stick X/Y camera pan (`1` = inverted, `0` = normal) |
-| `SIMS_GPU_SMOOTH_PAN` | `0` | Experimental Dual-Layer 60 FPS GPU Smooth Pan (`0` = off, `1` = on) |
+| `SIMS_GPU_SMOOTH_PAN` | `0` | Opt-in True Curved-HUD 60 FPS GPU Smooth Pan (`0` = off, `1` = on) |
 | `SIMS_PAN_LOD` | `auto` | Dynamic Pan LOD during heavy Lot panning (`auto` = engage when pan frame > 50 ms & restore on stop, `off` = disabled) |
 | `SIMS_ISO_CULL` | `1` | Isometric top-cull & empty-tile fast-skip (`1` = enabled, `0` = disabled via `--no-iso-cull`) |
 
@@ -195,7 +198,7 @@ Runtime on R36H (ARM64 / dArkOS, ArkOS, PlayOS — 1 GB RAM)
   sims-r36h.aarch64 (6.9 MiB, runtime-only, 0 Cranelift, hosts overrides/src/*.c)
      ├── dlopen(sims_guest.aarch64.so) [or Wasmtime .cwasm fallback]
      ├── SharedGuestMemory (single 4 GiB+64 MiB mmap, guard-page SIGSEGV, cooperative threads)
-     ├── KernelHost (`op = 1..=45` 0-FFI kernels) + Host-Linked C Overrides (`overrides/`)
+     ├── KernelHost (`op = 1..=47` 0-FFI kernels) + Host-Linked C Overrides (`overrides/`)
      ├── sims_runtime (Win32 / DirectDraw / D3D3 / DirectSound / Registry / CP874 + rustybuzz)
      ├── Read-only mmap FdPool + Persistent VFS Index + Multi-Core LZ4 Snapshot v6
      └── SDL2 KMSDRM + Mali-G31 GLES2 (RGB565 + 60 FPS .cur / OSK) + ALSA + Gamepad
@@ -298,8 +301,8 @@ See [`PLAN.md`](PLAN.md), [`plans/archive-phase1-4.md`](plans/archive-phase1-4.m
 * **Native C Recomp Era (Active)**:
   - [x] **Milestone 1**: Dual-backend sharded `wasm2c` (`.so`) + host-side C override layer (`overrides/`) + `KernelHost` (`op = 1..=45`) verified live on R36H (**Pause `57–59–60`**, **Buy `59–60`**, **Play `42–48–54`**, **Pause Pan `12–16–20`**, **Dense Pan `8–12–16`**, RSS `223.9–319.9 MiB`).
   - [x] **Milestone 2 & 2.2**: Eliminated `op=41..44` aliasing fallbacks (`0` fallbacks) and implemented **11 host-linked C + ARM64 NEON overrides** (`overrides/src/*.c`), verified live on R36H (**Pause `59–60`**, **Buy `56–60`**, **Play `44–50–58`**, **Pause Pan `16–20`**, **Buy Pan `20–22–26`**, **Play Dense Pan `14–18`**, RSS **`219.1–275.5 MiB`**).
-  - [ ] **Milestone 3 (E1)**: True Curved-HUD 60 FPS GPU Smooth Pan on Mali-G31.
-  - [x] **Milestone 4**: `v0.4.0` release workflow & docs updated.
+  - [x] **Milestone 3 (E1)**: True Curved-HUD 60 FPS GPU Smooth Pan on Mali-G31 (opt-in via `SIMS_GPU_SMOOTH_PAN="1"`, `0` default).
+  - [x] **Milestone 4**: playOS E2E & Release Verification (`v0.4.0` / `v0.4.1`).
 
 ---
 
