@@ -572,10 +572,10 @@ menu_settings() {
                 fi
                 ;;
             COLDBOOT)
-                if run_menu "Cold Boot Mode" "\nLoading screen smoothness vs boot speed (when no warmboot.snap):" "$SIMS_COLD_BOOT_MODE" \
-                    "fast"     "Fast (Fastest cold boot, ~10-15 FPS loading)" \
-                    "balanced" "Balanced (~15-20+ FPS, loads slightly slower)" \
-                    "smooth"   "Smooth (~20-30+ FPS, loads slightly slower)"; then
+                if run_menu "Cold Boot Mode" "\nLoading screen smoothness vs boot speed (honors FPS Cap):" "$SIMS_COLD_BOOT_MODE" \
+                    "fast"     "Fast (Fastest cold boot, ~15-17 FPS)" \
+                    "balanced" "Balanced (Max ~20 FPS, near-fast boot)" \
+                    "smooth"   "Smooth (~28-33 FPS at Cap>=30, ~5% slower)"; then
                     SIMS_COLD_BOOT_MODE="$PICK"
                     save_sims_cfg
                     show_msg "Saved" "  SIMS_COLD_BOOT_MODE set to $SIMS_COLD_BOOT_MODE."

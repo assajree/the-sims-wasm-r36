@@ -59,9 +59,9 @@ pub enum ColdBootMode {
     /// Fastest cold boot (`main=8 ms`, `bg=50 ms`).
     #[default]
     Fast,
-    /// Balanced (`main=12 ms`, `bg=20 ms`).
+    /// Balanced (`main=10 ms`, `bg=40 ms`, capped ~20 FPS; boot speed close to `fast`).
     Balanced,
-    /// Smooth loading screen (`main=16 ms`, `bg=8 ms`, ~20-30+ FPS; loads slightly slower).
+    /// Smooth loading screen (`main=12 ms`, `bg=20 ms`, ~28-33 FPS when uncapped; ~5% slower boot).
     Smooth,
 }
 
@@ -86,8 +86,8 @@ impl ColdBootMode {
     pub const fn slices(self) -> (u64, u64) {
         match self {
             Self::Fast => (SLICE_MS, POST_BOOT_BG_SLICE_MS),
-            Self::Balanced => (12, 20),
-            Self::Smooth => (16, 8),
+            Self::Balanced => (10, 40),
+            Self::Smooth => (12, 20),
         }
     }
 }
@@ -477,21 +477,17 @@ impl SharedHost {
         );
     }
 
-    /// Pace the main guest thread (`tid == 1`) after publishing a frame to honor `--fps-cap`.
-    /// Auto-bypasses during cold-boot loading (`!loader_finished`) and whenever a frame naturally
-    /// exceeds the cap interval (e.g. heavy Lot rendering or synchronous Lot loading). Releases
-    /// the cooperative turn in <=8 ms chunks so background guest threads (such as `tid=2` audio
-    /// streaming) run freely while `tid=1` waits without resetting or aborting the frame deadline,
-    /// wakes immediately on abort, and reports sleep time to `SmoothPanState` so `DynamicPanLOD`
-    /// measures real render cost rather than intentional cap sleep.
+    /// Pace the main guest thread (`tid == 1`) after publishing a frame to honor `--fps-cap`
+    /// (both during cold-boot loading and post-boot gameplay), auto-bypassing whenever a frame
+    /// naturally exceeds the cap interval (e.g. heavy Lot rendering or synchronous Lot loading).
+    /// Releases the cooperative turn in <=8 ms chunks so background guest threads (such as `tid=2`
+    /// cold-boot asset loader or audio streaming) run freely while `tid=1` waits without resetting
+    /// or aborting the frame deadline, wakes immediately on abort, and reports sleep time to
+    /// `SmoothPanState` so `DynamicPanLOD` measures real render cost rather than intentional cap sleep.
     unsafe fn pace_guest_frame(self: &Arc<Self>, tid: u32) -> ExecResult<()> {
         let Some(interval) = self.fps_cap_interval else {
             return Ok(());
         };
-        if !self.loader_finished.load(Ordering::Acquire) {
-            self.core_mut().next_frame_deadline = None;
-            return Ok(());
-        }
 
         let now = Instant::now();
         let Some(deadline) = plan_frame_pace(&mut self.core_mut().next_frame_deadline, now, interval)
@@ -3422,10 +3418,10 @@ mod frame_pacer_tests {
 
         assert_eq!(thread_slice_ms(1, false, ColdBootMode::Fast), SLICE_MS);
         assert_eq!(thread_slice_ms(2, false, ColdBootMode::Fast), POST_BOOT_BG_SLICE_MS);
-        assert_eq!(thread_slice_ms(1, false, ColdBootMode::Balanced), 12);
-        assert_eq!(thread_slice_ms(2, false, ColdBootMode::Balanced), 20);
-        assert_eq!(thread_slice_ms(1, false, ColdBootMode::Smooth), 16);
-        assert_eq!(thread_slice_ms(2, false, ColdBootMode::Smooth), 8);
+        assert_eq!(thread_slice_ms(1, false, ColdBootMode::Balanced), 10);
+        assert_eq!(thread_slice_ms(2, false, ColdBootMode::Balanced), 40);
+        assert_eq!(thread_slice_ms(1, false, ColdBootMode::Smooth), 12);
+        assert_eq!(thread_slice_ms(2, false, ColdBootMode::Smooth), 20);
 
         for mode in [ColdBootMode::Fast, ColdBootMode::Balanced, ColdBootMode::Smooth] {
             assert_eq!(thread_slice_ms(1, true, mode), SLICE_MS);
