@@ -4429,7 +4429,12 @@ unsafe fn iso_sprite_z_blit_whole_inner(
             && z_stride >= width.wrapping_mul(2)
             && color_stride > 0
             && z_stride > 0
+            && (spr & 1) == 0
         {
+            let c_box_end = u64::from(c_box_start) + u64::from(c_box);
+            let z_box_end = u64::from(z_box_start) + u64::from(z_box);
+            let vis_w_bytes = vis_w.wrapping_mul(2);
+            let clip_left_bytes = clip_left.wrapping_mul(2);
             #[derive(Clone, Copy)]
             struct Spr2RowSpan {
                 src_start: u32,
@@ -4477,6 +4482,10 @@ unsafe fn iso_sprite_z_blit_whole_inner(
                         }
                         let r_start = s_src;
                         let r_end = s_src.wrapping_add(count - 2);
+                        if (r_start & 1) != 0 || (r_end & 1) != 0 {
+                            scan_ok = false;
+                            break;
+                        }
                         s_src = r_end;
                         s_cur_c = s_next_c;
                         s_cur_z = s_next_z;
@@ -4495,12 +4504,31 @@ unsafe fn iso_sprite_z_blit_whole_inner(
                             break;
                         }
                         if let (Some(pc), Some(pz)) = (prev_c, prev_z) {
-                            if s_cur_c < pc.wrapping_add(color_stride)
-                                || s_cur_z < pz.wrapping_add(z_stride)
+                            if pc.checked_add(color_stride).map_or(true, |min_c| s_cur_c < min_c)
+                                || pz.checked_add(z_stride).map_or(true, |min_z| s_cur_z < min_z)
                             {
                                 scan_ok = false;
                                 break;
                             }
+                        }
+                        // Ensure every row's writable color and Z span stays strictly inside
+                        // `[c_box_start, c_box_end)` and `[z_box_start, z_box_end)` proven disjoint
+                        // from `spr`, `pal`, `z_lut`, `BLEND`, and each other.
+                        let Some(row_c_lo) = s_cur_c.checked_add(clip_left_bytes) else {
+                            scan_ok = false;
+                            break;
+                        };
+                        let Some(row_z_lo) = s_cur_z.checked_add(clip_left_bytes) else {
+                            scan_ok = false;
+                            break;
+                        };
+                        if row_c_lo < c_box_start
+                            || u64::from(row_c_lo) + u64::from(vis_w_bytes) > c_box_end
+                            || row_z_lo < z_box_start
+                            || u64::from(row_z_lo) + u64::from(vis_w_bytes) > z_box_end
+                        {
+                            scan_ok = false;
+                            break;
                         }
                         prev_c = Some(s_cur_c);
                         prev_z = Some(s_cur_z);
@@ -4562,7 +4590,10 @@ unsafe fn iso_sprite_z_blit_whole_inner(
                         let mut src = row.src_start;
                         let mut cur_c = row.cur_c;
                         let mut cur_z = row.cur_z;
-                        let row_c_limit = row.cur_c.wrapping_add(color_stride);
+                        let row_c_lo = row.cur_c.wrapping_add(clip_left_bytes);
+                        let row_c_hi = row_c_lo.wrapping_add(vis_w_bytes);
+                        let row_z_lo = row.cur_z.wrapping_add(clip_left_bytes);
+                        let row_z_hi = row_z_lo.wrapping_add(vis_w_bytes);
                         let x_clip_lo = row.x_clip_lo;
                         let x_clip_hi = row.x_clip_hi;
                         while src < row.src_end {
@@ -4621,8 +4652,10 @@ unsafe fn iso_sprite_z_blit_whole_inner(
                                     let mut cp = cur_c.wrapping_add(ls_b);
                                     let mut zp = cur_z.wrapping_add(ls_b);
                                     if vis > 0
-                                        && (cp < row.cur_c
-                                            || cp.wrapping_add(vis_b) > row_c_limit
+                                        && (cp < row_c_lo
+                                            || cp.checked_add(vis_b).map_or(true, |end| end > row_c_hi)
+                                            || zp < row_z_lo
+                                            || zp.checked_add(vis_b).map_or(true, |end| end > row_z_hi)
                                             || !within(cp, vis_b, mem_len)
                                             || !within(zp, vis_b, mem_len))
                                     {
@@ -4650,8 +4683,9 @@ unsafe fn iso_sprite_z_blit_whole_inner(
                                 }
                                 0x4000 => {
                                     let raw_bytes = count.wrapping_mul(3);
-                                    let pad_bytes = raw_bytes + (count & 1);
-                                    if src.wrapping_add(pad_bytes) > row.src_end {
+                                    let after_raw = src.wrapping_add(raw_bytes);
+                                    let after_pad = after_raw.wrapping_add(after_raw & 1);
+                                    if after_raw < src || after_pad < after_raw || after_pad > row.src_end {
                                         all_ok.store(false, Ordering::Relaxed);
                                         return;
                                     }
@@ -4692,8 +4726,10 @@ unsafe fn iso_sprite_z_blit_whole_inner(
                                     let mut cp = cur_c.wrapping_add(ls_2);
                                     let mut zp = cur_z.wrapping_add(ls_2);
                                     if vis > 0
-                                        && (cp < row.cur_c
-                                            || cp.wrapping_add(vis_2) > row_c_limit
+                                        && (cp < row_c_lo
+                                            || cp.checked_add(vis_2).map_or(true, |end| end > row_c_hi)
+                                            || zp < row_z_lo
+                                            || zp.checked_add(vis_2).map_or(true, |end| end > row_z_hi)
                                             || !within(cp, vis_2, mem_len)
                                             || !within(zp, vis_2, mem_len))
                                     {
@@ -9635,7 +9671,7 @@ fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
             0
         };
         let row_span_bytes = if x_max_end > x_min {
-            i64::from(x_max_end - x_min) * 2
+            (i64::from(x_max_end) - i64::from(x_min)) * 2
         } else {
             0
         };
@@ -11934,6 +11970,132 @@ mod tests {
             assert!(
                 crate::iso_parallel::parallel_iso_stats().1 > spr_par_before,
                 "expected at least one parallel sprite zblit dispatch on multi-core host"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_iso_pool_recovers_after_band0_panic() {
+        let active = 4usize.clamp(1, crate::iso_parallel::pool_max_bands());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::iso_parallel::dispatch_bands(active, &|b| {
+                if b == 0 {
+                    panic!("simulated band-0 panic");
+                }
+            });
+        }));
+        assert!(res.is_err(), "expected band-0 panic to propagate");
+
+        // Subsequent dispatches must succeed cleanly without poisoned mutex panics.
+        let sum = std::sync::atomic::AtomicUsize::new(0);
+        crate::iso_parallel::dispatch_bands(active, &|b| {
+            sum.fetch_add(b + 1, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), active * (active + 1) / 2);
+    }
+
+    #[test]
+    fn parallel_iso_sprite_zblit_rejects_z_stride_overflow_and_box_escape() {
+        let _guard = ParIsoGuard::lock();
+        let mem_size = (BLEND + 32768 + 0x40000) as usize;
+        let color_base = 0x10000u32;
+        let z_base = 0x40000u32;
+        let pal = 0x8000u32;
+        let z_lut = 0x8400u32;
+        let spr = 0x9000u32;
+        let width = 48u32;
+        let height = 24u32;
+        let color_stride = 256u32; // > width * 2
+        let z_stride = 128u32; // < color_stride, still >= width * 2 (96)
+
+        // Case 1: SPR2 stream uses 0x8000 skip-rows to escape past `height` (c_box/z_box).
+        // Pre-scan must reject parallel dispatch (`scan_ok = false`) and fall back to 1-core.
+        let mut mem_escape = vec![0u8; mem_size];
+        put_u16(&mut mem_escape, spr as usize, width as u16);
+        put_u16(&mut mem_escape, spr as usize + 2, height as u16);
+        let mut p = (spr + 0x10) as usize;
+        // Skip 20 rows, then emit 10 rows -> last rows exceed c_box_start + c_box.
+        put_u16(&mut mem_escape, p, 0x8000 | 20);
+        p += 2;
+        for _ in 0..10 {
+            let hdr = p;
+            p += 2;
+            put_u16(&mut mem_escape, p, 0x2000 | 8);
+            p += 2 + 16;
+            put_u16(&mut mem_escape, hdr, (p - hdr) as u16);
+        }
+        put_u16(&mut mem_escape, p, 0xa000);
+
+        let par_before = crate::iso_parallel::parallel_iso_stats().1;
+        crate::iso_parallel::set_parallel_iso_enabled(true);
+        let ok_esc = unsafe {
+            iso_sprite_z_blit_whole_inner(
+                mem_escape.as_mut_ptr(),
+                mem_escape.len(),
+                color_base,
+                color_stride,
+                z_base,
+                z_stride,
+                spr,
+                pal,
+                0,
+                z_lut,
+                None,
+            )
+        };
+        crate::iso_parallel::set_parallel_iso_enabled(false);
+        assert!(ok_esc);
+        assert_eq!(
+            crate::iso_parallel::parallel_iso_stats().1,
+            par_before,
+            "stream escaping c_box/z_box must not dispatch in parallel"
+        );
+
+        // Case 2: Row writes past `width` (and past `z_stride`) while still `< color_stride`.
+        // Parallel worker must detect `zp > row_z_hi` / `cp > row_c_hi` and return `false`
+        // without writing into adjacent rows.
+        let mut mem_wide = vec![0u8; mem_size];
+        put_u16(&mut mem_wide, spr as usize, width as u16);
+        put_u16(&mut mem_wide, spr as usize + 2, height as u16);
+        let mut p = (spr + 0x10) as usize;
+        for r in 0..height {
+            let hdr = p;
+            p += 2;
+            if r == 12 {
+                // Skip 70 px (= 140 bytes > z_stride=128, < color_stride=256) then write 4 px
+                put_u16(&mut mem_wide, p, 0x6000 | 70);
+                p += 2;
+                put_u16(&mut mem_wide, p, 0x2000 | 4);
+                p += 2 + 8;
+            } else {
+                put_u16(&mut mem_wide, p, 0x2000 | 4);
+                p += 2 + 8;
+            }
+            put_u16(&mut mem_wide, hdr, (p - hdr) as u16);
+        }
+        put_u16(&mut mem_wide, p, 0xa000);
+
+        crate::iso_parallel::set_parallel_iso_enabled(true);
+        let ok_wide = unsafe {
+            iso_sprite_z_blit_whole_inner(
+                mem_wide.as_mut_ptr(),
+                mem_wide.len(),
+                color_base,
+                color_stride,
+                z_base,
+                z_stride,
+                spr,
+                pal,
+                0,
+                z_lut,
+                None,
+            )
+        };
+        crate::iso_parallel::set_parallel_iso_enabled(false);
+        if crate::iso_parallel::pool_max_bands() >= 2 {
+            assert!(
+                !ok_wide,
+                "parallel worker must reject row write exceeding width/z_stride"
             );
         }
     }

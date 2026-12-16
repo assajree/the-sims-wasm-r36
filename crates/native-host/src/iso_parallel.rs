@@ -193,14 +193,14 @@ fn worker_loop(worker_idx: usize, shared: Arc<PoolShared>) {
             }
             if cur_gen == seen_gen {
                 // SeqCst handshake prevents lost wakeup with main thread's publish.
-                let mut g = shared.park_mu.lock().unwrap();
+                let mut g = shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
                 shared.sleeping_workers.fetch_add(1, Ordering::SeqCst);
                 loop {
                     cur_gen = my_gen.load(Ordering::SeqCst);
                     if cur_gen != seen_gen {
                         break;
                     }
-                    g = shared.park_cv.wait(g).unwrap();
+                    g = shared.park_cv.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
                 shared.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
             }
@@ -219,7 +219,7 @@ fn worker_loop(worker_idx: usize, shared: Arc<PoolShared>) {
         if shared.remaining.fetch_sub(1, Ordering::SeqCst) == 1
             && shared.main_waiting.load(Ordering::SeqCst)
         {
-            let _g = shared.done_mu.lock().unwrap();
+            let _g = shared.done_mu.lock().unwrap_or_else(|e| e.into_inner());
             shared.done_cv.notify_one();
         }
     }
@@ -241,10 +241,10 @@ impl DispatchGuard<'_> {
                 std::hint::spin_loop();
                 spins += 1;
             } else {
-                let mut g = self.shared.done_mu.lock().unwrap();
+                let mut g = self.shared.done_mu.lock().unwrap_or_else(|e| e.into_inner());
                 self.shared.main_waiting.store(true, Ordering::SeqCst);
                 while self.shared.remaining.load(Ordering::SeqCst) != 0 {
-                    g = self.shared.done_cv.wait(g).unwrap();
+                    g = self.shared.done_cv.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
                 self.shared.main_waiting.store(false, Ordering::SeqCst);
                 break;
@@ -279,7 +279,7 @@ pub fn dispatch_bands<F: Fn(usize) + Sync>(requested_bands: usize, f: &F) {
         return;
     }
 
-    let _dispatch_lock = pool.dispatch_lock.lock().unwrap();
+    let _dispatch_lock = pool.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
     let worker_active = active_bands - 1;
 
     unsafe {
@@ -297,7 +297,7 @@ pub fn dispatch_bands<F: Fn(usize) + Sync>(requested_bands: usize, f: &F) {
         pool.shared.worker_gen[w].fetch_add(1, Ordering::SeqCst);
     }
     if pool.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
-        let _g = pool.shared.park_mu.lock().unwrap();
+        let _g = pool.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
         pool.shared.park_cv.notify_all();
     }
 
@@ -315,13 +315,14 @@ pub fn dispatch_bands<F: Fn(usize) + Sync>(requested_bands: usize, f: &F) {
 /// Compute `[band_y0, band_y1)` for `band_idx` out of `active_bands` partitioning `[y_min, y_max)`.
 #[inline(always)]
 pub fn band_range_i32(y_min: i32, y_max: i32, active_bands: usize, band_idx: usize) -> (i32, i32) {
-    let span = y_max - y_min;
-    let base = span / (active_bands as i32);
-    let extra = span % (active_bands as i32);
-    let bi = band_idx as i32;
-    let start = y_min + bi * base + bi.min(extra);
-    let len = base + i32::from(bi < extra);
-    (start, start + len)
+    let span = i64::from(y_max) - i64::from(y_min);
+    let bands = active_bands as i64;
+    let base = span / bands;
+    let extra = span % bands;
+    let bi = band_idx as i64;
+    let start = i64::from(y_min) + bi * base + bi.min(extra);
+    let len = base + i64::from(bi < extra);
+    (start as i32, (start + len) as i32)
 }
 
 /// Compute `[r0, r1)` for `band_idx` out of `active_bands` partitioning `0..total`.
