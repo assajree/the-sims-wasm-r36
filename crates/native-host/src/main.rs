@@ -208,6 +208,10 @@ struct Args {
     #[arg(long, default_value = "fast")]
     cold_boot_mode: String,
 
+    /// Prototype: execute `tid=1` (loading UI) and `tid>1` (loader) on separate CPU cores during cold boot (`!loader_finished`), handing off to cooperative TurnScheduler when loading completes.
+    #[arg(long, default_value_t = false)]
+    parallel_cold_boot: bool,
+
     /// Disable host-side C overrides (`overrides/src/*.c`) when running a `wasm2c` `.so` guest.
     #[arg(long, default_value_t = false)]
     no_c_overrides: bool,
@@ -561,7 +565,9 @@ fn main() -> Result<()> {
     }
     let already_restored = restored_run.is_some();
     kernel.set_lazy_unlock(true);
-    kernel.set_cs_mirror(true);
+    // In parallel cold-boot mode, defer enabling the non-atomic inline CS mirror until the
+    // loader finishes and tid=1 hands off back to the cooperative TurnScheduler.
+    kernel.set_cs_mirror(!(args.parallel_cold_boot && !already_restored));
     if already_restored {
         kernel.sync_cs_to_guest(&mut process);
         sync_host_flags()?;
@@ -650,10 +656,17 @@ fn main() -> Result<()> {
     };
     let cold_boot_mode = ColdBootMode::parse(&args.cold_boot_mode);
     println!(
-        "[boot] fps_cap={} mode={} cold_boot_mode={}",
+        "[boot] fps_cap={} mode={} cold_boot_mode={} parallel_cold_boot={}",
         fps_cap,
         fps_cap_mode.as_str(),
-        cold_boot_mode.as_str()
+        cold_boot_mode.as_str(),
+        if args.parallel_cold_boot && !already_restored {
+            "on"
+        } else if args.parallel_cold_boot {
+            "bypassed(warm-restore)"
+        } else {
+            "off"
+        }
     );
 
     let headless_audio = audio_ring_opt.clone();
@@ -674,6 +687,7 @@ fn main() -> Result<()> {
         snapshot_cfg,
         guest_fps_cap,
         cold_boot_mode,
+        args.parallel_cold_boot,
         mono_offset_ms,
         already_restored,
     );

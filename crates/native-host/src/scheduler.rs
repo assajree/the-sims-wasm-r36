@@ -38,7 +38,7 @@ use std::fmt;
 use std::os::raw::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::{
@@ -332,6 +332,10 @@ pub struct SharedHost {
     pub snapshot_cfg: Option<SnapshotConfig>,
     fps_cap_interval: Option<Duration>,
     cold_boot_mode: ColdBootMode,
+    parallel_cold_boot: bool,
+    parallel_active: AtomicBool,
+    parallel_cs_restored: AtomicBool,
+    parallel_unparked_guests: AtomicU32,
     mono_offset_ms: f64,
     start_instant: Instant,
     aborted: AtomicBool,
@@ -348,7 +352,18 @@ pub struct SharedHost {
     last_atomic_publish_ms: AtomicU64,
     turn_lock: Mutex<TurnState>,
     turn_cv: Condvar,
+    core_lock: Mutex<()>,
     core: UnsafeCell<RuntimeCore>,
+}
+
+/// Exclusive access guard for `SharedHost::core` (`RuntimeCore`).
+/// - `Cooperative`: caller holds `TurnScheduler`'s exclusive turn (`active_thread == Some(tid)`).
+/// - `Parallel`: during `--parallel-cold-boot` (`!loader_finished`), caller holds `core_lock`
+///   only across host-side operations while guest code runs freely on separate CPU cores.
+enum HostGuard<'a> {
+    Cooperative,
+    #[allow(dead_code)]
+    Parallel(MutexGuard<'a, ()>),
 }
 
 unsafe impl Send for SharedHost {}
@@ -373,6 +388,7 @@ impl SharedHost {
         snapshot_cfg: Option<SnapshotConfig>,
         fps_cap_hz: Option<u32>,
         cold_boot_mode: ColdBootMode,
+        parallel_cold_boot: bool,
         mono_offset_ms: f64,
         already_restored: bool,
     ) -> Arc<Self> {
@@ -383,6 +399,7 @@ impl SharedHost {
         let fps_cap_interval = fps_cap_hz
             .filter(|&hz| hz > 0)
             .map(|hz| Duration::from_secs_f64(1.0 / f64::from(hz)));
+        let start_parallel = parallel_cold_boot && !already_restored;
         Arc::new(Self {
             backend,
             metadata,
@@ -397,6 +414,10 @@ impl SharedHost {
             snapshot_cfg,
             fps_cap_interval,
             cold_boot_mode,
+            parallel_cold_boot,
+            parallel_active: AtomicBool::new(start_parallel),
+            parallel_cs_restored: AtomicBool::new(!start_parallel),
+            parallel_unparked_guests: AtomicU32::new(0),
             mono_offset_ms,
             start_instant: Instant::now(),
             aborted: AtomicBool::new(false),
@@ -420,6 +441,7 @@ impl SharedHost {
                 abort_reason: None,
             }),
             turn_cv: Condvar::new(),
+            core_lock: Mutex::new(()),
             core: UnsafeCell::new(RuntimeCore {
                 process,
                 kernel,
@@ -437,11 +459,135 @@ impl SharedHost {
     pub fn request_abort(&self, reason: impl Into<String>) {
         let msg = reason.into();
         self.aborted.store(true, Ordering::Release);
+        self.parallel_active.store(false, Ordering::Release);
         let mut st = self.turn_lock.lock().unwrap();
         if st.abort_reason.is_none() {
             st.abort_reason = Some(msg);
         }
         self.turn_cv.notify_all();
+    }
+
+    #[inline]
+    pub fn is_parallel_active(&self) -> bool {
+        self.parallel_cold_boot && self.parallel_active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn parallel_guest_enter(&self) {
+        self.parallel_unparked_guests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn parallel_guest_leave(&self) {
+        let prev = self.parallel_unparked_guests.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "parallel_unparked_guests underflow");
+        if prev == 1 {
+            let _st = self.turn_lock.lock().unwrap();
+            self.turn_cv.notify_all();
+        }
+    }
+
+    #[inline]
+    fn leave_parallel_guest_if_counted<C: GuestThreadCtx>(&self, ctx: &mut C) {
+        if ctx.parallel_counted() {
+            ctx.set_parallel_counted(false);
+            self.parallel_guest_leave();
+        }
+    }
+
+    /// Acquire exclusive host access to `RuntimeCore`.
+    /// - When `--parallel-cold-boot` is off (or this thread already holds the cooperative turn),
+    ///   returns `HostGuard::Cooperative` with zero locking overhead.
+    /// - When parallel cold boot is active (`!ctx.holds_turn()`), acquires `core_lock`.
+    /// - If the loader finished while this thread was running in parallel mode (`parallel_active`
+    ///   flipped to `false`), seamlessly leaves parallel accounting, acquires `turn_lock`, sets
+    ///   `holds_turn = true`, syncs guest memory, and (on `tid=1`) waits for any remaining
+    ///   unparked parallel guest threads to stop before re-enabling the inline CS mirror.
+    fn enter_host<C: GuestThreadCtx>(&self, ctx: &mut C) -> ExecResult<HostGuard<'_>> {
+        if !self.parallel_cold_boot || ctx.holds_turn() {
+            return Ok(HostGuard::Cooperative);
+        }
+        if self.parallel_active.load(Ordering::Acquire) {
+            let guard = self.core_lock.lock().unwrap();
+            if self.parallel_active.load(Ordering::Acquire) {
+                return Ok(HostGuard::Parallel(guard));
+            }
+            drop(guard);
+        }
+        // Handoff from parallel cold-boot mode back to cooperative TurnScheduler.
+        // Decrement parallel_unparked_guests BEFORE acquire_turn so tid=1's quiesce barrier
+        // cannot deadlock waiting on a thread blocked in acquire_turn.
+        self.leave_parallel_guest_if_counted(ctx);
+        self.check_abort()?;
+        let tid = ctx.thread_id();
+        self.acquire_turn(tid)?;
+        ctx.set_holds_turn(true);
+        ctx.sync_memory()?;
+        if tid == 1 && !self.parallel_cs_restored.swap(true, Ordering::AcqRel) {
+            // Quiesce any other unparked parallel guest threads before re-enabling non-atomic
+            // `cs_mirror` and cooperative assumptions.
+            if self.parallel_unparked_guests.load(Ordering::Acquire) > 0 {
+                let deadline = Instant::now() + Duration::from_millis(500);
+                let mut st = self.turn_lock.lock().unwrap();
+                while self.parallel_unparked_guests.load(Ordering::Acquire) > 0
+                    && !self.is_aborted()
+                    && Instant::now() < deadline
+                {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let (g, _) = self.turn_cv.wait_timeout(st, rem).unwrap();
+                    st = g;
+                }
+            }
+            unsafe {
+                let core = self.core_mut();
+                core.kernel.set_cs_mirror(true);
+                core.kernel.sync_cs_to_guest(&mut core.process);
+            }
+            println!(
+                "[parallel-boot] t={:.2}s tid=1 handed off cleanly to cooperative TurnScheduler (cs_mirror re-enabled)",
+                self.start_instant.elapsed().as_secs_f64()
+            );
+        }
+        unsafe {
+            let _ = self.core_mut().kernel.set_thread(tid);
+        }
+        Ok(HostGuard::Cooperative)
+    }
+
+    /// Pace `tid=1` outside `core_lock` during parallel cold boot so the loading-screen loop
+    /// never spins and starves the background loader's `core_lock` / DDR3L memory bandwidth.
+    /// Wakes immediately via `turn_cv` if loading finishes (`!parallel_active`) or host aborts.
+    fn pace_parallel_cold_boot_main<C: GuestThreadCtx>(&self, ctx: &mut C, published: bool) {
+        if !self.is_parallel_active() || self.is_aborted() {
+            return;
+        }
+        let now = Instant::now();
+        let sleep_dur = if published {
+            let interval = Duration::from_millis(16);
+            let mut dl = ctx.cold_boot_frame_deadline();
+            match plan_frame_pace(&mut dl, now, interval) {
+                Some(target) => {
+                    ctx.set_cold_boot_frame_deadline(Some(advance_frame_deadline(
+                        target,
+                        target,
+                        interval,
+                    )));
+                    target.saturating_duration_since(now)
+                }
+                None => {
+                    ctx.set_cold_boot_frame_deadline(dl);
+                    Duration::ZERO
+                }
+            }
+        } else {
+            Duration::from_millis(1)
+        };
+        if sleep_dur.is_zero() {
+            return;
+        }
+        let st = self.turn_lock.lock().unwrap();
+        if self.is_parallel_active() && !self.is_aborted() {
+            let _ = self.turn_cv.wait_timeout(st, sleep_dur).unwrap();
+        }
     }
 
     /// Trigger an immediate manual `warmboot.snap` capture (e.g. `Select + L2`).
@@ -721,7 +867,90 @@ impl SharedHost {
                     0xc000_0005
                 }
             };
-            if host.acquire_turn(tid).is_ok() {
+            if host.is_parallel_active() {
+                if tid >= 3 && exit_code == 0 {
+                    // Never block on `turn_cv` while holding `core_lock` (avoids lock-order
+                    // inversion against `shutdown_and_flush` or cooperative callers).
+                    let claimed_turn_under_core = {
+                        let core_guard = host.core_lock.lock().unwrap();
+                        if host.parallel_active.load(Ordering::Acquire) {
+                            let claimed = {
+                                let mut st = host.turn_lock.lock().unwrap();
+                                host.loader_finished.store(true, Ordering::Release);
+                                host.parallel_active.store(false, Ordering::Release);
+                                let ok = if st.active_thread.is_none() && !host.is_aborted() {
+                                    st.active_thread = Some(tid);
+                                    true
+                                } else {
+                                    false
+                                };
+                                host.turn_cv.notify_all();
+                                ok
+                            };
+                            if claimed {
+                                println!(
+                                    "[parallel-boot] t={:.2}s loader tid={tid} finished; initiating handoff to cooperative TurnScheduler",
+                                    host.start_instant.elapsed().as_secs_f64()
+                                );
+                                if host.profiler.is_enabled() {
+                                    println!(
+                                        "[trace] t={:.2}s finish_thread tid={tid} exit_code={exit_code:#x}",
+                                        host.start_instant.elapsed().as_secs_f64()
+                                    );
+                                }
+                                unsafe {
+                                    let core = host.core_mut();
+                                    let _ = core.kernel.finish_thread(tid, exit_code);
+                                    let _ = host.service_host_locked(tid);
+                                }
+                                drop(core_guard);
+                                host.release_turn(tid, false);
+                                true
+                            } else {
+                                drop(core_guard);
+                                false
+                            }
+                        } else {
+                            drop(core_guard);
+                            false
+                        }
+                    };
+                    if !claimed_turn_under_core && host.acquire_turn(tid).is_ok() {
+                        unsafe {
+                            let core = host.core_mut();
+                            let _ = core.kernel.finish_thread(tid, exit_code);
+                            let _ = host.service_host_locked(tid);
+                        }
+                        host.release_turn(tid, false);
+                    }
+                } else {
+                    let core_guard = host.core_lock.lock().unwrap();
+                    if host.parallel_active.load(Ordering::Acquire) {
+                        if host.profiler.is_enabled() {
+                            println!(
+                                "[trace] t={:.2}s finish_thread tid={tid} exit_code={exit_code:#x}",
+                                host.start_instant.elapsed().as_secs_f64()
+                            );
+                        }
+                        unsafe {
+                            let core = host.core_mut();
+                            let _ = core.kernel.finish_thread(tid, exit_code);
+                            let _ = host.service_host_locked(tid);
+                        }
+                        drop(core_guard);
+                    } else {
+                        drop(core_guard);
+                        if host.acquire_turn(tid).is_ok() {
+                            unsafe {
+                                let core = host.core_mut();
+                                let _ = core.kernel.finish_thread(tid, exit_code);
+                                let _ = host.service_host_locked(tid);
+                            }
+                            host.release_turn(tid, false);
+                        }
+                    }
+                }
+            } else if host.acquire_turn(tid).is_ok() {
                 if tid >= 3 && exit_code == 0 {
                     host.loader_finished.store(true, Ordering::Release);
                 }
@@ -752,8 +981,12 @@ impl SharedHost {
     /// blits finish so `primary_fb` and `world_fb` (from `op = 46`) are published atomically.
     /// Safety: Caller is a guest thread currently holding `TurnScheduler`'s exclusive turn.
     pub(crate) fn on_atomic_frame_publish(&self, tid: u32) {
-        // During cold-boot loading, let the `ddraw.dll` path handle frame publish + loader yield.
-        if !self.loader_finished.load(Ordering::Acquire) {
+        // During cold-boot loading (and until parallel handoff completes), let the `ddraw.dll`
+        // path handle frame publish + loader pacing safely.
+        if !self.loader_finished.load(Ordering::Acquire)
+            || self.parallel_active.load(Ordering::Acquire)
+            || !self.parallel_cs_restored.load(Ordering::Acquire)
+        {
             return;
         }
         let now_ms = self.start_instant.elapsed().as_millis().max(1) as u64;
@@ -817,12 +1050,14 @@ impl SharedHost {
         }
         st.active_thread = Some(0);
         drop(st);
+        let _core_guard = self.core_lock.lock().unwrap();
         unsafe {
             let core = self.core_mut();
             if let Err(e) = core.storage.compact_if_large(&mut core.kernel) {
                 eprintln!("[storage] shutdown flush warning: {e}");
             }
         }
+        drop(_core_guard);
         self.release_turn(0, false);
     }
 }
@@ -840,6 +1075,10 @@ pub(crate) struct ThreadStoreData {
     slice_deadline: Instant,
     last_call_slot: u32,
     synced_committed: usize,
+    holds_turn: bool,
+    parallel_counted: bool,
+    cold_boot_frame_deadline: Option<Instant>,
+    cold_boot_published: bool,
 }
 
 impl ThreadStoreData {
@@ -875,6 +1114,14 @@ trait GuestThreadCtx {
     fn last_call_slot(&self) -> u32;
     fn set_last_call_slot(&mut self, slot: u32);
     fn synced_committed(&self) -> usize;
+    fn holds_turn(&self) -> bool;
+    fn set_holds_turn(&mut self, held: bool);
+    fn parallel_counted(&self) -> bool;
+    fn set_parallel_counted(&mut self, counted: bool);
+    fn cold_boot_frame_deadline(&self) -> Option<Instant>;
+    fn set_cold_boot_frame_deadline(&mut self, dl: Option<Instant>);
+    fn cold_boot_published(&self) -> bool;
+    fn set_cold_boot_published(&mut self, published: bool);
     fn get_reg(&mut self, idx: usize) -> i32;
     fn set_reg(&mut self, idx: usize, val: i32);
     fn get_fpu_control(&mut self) -> Option<i32>;
@@ -935,6 +1182,38 @@ impl GuestThreadCtx for Caller<'_, ThreadStoreData> {
     #[inline]
     fn synced_committed(&self) -> usize {
         self.data().synced_committed
+    }
+    #[inline]
+    fn holds_turn(&self) -> bool {
+        self.data().holds_turn
+    }
+    #[inline]
+    fn set_holds_turn(&mut self, held: bool) {
+        self.data_mut().holds_turn = held;
+    }
+    #[inline]
+    fn parallel_counted(&self) -> bool {
+        self.data().parallel_counted
+    }
+    #[inline]
+    fn set_parallel_counted(&mut self, counted: bool) {
+        self.data_mut().parallel_counted = counted;
+    }
+    #[inline]
+    fn cold_boot_frame_deadline(&self) -> Option<Instant> {
+        self.data().cold_boot_frame_deadline
+    }
+    #[inline]
+    fn set_cold_boot_frame_deadline(&mut self, dl: Option<Instant>) {
+        self.data_mut().cold_boot_frame_deadline = dl;
+    }
+    #[inline]
+    fn cold_boot_published(&self) -> bool {
+        self.data().cold_boot_published
+    }
+    #[inline]
+    fn set_cold_boot_published(&mut self, published: bool) {
+        self.data_mut().cold_boot_published = published;
     }
     #[inline]
     fn get_reg(&mut self, idx: usize) -> i32 {
@@ -1027,6 +1306,38 @@ impl GuestThreadCtx for StoreThreadCtx<'_> {
         self.store.data().synced_committed
     }
     #[inline]
+    fn holds_turn(&self) -> bool {
+        self.store.data().holds_turn
+    }
+    #[inline]
+    fn set_holds_turn(&mut self, held: bool) {
+        self.store.data_mut().holds_turn = held;
+    }
+    #[inline]
+    fn parallel_counted(&self) -> bool {
+        self.store.data().parallel_counted
+    }
+    #[inline]
+    fn set_parallel_counted(&mut self, counted: bool) {
+        self.store.data_mut().parallel_counted = counted;
+    }
+    #[inline]
+    fn cold_boot_frame_deadline(&self) -> Option<Instant> {
+        self.store.data().cold_boot_frame_deadline
+    }
+    #[inline]
+    fn set_cold_boot_frame_deadline(&mut self, dl: Option<Instant>) {
+        self.store.data_mut().cold_boot_frame_deadline = dl;
+    }
+    #[inline]
+    fn cold_boot_published(&self) -> bool {
+        self.store.data().cold_boot_published
+    }
+    #[inline]
+    fn set_cold_boot_published(&mut self, published: bool) {
+        self.store.data_mut().cold_boot_published = published;
+    }
+    #[inline]
     fn get_reg(&mut self, idx: usize) -> i32 {
         let g = self.store.data().regs()[idx];
         match g.get(self.store.as_context_mut()) {
@@ -1083,6 +1394,10 @@ struct Wasm2cThreadState {
     slice_deadline: Cell<Instant>,
     last_call_slot: Cell<u32>,
     synced_committed: Cell<usize>,
+    holds_turn: Cell<bool>,
+    parallel_counted: Cell<bool>,
+    cold_boot_frame_deadline: Cell<Option<Instant>>,
+    cold_boot_published: Cell<bool>,
     pending_error: UnsafeCell<Option<ExecError>>,
 }
 
@@ -1167,6 +1482,38 @@ impl GuestThreadCtx for Wasm2cThreadRef {
     #[inline]
     fn synced_committed(&self) -> usize {
         self.state().synced_committed.get()
+    }
+    #[inline]
+    fn holds_turn(&self) -> bool {
+        self.state().holds_turn.get()
+    }
+    #[inline]
+    fn set_holds_turn(&mut self, held: bool) {
+        self.state().holds_turn.set(held);
+    }
+    #[inline]
+    fn parallel_counted(&self) -> bool {
+        self.state().parallel_counted.get()
+    }
+    #[inline]
+    fn set_parallel_counted(&mut self, counted: bool) {
+        self.state().parallel_counted.set(counted);
+    }
+    #[inline]
+    fn cold_boot_frame_deadline(&self) -> Option<Instant> {
+        self.state().cold_boot_frame_deadline.get()
+    }
+    #[inline]
+    fn set_cold_boot_frame_deadline(&mut self, dl: Option<Instant>) {
+        self.state().cold_boot_frame_deadline.set(dl);
+    }
+    #[inline]
+    fn cold_boot_published(&self) -> bool {
+        self.state().cold_boot_published.get()
+    }
+    #[inline]
+    fn set_cold_boot_published(&mut self, published: bool) {
+        self.state().cold_boot_published.set(published);
     }
     #[inline]
     fn get_reg(&mut self, idx: usize) -> i32 {
@@ -1301,6 +1648,34 @@ enum ThreadExecution {
 }
 
 impl ThreadExecution {
+    fn holds_turn(&self) -> bool {
+        match self {
+            Self::Wasmtime { store, .. } => store.data().holds_turn,
+            Self::Wasm2c(owned) => owned.state.holds_turn.get(),
+        }
+    }
+
+    fn set_holds_turn(&mut self, held: bool) {
+        match self {
+            Self::Wasmtime { store, .. } => store.data_mut().holds_turn = held,
+            Self::Wasm2c(owned) => owned.state.holds_turn.set(held),
+        }
+    }
+
+    fn parallel_counted(&self) -> bool {
+        match self {
+            Self::Wasmtime { store, .. } => store.data().parallel_counted,
+            Self::Wasm2c(owned) => owned.state.parallel_counted.get(),
+        }
+    }
+
+    fn set_parallel_counted(&mut self, counted: bool) {
+        match self {
+            Self::Wasmtime { store, .. } => store.data_mut().parallel_counted = counted,
+            Self::Wasm2c(owned) => owned.state.parallel_counted.set(counted),
+        }
+    }
+
     fn sync_memory(&mut self) -> ExecResult<()> {
         match self {
             Self::Wasmtime { store, run_at, .. } => {
@@ -1448,6 +1823,10 @@ fn create_thread_execution(
                 slice_deadline: Cell::new(Instant::now() + Duration::from_millis(SLICE_MS)),
                 last_call_slot: Cell::new(0),
                 synced_committed: Cell::new(committed),
+                holds_turn: Cell::new(true),
+                parallel_counted: Cell::new(false),
+                cold_boot_frame_deadline: Cell::new(None),
+                cold_boot_published: Cell::new(false),
                 pending_error: UnsafeCell::new(None),
             });
             let callbacks = SimsHostCallbacks {
@@ -1487,6 +1866,10 @@ fn create_thread_execution(
                     slice_deadline: Instant::now() + Duration::from_millis(SLICE_MS),
                     last_call_slot: 0,
                     synced_committed: 0,
+                    holds_turn: true,
+                    parallel_counted: false,
+                    cold_boot_frame_deadline: None,
+                    cold_boot_published: false,
                 },
             );
 
@@ -1555,6 +1938,10 @@ fn create_thread_execution(
                  a1: i32,
                  a2: i32|
                  -> i32 {
+                    let committed = caller.data().host.shared_mem.committed_bytes();
+                    if caller.data().synced_committed != committed {
+                        let _ = caller.sync_memory();
+                    }
                     crate::kernels::handle_native_kernel(&mut caller, op, a0, a1, a2)
                 },
             );
@@ -1603,18 +1990,43 @@ fn create_thread_execution(
 /// Execute main guest thread (thread 1): initialize DLLs (`gimex.dll`, `ijl10.dll`)
 /// and invoke `Sims.exe` entry point (`run(metadata.entry)`).
 pub fn run_main_thread(host: &Arc<SharedHost>, images: &[ModuleMetadata]) -> Result<()> {
-    host.acquire_turn(1)
-        .map_err(|e| anyhow::anyhow!("acquire main turn: {e:?}"))?;
+    let start_parallel = host.is_parallel_active();
+    if !start_parallel {
+        host.acquire_turn(1)
+            .map_err(|e| anyhow::anyhow!("acquire main turn: {e:?}"))?;
+    }
 
     let mut exec = create_thread_execution(host, 1, MAIN_TEB, MAIN_STACK_BASE)?;
+    exec.set_holds_turn(!start_parallel);
+    if start_parallel {
+        host.parallel_guest_enter();
+        exec.set_parallel_counted(true);
+    }
 
     // 1. Initialize loaded DLLs in topological dependency order (`DllMain(base, DLL_PROCESS_ATTACH, 0)`).
     for (name, base, entry) in initialization_order(images) {
         println!("[boot] initializing {name} @ {entry:#010x} (base {base:#010x})...");
-        let ok = exec
-            .call_guest(entry, &[base, 1, 0])
-            .map_err(|e| anyhow::anyhow!("DLL init {name} failed: {e:?}"))?;
+        let ok = match exec.call_guest(entry, &[base, 1, 0]) {
+            Ok(v) => v,
+            Err(e) => {
+                if exec.parallel_counted() {
+                    exec.set_parallel_counted(false);
+                    host.parallel_guest_leave();
+                }
+                if exec.holds_turn() {
+                    host.release_turn(1, false);
+                }
+                anyhow::bail!("DLL init {name} failed: {e:?}");
+            }
+        };
         if ok == 0 {
+            if exec.parallel_counted() {
+                exec.set_parallel_counted(false);
+                host.parallel_guest_leave();
+            }
+            if exec.holds_turn() {
+                host.release_turn(1, false);
+            }
             anyhow::bail!("DLL initialization returned FALSE for {name}");
         }
     }
@@ -1626,12 +2038,26 @@ pub fn run_main_thread(host: &Arc<SharedHost>, images: &[ModuleMetadata]) -> Res
         host.imports.bindings.len()
     );
 
-    exec.sync_memory()
-        .map_err(|e| anyhow::anyhow!("sync main memory: {e:?}"))?;
+    if let Err(e) = exec.sync_memory() {
+        if exec.parallel_counted() {
+            exec.set_parallel_counted(false);
+            host.parallel_guest_leave();
+        }
+        if exec.holds_turn() {
+            host.release_turn(1, false);
+        }
+        anyhow::bail!("sync main memory: {e:?}");
+    }
 
     let result = exec.run_entry(host.metadata.entry);
 
-    host.release_turn(1, false);
+    if exec.parallel_counted() {
+        exec.set_parallel_counted(false);
+        host.parallel_guest_leave();
+    }
+    if exec.holds_turn() {
+        host.release_turn(1, false);
+    }
 
     match result {
         Ok(()) => {
@@ -1661,11 +2087,25 @@ pub fn run_main_thread(host: &Arc<SharedHost>, images: &[ModuleMetadata]) -> Res
 }
 
 fn run_worker_thread(host: &Arc<SharedHost>, desc: ExecutionDescriptor) -> Result<u32> {
-    host.acquire_turn(desc.id)
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let start_parallel = host.is_parallel_active();
+    if !start_parallel {
+        host.acquire_turn(desc.id)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    }
     let mut exec = create_thread_execution(host, desc.id, desc.teb, desc.stack_base)?;
+    exec.set_holds_turn(!start_parallel);
+    if start_parallel {
+        host.parallel_guest_enter();
+        exec.set_parallel_counted(true);
+    }
     let res = exec.call_guest(desc.entry, &[desc.parameter]);
-    host.release_turn(desc.id, false);
+    if exec.parallel_counted() {
+        exec.set_parallel_counted(false);
+        host.parallel_guest_leave();
+    }
+    if exec.holds_turn() {
+        host.release_turn(desc.id, false);
+    }
     match res {
         Ok(code) => Ok(code),
         Err(ExecError::Exit(code)) => Ok(code),
@@ -1871,9 +2311,24 @@ fn handle_checkpoint<C: GuestThreadCtx>(ctx: &mut C, guest_va: u32) -> ExecResul
 
     host.check_abort()?;
 
+    let guard = host.enter_host(ctx)?;
     unsafe {
         host.service_host_locked(tid)?;
     }
+
+    if !ctx.holds_turn() {
+        // Parallel cold-boot mode: release `core_lock` without cooperative turn yield,
+        // sync memory metadata if another thread grew guest RAM, and set next housekeeping slice.
+        drop(guard);
+        let committed = host.shared_mem.committed_bytes();
+        if ctx.synced_committed() != committed {
+            ctx.sync_memory()?;
+        }
+        let slice_ms = if tid > 1 { 20 } else { 16 };
+        ctx.set_slice_deadline(Instant::now() + Duration::from_millis(slice_ms));
+        return Ok(());
+    }
+    drop(guard);
 
     // Yield turn if another guest thread is ready to run.
     let should_yield = {
@@ -1906,13 +2361,16 @@ fn handle_dispatch<C: GuestThreadCtx>(ctx: &mut C, slot: u32) -> ExecResult<()> 
     // Slots 1..=10: x87 FPU / RDTSC / CPUID helpers (`Process::cpu_helper`).
     if (1..=10).contains(&slot) {
         let regs = ctx.snapshot_regs_i32();
-        let result = unsafe {
-            let now_ms = host.monotonic_ms_locked();
-            let core = host.core_mut();
-            let _ = core.kernel.set_thread(tid);
-            core.process
-                .cpu_helper(slot, regs, now_ms)
-                .map_err(|e| ExecError::Other(format!("cpu_helper({slot}): {e}")))?
+        let result = {
+            let _guard = host.enter_host(ctx)?;
+            unsafe {
+                let now_ms = host.monotonic_ms_locked();
+                let core = host.core_mut();
+                let _ = core.kernel.set_thread(tid);
+                core.process
+                    .cpu_helper(slot, regs, now_ms)
+                    .map_err(|e| ExecError::Other(format!("cpu_helper({slot}): {e}")))?
+            }
         };
         for (i, &val) in result.iter().enumerate() {
             ctx.set_reg(i, val);
@@ -1976,77 +2434,112 @@ fn handle_dispatch<C: GuestThreadCtx>(ctx: &mut C, slot: u32) -> ExecResult<()> 
     }
     let args = &args_buf[..arg_len];
 
-    // Fast-path for ultra-hot lock-free Interlocked* leaf APIs (~6M calls during boot).
-    // Safe because cooperative TurnScheduler guarantees single-threaded guest execution.
+    // Fast-path for ultra-hot Interlocked* & uncontended CriticalSection leaf APIs.
+    // In cooperative mode (`holds_turn == true`), non-atomic guest RAM access is race-free;
+    // in parallel cold-boot mode (`holds_turn == false`), use hardware `SeqCst` atomics for
+    // `Interlocked*` and serialize `CriticalSection` under `core_lock`.
     if api.dll == "kernel32.dll" {
+        let is_parallel = !ctx.holds_turn();
         let fast_val = match api.name {
             "InterlockedExchange" => {
-                let prev = host.shared_mem.read_u32(args[0]).ok();
-                if let Some(p) = prev {
-                    if host.shared_mem.write_u32(args[0], args[1]).is_ok() {
-                        Some(p)
-                    } else {
-                        None
-                    }
+                if is_parallel {
+                    host.shared_mem.swap_atomic_u32(args[0], args[1], Ordering::SeqCst)
                 } else {
-                    None
-                }
-            }
-            "InterlockedIncrement" => {
-                let prev = host.shared_mem.read_u32(args[0]).ok();
-                if let Some(p) = prev {
-                    let next = p.wrapping_add(1);
-                    if host.shared_mem.write_u32(args[0], next).is_ok() {
-                        Some(next)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            "InterlockedDecrement" => {
-                let prev = host.shared_mem.read_u32(args[0]).ok();
-                if let Some(p) = prev {
-                    let next = p.wrapping_sub(1);
-                    if host.shared_mem.write_u32(args[0], next).is_ok() {
-                        Some(next)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            "InterlockedCompareExchange" => {
-                let prev = host.shared_mem.read_u32(args[0]).ok();
-                if let Some(p) = prev {
-                    if p == args[2] {
+                    let prev = host.shared_mem.read_u32(args[0]).ok();
+                    if let Some(p) = prev {
                         if host.shared_mem.write_u32(args[0], args[1]).is_ok() {
                             Some(p)
                         } else {
                             None
                         }
                     } else {
-                        Some(p)
+                        None
                     }
+                }
+            }
+            "InterlockedIncrement" => {
+                if is_parallel {
+                    host.shared_mem
+                        .fetch_add_atomic_u32(args[0], 1, Ordering::SeqCst)
+                        .map(|prev| prev.wrapping_add(1))
                 } else {
-                    None
+                    let prev = host.shared_mem.read_u32(args[0]).ok();
+                    if let Some(p) = prev {
+                        let next = p.wrapping_add(1);
+                        if host.shared_mem.write_u32(args[0], next).is_ok() {
+                            Some(next)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }
+            "InterlockedDecrement" => {
+                if is_parallel {
+                    host.shared_mem
+                        .fetch_sub_atomic_u32(args[0], 1, Ordering::SeqCst)
+                        .map(|prev| prev.wrapping_sub(1))
+                } else {
+                    let prev = host.shared_mem.read_u32(args[0]).ok();
+                    if let Some(p) = prev {
+                        let next = p.wrapping_sub(1);
+                        if host.shared_mem.write_u32(args[0], next).is_ok() {
+                            Some(next)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }
+            "InterlockedCompareExchange" => {
+                if is_parallel {
+                    host.shared_mem.compare_exchange_atomic_u32(
+                        args[0],
+                        args[2],
+                        args[1],
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                } else {
+                    let prev = host.shared_mem.read_u32(args[0]).ok();
+                    if let Some(p) = prev {
+                        if p == args[2] {
+                            if host.shared_mem.write_u32(args[0], args[1]).is_ok() {
+                                Some(p)
+                            } else {
+                                None
+                            }
+                        } else {
+                            Some(p)
+                        }
+                    } else {
+                        None
+                    }
                 }
             }
             "EnterCriticalSection" => {
-                let acquired = unsafe {
-                    let core = host.core_mut();
-                    core.kernel
-                        .try_enter_critical_section_fast(&mut core.process, tid, args[0])
+                let acquired = {
+                    let _guard = host.enter_host(ctx)?;
+                    unsafe {
+                        let core = host.core_mut();
+                        core.kernel
+                            .try_enter_critical_section_fast(&mut core.process, tid, args[0])
+                    }
                 };
                 if acquired { Some(0) } else { None }
             }
             "LeaveCriticalSection" => {
-                let released = unsafe {
-                    let core = host.core_mut();
-                    core.kernel
-                        .try_leave_critical_section_fast(&mut core.process, tid, args[0])
+                let released = {
+                    let _guard = host.enter_host(ctx)?;
+                    unsafe {
+                        let core = host.core_mut();
+                        core.kernel
+                            .try_leave_critical_section_fast(&mut core.process, tid, args[0])
+                    }
                 };
                 if released { Some(0) } else { None }
             }
@@ -2249,6 +2742,7 @@ fn handle_dispatch<C: GuestThreadCtx>(ctx: &mut C, slot: u32) -> ExecResult<()> 
         }
     }
 
+    let guard = host.enter_host(ctx)?;
     unsafe {
         let core = host.core_mut();
         core.kernel
@@ -2258,7 +2752,7 @@ fn handle_dispatch<C: GuestThreadCtx>(ctx: &mut C, slot: u32) -> ExecResult<()> 
 
     // 1. Exception APIs (`RaiseException`, `RtlUnwind`).
     if api.exception {
-        return dispatch_exception(ctx, &host, tid, api.id, args);
+        return dispatch_exception(ctx, &host, tid, api.id, args, guard);
     }
 
     // 2. Scheduled blocking/yielding APIs (`Sleep`, `WaitFor*`, `EnterCriticalSection`, `ExitThread`).
@@ -2267,25 +2761,26 @@ fn handle_dispatch<C: GuestThreadCtx>(ctx: &mut C, slot: u32) -> ExecResult<()> 
         if api.name == "Sleep" && !args.is_empty() {
             host.profiler.record_sleep(args[0]);
         }
-        let (value, wait_ns) =
-            dispatch_scheduled(ctx, &host, tid, api.id, args, binding, stack, return_addr)?;
+        let (value, wait_ns, guard) =
+            dispatch_scheduled(ctx, &host, tid, api.id, args, binding, stack, return_addr, guard)?;
         if let Some(t) = prof_t0 {
             let total_ns = t.elapsed().as_nanos() as u64;
             host.profiler
                 .record_api(tid, &binding.label, total_ns.saturating_sub(wait_ns), wait_ns);
         }
-        return finish_call(ctx, &host, tid, binding, stack, return_addr, value);
+        return finish_call(ctx, &host, tid, binding, stack, return_addr, value, guard);
     }
 
     // 3. Re-entrant callback APIs (`CreateWindowExA`, `DispatchMessageA`, `SendMessageA`, `_initterm`, `Enum*`, ...).
     if api.callback {
         let prof_t0 = host.profiler.is_enabled().then(Instant::now);
-        let value = dispatch_callback(ctx, &host, tid, api.id, args, binding, return_addr)?;
+        let (value, guard) =
+            dispatch_callback(ctx, &host, tid, api.id, args, binding, return_addr, guard)?;
         if let Some(t) = prof_t0 {
             host.profiler
                 .record_api(tid, &binding.label, t.elapsed().as_nanos() as u64, 0);
         }
-        return finish_call(ctx, &host, tid, binding, stack, return_addr, value);
+        return finish_call(ctx, &host, tid, binding, stack, return_addr, value, guard);
     }
 
     // 4. Ordinary synchronous Win32 / DirectDraw / Direct3D / DirectSound / File / Registry call.
@@ -2417,7 +2912,7 @@ fn handle_dispatch<C: GuestThreadCtx>(ctx: &mut C, slot: u32) -> ExecResult<()> 
         host.profiler.record_api(tid, &binding.label, t.elapsed().as_nanos() as u64, 0);
     }
 
-    finish_call(ctx, &host, tid, binding, stack, return_addr, value)
+    finish_call(ctx, &host, tid, binding, stack, return_addr, value, guard)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2429,6 +2924,7 @@ fn finish_call<C: GuestThreadCtx>(
     stack: u32,
     return_addr: u32,
     value: u32,
+    guard: HostGuard<'_>,
 ) -> ExecResult<()> {
     let api = binding.api.unwrap();
 
@@ -2470,7 +2966,7 @@ fn finish_call<C: GuestThreadCtx>(
                 // Fallback for tight loops that never hit a `PeekMessageA(0)` idle boundary:
                 // pace BEFORE publishing so `last_publish` is stamped after sleep and any
                 // follow-up dirty-rect `Surface_Blt`s in the same game frame still coalesce.
-                if tid == 1 && core.frame_published_since_pace {
+                if tid == 1 && ctx.holds_turn() && core.frame_published_since_pace {
                     core.frame_published_since_pace = false;
                     host.pace_guest_frame(tid)?;
                 }
@@ -2490,21 +2986,25 @@ fn finish_call<C: GuestThreadCtx>(
                 if let Some(t) = dd_t0 {
                     host.profiler.record_ddraw_frame(t.elapsed().as_nanos() as u64);
                 }
-                // When background worker threads are active (e.g. Sims 1 loading screen
-                // reading .far archives on a worker thread), yield immediately after
-                // presenting a frame so the loader thread gets CPU priority.
-                let has_ready_bg = {
-                    let st = host.turn_lock.lock().unwrap();
-                    tid == 1 && !st.ready_queue.is_empty()
-                };
-                if has_ready_bg {
-                    host.yields_count.fetch_add(1, Ordering::Relaxed);
-                    host.release_turn(tid, true);
-                    host.acquire_turn(tid)?;
-                    let _ = core.kernel.set_thread(tid);
-                }
-                if tid == 1 && host.fps_cap_interval.is_some() {
-                    core.frame_published_since_pace = true;
+                if ctx.holds_turn() {
+                    // When background worker threads are active (e.g. Sims 1 loading screen
+                    // reading .far archives on a worker thread), yield immediately after
+                    // presenting a frame so the loader thread gets CPU priority.
+                    let has_ready_bg = {
+                        let st = host.turn_lock.lock().unwrap();
+                        tid == 1 && !st.ready_queue.is_empty()
+                    };
+                    if has_ready_bg {
+                        host.yields_count.fetch_add(1, Ordering::Relaxed);
+                        host.release_turn(tid, true);
+                        host.acquire_turn(tid)?;
+                        let _ = core.kernel.set_thread(tid);
+                    }
+                    if tid == 1 && host.fps_cap_interval.is_some() {
+                        core.frame_published_since_pace = true;
+                    }
+                } else if tid == 1 {
+                    ctx.set_cold_boot_published(true);
                 }
             }
         }
@@ -2529,6 +3029,7 @@ fn finish_call<C: GuestThreadCtx>(
         // rather than mid-draw between dirty-rect `Surface_Blt` calls, so multi-Blt frames never
         // double-sleep (half-speed bug) or expose half-drawn frames while waiting for the deadline.
         if tid == 1
+            && ctx.holds_turn()
             && api.name == "PeekMessageA"
             && value == 0
             && core.frame_published_since_pace
@@ -2550,6 +3051,25 @@ fn finish_call<C: GuestThreadCtx>(
     let new_esp = stack.wrapping_add(4 + api.stack_args * 4);
     ctx.set_reg(4, new_esp as i32); // esp
 
+    // Release `core_lock` before snapshot/logging or parallel cold-boot pacing.
+    // Note: while `HostGuard::Parallel` is held, `loader_finished` is guaranteed `false`,
+    // so warm-start snapshot capture below only ever executes under `HostGuard::Cooperative`.
+    let parallel_mode = !ctx.holds_turn();
+    drop(guard);
+
+    if parallel_mode && tid == 1 {
+        if api.name == "PeekMessageA" && value == 0 {
+            let published = ctx.cold_boot_published();
+            if published {
+                ctx.set_cold_boot_published(false);
+            }
+            host.pace_parallel_cold_boot_main(ctx, published);
+        } else if api.dll == "ddraw.dll" && ctx.cold_boot_published() {
+            ctx.set_cold_boot_published(false);
+            host.pace_parallel_cold_boot_main(ctx, true);
+        }
+    }
+
     // Warm-start snapshot capture:
     // (A) Manual hotkey (`Select + L2`): capture immediately regardless of screen.
     // (B) Initial capture after cold boot once loader finishes + Neighborhood 1 renders >= 3 frames
@@ -2558,9 +3078,11 @@ fn finish_call<C: GuestThreadCtx>(
     //     beyond `options.iff` / cancelled temp files), ONLY when no transient modal dialog is open
     //     (never on Select-A-Family, Create-A-Family, Create-A-Sim, or confirmation dialogs).
     if tid == 1
+        && !parallel_mode
         && api.name == "PeekMessageA"
         && host.snapshot_cfg.is_some()
         && host.loader_finished.load(Ordering::Acquire)
+        && host.parallel_cs_restored.load(Ordering::Acquire)
     {
         let manual = host.manual_snap_requested.swap(false, Ordering::AcqRel);
         let should_capture = if manual {
@@ -2706,16 +3228,17 @@ fn finish_call<C: GuestThreadCtx>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dispatch_scheduled<C: GuestThreadCtx>(
+fn dispatch_scheduled<'a, C: GuestThreadCtx>(
     ctx: &mut C,
-    host: &Arc<SharedHost>,
+    host: &'a Arc<SharedHost>,
     tid: u32,
     api_id: u32,
     args: &[u32],
     binding: &Binding,
     stack: u32,
     return_addr: u32,
-) -> ExecResult<(u32, u64)> {
+    mut guard: HostGuard<'a>,
+) -> ExecResult<(u32, u64, HostGuard<'a>)> {
     let outcome = unsafe {
         let now_ms = host.monotonic_ms_locked();
         let core = host.core_mut();
@@ -2725,7 +3248,7 @@ fn dispatch_scheduled<C: GuestThreadCtx>(
     };
 
     match outcome {
-        ScheduleOutcome::Return { value } => Ok((value, 0)),
+        ScheduleOutcome::Return { value } => Ok((value, 0, guard)),
         ScheduleOutcome::Exit { code } => Err(ExecError::Exit(code)),
         ScheduleOutcome::Wait { token, deadline_ms } => {
             // Record parked thread snapshot for warm-start capture while sleeping.
@@ -2756,15 +3279,27 @@ fn dispatch_scheduled<C: GuestThreadCtx>(
                     host.service_host_locked(tid)?;
                 }
 
+                let was_cooperative = ctx.holds_turn();
+
                 // Check if our wait token has already completed.
                 {
                     let mut st = host.turn_lock.lock().unwrap();
                     if let Some(val) = st.completed_waits.remove(&token) {
                         st.parked_threads.remove(&tid);
-                        return Ok((val, total_wait_ns));
+                        return Ok((val, total_wait_ns, guard));
                     }
-                    // Release turn while sleeping so other threads can run.
-                    if st.active_thread == Some(tid) {
+                    // Release `core_lock` (if parallel) or cooperative turn while sleeping so
+                    // other threads can run freely with zero lost wakeups.
+                    drop(guard);
+                    if !was_cooperative && ctx.parallel_counted() {
+                        ctx.set_parallel_counted(false);
+                        let prev = host.parallel_unparked_guests.fetch_sub(1, Ordering::AcqRel);
+                        debug_assert!(prev > 0, "parallel_unparked_guests underflow on park");
+                        if prev == 1 {
+                            host.turn_cv.notify_all();
+                        }
+                    }
+                    if was_cooperative && st.active_thread == Some(tid) {
                         st.active_thread = st.ready_queue.pop_front();
                         host.turn_cv.notify_all();
                     }
@@ -2786,33 +3321,61 @@ fn dispatch_scheduled<C: GuestThreadCtx>(
                     }
                 }
 
-                // Re-acquire turn to re-check wait completion & advance timers.
-                if let Err(abort_err) = host.acquire_turn(tid) {
-                    host.turn_lock.lock().unwrap().parked_threads.remove(&tid);
-                    if host.acquire_turn(tid).is_ok() {
-                        unsafe {
-                            host.core_mut().kernel.cancel_wait(token);
+                // Re-acquire host access (turn in cooperative mode, or `core_lock`/handoff in parallel mode).
+                let reacquire = if was_cooperative {
+                    host.acquire_turn(tid).map(|()| HostGuard::Cooperative)
+                } else {
+                    host.enter_host(ctx)
+                };
+                match reacquire {
+                    Ok(new_guard) => {
+                        if !was_cooperative && !ctx.holds_turn() && !ctx.parallel_counted() {
+                            host.parallel_guest_enter();
+                            ctx.set_parallel_counted(true);
                         }
-                        host.release_turn(tid, false);
+                        guard = new_guard;
                     }
-                    return Err(abort_err);
+                    Err(abort_err) => {
+                        host.turn_lock.lock().unwrap().parked_threads.remove(&tid);
+                        if was_cooperative {
+                            if host.acquire_turn(tid).is_ok() {
+                                unsafe {
+                                    host.core_mut().kernel.cancel_wait(token);
+                                }
+                                host.release_turn(tid, false);
+                            }
+                        } else if host.is_parallel_active() {
+                            let _g = host.core_lock.lock().unwrap();
+                            if host.parallel_active.load(Ordering::Acquire) {
+                                unsafe {
+                                    host.core_mut().kernel.cancel_wait(token);
+                                }
+                            }
+                        }
+                        return Err(abort_err);
+                    }
                 }
 
                 ctx.sync_memory()?;
+                unsafe {
+                    let _ = host.core_mut().kernel.set_thread(tid);
+                }
             }
         }
     }
 }
 
-fn dispatch_callback<C: GuestThreadCtx>(
+#[allow(clippy::too_many_arguments)]
+fn dispatch_callback<'a, C: GuestThreadCtx>(
     ctx: &mut C,
-    host: &Arc<SharedHost>,
+    host: &'a Arc<SharedHost>,
     tid: u32,
     api_id: u32,
     args: &[u32],
     binding: &Binding,
     return_addr: u32,
-) -> ExecResult<u32> {
+    mut guard: HostGuard<'a>,
+) -> ExecResult<(u32, HostGuard<'a>)> {
     let mut outcome = unsafe {
         let core = host.core_mut();
         core.kernel
@@ -2822,40 +3385,48 @@ fn dispatch_callback<C: GuestThreadCtx>(
 
     loop {
         match outcome {
-            CallOutcome::Return { value } => return Ok(value),
+            CallOutcome::Return { value } => return Ok((value, guard)),
             CallOutcome::Callback {
                 address,
                 args: cb_args,
                 token,
-            } => match call_guest_inner(ctx, address, &cb_args) {
-                Ok(cb_result) => {
-                    outcome = unsafe {
-                        let core = host.core_mut();
-                        let _ = core.kernel.set_thread(tid);
-                        core.kernel
-                            .resume_call(&mut core.process, token, cb_result)
-                            .map_err(|e| format_api_error(binding, args, return_addr, e))?
-                    };
-                }
-                Err(err) => {
-                    unsafe {
-                        let core = host.core_mut();
-                        let _ = core.kernel.set_thread(tid);
-                        core.kernel.cancel_call(token);
+            } => {
+                // Release `core_lock` before invoking guest callback code so nested
+                // `handle_dispatch` calls on this thread never deadlock and other threads run.
+                drop(guard);
+                let cb_res = call_guest_inner(ctx, address, &cb_args);
+                guard = host.enter_host(ctx)?;
+                match cb_res {
+                    Ok(cb_result) => {
+                        outcome = unsafe {
+                            let core = host.core_mut();
+                            let _ = core.kernel.set_thread(tid);
+                            core.kernel
+                                .resume_call(&mut core.process, token, cb_result)
+                                .map_err(|e| format_api_error(binding, args, return_addr, e))?
+                        };
                     }
-                    return Err(err);
+                    Err(err) => {
+                        unsafe {
+                            let core = host.core_mut();
+                            let _ = core.kernel.set_thread(tid);
+                            core.kernel.cancel_call(token);
+                        }
+                        return Err(err);
+                    }
                 }
-            },
+            }
         }
     }
 }
 
-fn dispatch_exception<C: GuestThreadCtx>(
+fn dispatch_exception<'a, C: GuestThreadCtx>(
     ctx: &mut C,
-    host: &Arc<SharedHost>,
+    host: &'a Arc<SharedHost>,
     tid: u32,
     api_id: u32,
     args: &[u32],
+    mut guard: HostGuard<'a>,
 ) -> ExecResult<()> {
     let regs_u32 = ctx.snapshot_regs_u32();
     let mut action = unsafe {
@@ -2871,6 +3442,7 @@ fn dispatch_exception<C: GuestThreadCtx>(
                 for (i, &val) in registers.iter().enumerate() {
                     ctx.set_reg(i, val as i32);
                 }
+                drop(guard);
                 return Ok(());
             }
             ExceptionAction::Invoke {
@@ -2882,8 +3454,11 @@ fn dispatch_exception<C: GuestThreadCtx>(
                     ctx.set_reg(i, val as i32);
                 }
                 ctx.sync_memory()?;
+                drop(guard);
 
-                match ctx.run_at(address) {
+                let run_res = ctx.run_at(address);
+                guard = host.enter_host(ctx)?;
+                match run_res {
                     Ok(()) => {
                         let next_regs = ctx.snapshot_regs_u32();
                         action = unsafe {
@@ -2913,14 +3488,20 @@ fn pump_media_timers<C: GuestThreadCtx>(
     host: &Arc<SharedHost>,
     tid: u32,
 ) -> ExecResult<()> {
-    let now_ms = unsafe { host.monotonic_ms_locked() };
+    let now_ms = {
+        let _guard = host.enter_host(ctx)?;
+        unsafe { host.monotonic_ms_locked() }
+    };
     loop {
-        let cb_opt = unsafe {
-            let core = host.core_mut();
-            let _ = core.kernel.set_thread(tid);
-            core.kernel
-                .next_media_timer(now_ms)
-                .map_err(|e| ExecError::Other(format!("next_media_timer: {e}")))?
+        let cb_opt = {
+            let _guard = host.enter_host(ctx)?;
+            unsafe {
+                let core = host.core_mut();
+                let _ = core.kernel.set_thread(tid);
+                core.kernel
+                    .next_media_timer(now_ms)
+                    .map_err(|e| ExecError::Other(format!("next_media_timer: {e}")))?
+            }
         };
         let Some(cb) = cb_opt else {
             return Ok(());
@@ -3431,5 +4012,61 @@ mod frame_pacer_tests {
             assert_eq!(thread_slice_ms(1, true, mode), SLICE_MS);
             assert_eq!(thread_slice_ms(2, true, mode), POST_BOOT_BG_SLICE_MS);
         }
+    }
+
+    #[test]
+    fn shared_mem_interlocked_atomics_are_race_free_under_parallel_contention() {
+        let mem = SharedGuestMemory::new(16 * 1024 * 1024).unwrap();
+        let addr_inc = 0x0010_0000u32;
+        let addr_cas = 0x0010_0004u32;
+        mem.write_u32(addr_inc, 0).unwrap();
+        mem.write_u32(addr_cas, 0).unwrap();
+
+        // Unaligned addresses must return None so caller falls back safely.
+        assert_eq!(mem.fetch_add_atomic_u32(addr_inc + 1, 1, Ordering::SeqCst), None);
+        assert_eq!(mem.fetch_sub_atomic_u32(addr_inc + 2, 1, Ordering::SeqCst), None);
+        assert_eq!(
+            mem.compare_exchange_atomic_u32(addr_inc + 3, 0, 1, Ordering::SeqCst, Ordering::SeqCst),
+            None
+        );
+
+        let threads = 4u32;
+        let iters = 25_000u32;
+        let mut handles = Vec::new();
+        for _ in 0..threads {
+            let m = Arc::clone(&mem);
+            handles.push(thread::spawn(move || {
+                for _ in 0..iters {
+                    m.fetch_add_atomic_u32(addr_inc, 1, Ordering::SeqCst).unwrap();
+                    loop {
+                        let cur = m.load_atomic_u32(addr_cas, Ordering::SeqCst).unwrap();
+                        let prev = m
+                            .compare_exchange_atomic_u32(
+                                addr_cas,
+                                cur,
+                                cur.wrapping_add(1),
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            )
+                            .unwrap();
+                        if prev == cur {
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(mem.load_atomic_u32(addr_inc, Ordering::SeqCst), Some(threads * iters));
+        assert_eq!(mem.load_atomic_u32(addr_cas, Ordering::SeqCst), Some(threads * iters));
+
+        // Verify fetch_sub decrements accurately.
+        let prev = mem
+            .fetch_sub_atomic_u32(addr_inc, threads * iters, Ordering::SeqCst)
+            .unwrap();
+        assert_eq!(prev, threads * iters);
+        assert_eq!(mem.load_atomic_u32(addr_inc, Ordering::SeqCst), Some(0));
     }
 }

@@ -62,6 +62,7 @@ SIMS_SHOW_FPS="0"
 SIMS_FPS_CAP="20"
 SIMS_FPS_CAP_MODE="guest"
 SIMS_COLD_BOOT_MODE="fast"
+SIMS_PARALLEL_COLD_BOOT="0"
 SIMS_PROFILE="0"
 SIMS_SPLASH_SECONDS="30"
 SIMS_FONT_BOOST="0"
@@ -113,6 +114,9 @@ if [ "$SIMS_GPU_SMOOTH_PAN" = "0" ] || [ "$SIMS_GPU_SMOOTH_PAN" = "false" ]; the
 fi
 if [ "$SIMS_ISO_CULL" = "0" ] || [ "$SIMS_ISO_CULL" = "false" ]; then
     EXTRA_ARGS+=(--no-iso-cull)
+fi
+if [ "$SIMS_PARALLEL_COLD_BOOT" = "1" ] || [ "$SIMS_PARALLEL_COLD_BOOT" = "true" ]; then
+    EXTRA_ARGS+=(--parallel-cold-boot)
 fi
 
 echo "Launching The Sims 1 (R36H Native ARM64, guest=$(basename "$GUEST_BIN"))..." > "$LOG_FILE"

@@ -195,7 +195,8 @@ impl SharedGuestMemory {
         Some(u32::from_le(atom.load(order)))
     }
 
-    /// Atomic aligned `u32` swap in committed guest memory (used to drain inline Wasm counters).
+    /// Atomic aligned `u32` swap in committed guest memory (used to drain inline Wasm counters
+    /// and for parallel-safe `InterlockedExchange`).
     #[inline]
     pub fn swap_atomic_u32(&self, address: u32, value: u32, order: Ordering) -> Option<u32> {
         if (address & 3) != 0 || self.check_range(address, 4).is_err() {
@@ -204,6 +205,57 @@ impl SharedGuestMemory {
         let ptr = unsafe { self.base.as_ptr().add(address as usize) as *mut u32 };
         let atom = unsafe { AtomicU32::from_ptr(ptr) };
         Some(u32::from_le(atom.swap(value.to_le(), order)))
+    }
+
+    /// Atomic aligned `u32` fetch-add in committed guest memory (parallel-safe `InterlockedIncrement`).
+    /// Returns the *previous* value before adding `delta`.
+    #[inline]
+    pub fn fetch_add_atomic_u32(&self, address: u32, delta: u32, order: Ordering) -> Option<u32> {
+        if (address & 3) != 0 || self.check_range(address, 4).is_err() {
+            return None;
+        }
+        let ptr = unsafe { self.base.as_ptr().add(address as usize) as *mut u32 };
+        let atom = unsafe { AtomicU32::from_ptr(ptr) };
+        Some(u32::from_le(atom.fetch_add(delta.to_le(), order)))
+    }
+
+    /// Atomic aligned `u32` fetch-sub in committed guest memory (parallel-safe `InterlockedDecrement`).
+    /// Returns the *previous* value before subtracting `delta`.
+    #[inline]
+    pub fn fetch_sub_atomic_u32(&self, address: u32, delta: u32, order: Ordering) -> Option<u32> {
+        if (address & 3) != 0 || self.check_range(address, 4).is_err() {
+            return None;
+        }
+        let ptr = unsafe { self.base.as_ptr().add(address as usize) as *mut u32 };
+        let atom = unsafe { AtomicU32::from_ptr(ptr) };
+        Some(u32::from_le(atom.fetch_sub(delta.to_le(), order)))
+    }
+
+    /// Atomic aligned `u32` compare-exchange in committed guest memory (parallel-safe
+    /// `InterlockedCompareExchange`). Returns the *previous* value at `address`.
+    #[inline]
+    pub fn compare_exchange_atomic_u32(
+        &self,
+        address: u32,
+        comparand: u32,
+        exchange: u32,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Option<u32> {
+        if (address & 3) != 0 || self.check_range(address, 4).is_err() {
+            return None;
+        }
+        let ptr = unsafe { self.base.as_ptr().add(address as usize) as *mut u32 };
+        let atom = unsafe { AtomicU32::from_ptr(ptr) };
+        let prev = match atom.compare_exchange(
+            comparand.to_le(),
+            exchange.to_le(),
+            success,
+            failure,
+        ) {
+            Ok(v) | Err(v) => v,
+        };
+        Some(u32::from_le(prev))
     }
 
     /// Direct slice write helper for mapping PE image spans during boot.
