@@ -4,6 +4,7 @@
 use crate::host_memory::SharedGuestMemory;
 use crate::kernels::KernelHost;
 use crate::linker::{PreparedImports, RuntimeMetadata, TRAMPOLINE_CAPACITY};
+use crate::scheduler::SharedHost;
 use crate::smooth_pan::SmoothPanState;
 use anyhow::{Context, Result};
 use std::ffi::{CStr, CString};
@@ -488,9 +489,12 @@ pub(crate) struct Wasm2cKernelHost<'a> {
     mem_base: *mut u8,
     mem_len: usize,
     smooth_pan: Option<&'a Arc<SmoothPanState>>,
+    host: Option<&'a Arc<SharedHost>>,
+    thread_id: u32,
 }
 
 impl<'a> Wasm2cKernelHost<'a> {
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn new(
         ctx: *mut SimsGuestCtx,
@@ -502,6 +506,25 @@ impl<'a> Wasm2cKernelHost<'a> {
             mem_base: (*ctx).mem_base,
             mem_len: committed_bytes,
             smooth_pan,
+            host: None,
+            thread_id: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn new_with_host(
+        ctx: *mut SimsGuestCtx,
+        committed_bytes: usize,
+        host: &'a Arc<SharedHost>,
+        thread_id: u32,
+    ) -> Self {
+        Self {
+            regs: (*ctx).regs,
+            mem_base: (*ctx).mem_base,
+            mem_len: committed_bytes,
+            smooth_pan: Some(&host.smooth_pan),
+            host: Some(host),
+            thread_id,
         }
     }
 }
@@ -532,5 +555,12 @@ impl KernelHost for Wasm2cKernelHost<'_> {
     #[inline(always)]
     fn k_smooth_pan(&self) -> Option<Arc<SmoothPanState>> {
         self.smooth_pan.map(Arc::clone)
+    }
+
+    #[inline(always)]
+    fn k_publish_atomic_frame(&mut self) {
+        if let Some(host) = self.host {
+            host.on_atomic_frame_publish(self.thread_id);
+        }
     }
 }

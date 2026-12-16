@@ -5,6 +5,9 @@ Entries are written in plain, player-friendly English for use in release notes.
 
 ## [Unreleased]
 
+### Improved
+- Replaced the horizontal `y=500` GPU Smooth Pan split with True Curved-HUD separation (`op=46` clean World capture, `op=47` atomic frame publish, ARM64 NEON pixel-exact HUD mask + 3×3 hole-fill, and single-pass 3-texture Mali-G31 GLES2 compositing) supporting Full and Compact HUDs across Live/Buy/Build/Options (kept opt-in with `SIMS_GPU_SMOOTH_PAN="0"` default).
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

@@ -536,6 +536,9 @@ pub fn run_nostalgic_splash(
         pitch: 1600,
         format: 16,
         pixels: base_pixels.clone(),
+        world_pixels: None,
+        hud_mask: None,
+        world_height: 600,
         seq: 1,
         cam: FrameCameraMeta::default(),
     };

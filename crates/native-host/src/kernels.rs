@@ -24,6 +24,8 @@ pub(crate) trait KernelStore {
     fn k_smooth_pan(&self) -> Option<Arc<SmoothPanState>> {
         None
     }
+    #[inline(always)]
+    fn k_publish_atomic_frame(&self) {}
 }
 
 impl KernelStore for ThreadStoreData {
@@ -39,9 +41,13 @@ impl KernelStore for ThreadStoreData {
     fn k_smooth_pan(&self) -> Option<Arc<SmoothPanState>> {
         Some(self.smooth_pan())
     }
+    #[inline(always)]
+    fn k_publish_atomic_frame(&self) {
+        self.publish_atomic_frame();
+    }
 }
 
-/// Backend-agnostic guest state interface for native kernels (`op = 1..=45`).
+/// Backend-agnostic guest state interface for native kernels (`op = 1..=47`).
 /// Implemented for both Wasmtime `Caller<T>` and direct 0-FFI `wasm2c` thread contexts.
 pub(crate) trait KernelHost {
     fn k_get_reg(&mut self, idx: usize) -> u32;
@@ -52,6 +58,8 @@ pub(crate) trait KernelHost {
     fn k_smooth_pan(&self) -> Option<Arc<SmoothPanState>> {
         None
     }
+    #[inline(always)]
+    fn k_publish_atomic_frame(&mut self) {}
 }
 
 impl<T: KernelStore> KernelHost for Caller<'_, T> {
@@ -78,6 +86,10 @@ impl<T: KernelStore> KernelHost for Caller<'_, T> {
     #[inline(always)]
     fn k_smooth_pan(&self) -> Option<Arc<SmoothPanState>> {
         self.data().k_smooth_pan()
+    }
+    #[inline(always)]
+    fn k_publish_atomic_frame(&mut self) {
+        self.data().k_publish_atomic_frame();
     }
 }
 
@@ -164,6 +176,8 @@ static FLOOR_CLIP_FB: AtomicU64 = AtomicU64::new(0);
 static FLOOR_CLIP_FB_MASK: AtomicU32 = AtomicU32::new(0);
 static BLEND_LUT_OK: AtomicU64 = AtomicU64::new(0);
 static BLEND_LUT_FB: AtomicU64 = AtomicU64::new(0);
+static WORLD_CAPTURE_OK: AtomicU64 = AtomicU64::new(0);
+static ATOMIC_PUBLISH_OK: AtomicU64 = AtomicU64::new(0);
 
 const MAX_KERNEL_OP: usize = 56;
 static KERNEL_PROFILING: AtomicBool = AtomicBool::new(false);
@@ -277,6 +291,8 @@ fn kernel_op_name(op: usize) -> &'static str {
         43 => "IsoFloorTileUnclipped",
         44 => "IsoFloorTileClipped",
         45 => "AlphaBlendLutInit",
+        46 => "WorldCapture",
+        47 => "AtomicFramePublish",
         _ => "Unknown",
     }
 }
@@ -366,6 +382,8 @@ pub fn dump_kernel_stats(elapsed_ms: f64, frames: u64) {
     let fc_mask = FLOOR_CLIP_FB_MASK.load(Ordering::Relaxed);
     let bl_ok = BLEND_LUT_OK.load(Ordering::Relaxed);
     let bl_fb = BLEND_LUT_FB.load(Ordering::Relaxed);
+    let wc_ok = WORLD_CAPTURE_OK.load(Ordering::Relaxed);
+    let ap_ok = ATOMIC_PUBLISH_OK.load(Ordering::Relaxed);
     if rle_ok > 0
         || !rle_fb.is_empty()
         || mp3_ok > 0
@@ -445,6 +463,9 @@ pub fn dump_kernel_stats(elapsed_ms: f64, frames: u64) {
         println!("  IsoFloorTileUnclipped (op=43): ok={fu_ok}, fallback={fu_fb}, mask=0x{fu_mask:x}");
         println!("  IsoFloorTileClipped (op=44): ok={fc_ok}, fallback={fc_fb}, mask=0x{fc_mask:x}");
         println!("  AlphaBlendLutInit (op=45): ok={bl_ok}, fallback={bl_fb}");
+        if wc_ok > 0 || ap_ok > 0 {
+            println!("  WorldCapture (op=46): ok={wc_ok}, AtomicFramePublish (op=47): ok={ap_ok}");
+        }
     }
 
     if KERNEL_PROFILING.load(Ordering::Relaxed) {
@@ -687,6 +708,8 @@ fn dispatch_native_kernel<H: KernelHost>(
         43 => iso_floor_tile_whole(caller, false),
         44 => iso_floor_tile_whole(caller, true),
         45 => alpha_blend_lut_init(caller),
+        46 => world_capture(caller),
+        47 => atomic_frame_publish(caller),
         _ => 0,
     }
 }
@@ -4681,6 +4704,8 @@ fn iso_sprite_z_blit_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 
     }
 }
 
+const GLOBAL_COLOR_PITCH: u32 = 0x6f0bbc;
+const GLOBAL_CLIP_RECT: u32 = 0x6f0bc0;
 const GLOBAL_COLOR_PTR: u32 = 0x6f0bcc;
 const GLOBAL_Z_PTR: u32 = 0x6f0bd0;
 pub(crate) const GLOBAL_CAM_X: u32 = 0x6f0080;
@@ -4928,6 +4953,161 @@ fn house_viewer_smooth_pan<H: KernelHost>(caller: &mut H) -> i32 {
             1
         }
     }
+}
+
+/// Read all valid 16-byte Win32 `RECT`s `{left, top, right, bottom}` from a `cGZDirtyRectList`
+/// (`[list_va+0] = vec_begin`, `[list_va+4] = vec_end`).
+#[inline]
+unsafe fn collect_dirty_rects(
+    base: *const u8,
+    mem_len: usize,
+    list_va: u32,
+    out: &mut Vec<(i32, i32, i32, i32)>,
+) {
+    if list_va == 0 || !within(list_va, 8, mem_len) {
+        return;
+    }
+    let vec_begin = read_u32_le(base, list_va);
+    let vec_end = read_u32_le(base, list_va + 4);
+    if vec_begin == 0 || vec_end <= vec_begin || ((vec_end - vec_begin) & 0xf) != 0 {
+        return;
+    }
+    let count = ((vec_end - vec_begin) >> 4).min(256);
+    if !within(vec_begin, count * 16, mem_len) {
+        return;
+    }
+    for i in 0..count {
+        let p = vec_begin + i * 16;
+        let l = read_u32_le(base, p) as i32;
+        let t = read_u32_le(base, p + 4) as i32;
+        let r = read_u32_le(base, p + 8) as i32;
+        let b = read_u32_le(base, p + 12) as i32;
+        if l < r && t < b {
+            out.push((l, t, r, b));
+        }
+    }
+}
+
+/// `op = 46`: Observer hook at `0x4a90e7` inside `HouseViewer::Draw` (`0x4a8b45`),
+/// right after 2D + 3D World rendering finishes and right before `Unlock` (`0x4a90f0`).
+/// Captures the clean World RGB565 pixels before `cWinMgr` composites the Curved HUD.
+fn world_capture<H: KernelHost>(caller: &mut H) -> i32 {
+    let Some(smooth_pan) = caller.k_smooth_pan() else {
+        return 0;
+    };
+    if !smooth_pan.is_gpu_smooth_enabled() {
+        return 0;
+    }
+    let esi = get_reg(caller, ESI);
+    let ebp = get_reg(caller, EBP);
+    let data = caller.k_mem();
+    let mem_len = data.len();
+    if esi == 0
+        || ebp < 0x14
+        || !within(esi, 0x1c0, mem_len)
+        || !within(ebp - 0x14, 4, mem_len)
+        || !within(GLOBAL_COLOR_PITCH, 0x14, mem_len)
+        || !within(GLOBAL_CAM_X, 12, mem_len)
+        || !within(GLOBAL_SCROLLING, 1, mem_len)
+    {
+        return 0;
+    }
+
+    let base = data.as_ptr();
+    unsafe {
+        // `HouseViewer::Draw` (`0x4a8e54..0x4a9167`) runs a 2-pass loop when scrolling:
+        // Pass 0 renders only flag `0x8` (no color; `0x4b038a` does not lock or update
+        // `GLOBAL_COLOR_PTR`), and Pass 1 renders color (`flags = 0x7`, bit 0 = 1).
+        // Mirror `0x4b465e` (`[[ebp - 0x14] + 0x58] & 1`) so Pass 0 never corrupts `world_fb`.
+        let flags_ptr = read_u32_le(base, ebp - 0x14);
+        if flags_ptr == 0 || !within(flags_ptr, 0x5c, mem_len) {
+            return 0;
+        }
+        if (read_u32_le(base, flags_ptr + 0x58) & 1) == 0 {
+            return 0;
+        }
+
+        let color_base = read_u32_le(base, GLOBAL_COLOR_PTR);
+        let color_pitch = read_u32_le(base, GLOBAL_COLOR_PITCH);
+        if color_base == 0 || color_pitch == 0 {
+            return 0;
+        }
+        let clip_top = read_u16_le(base, GLOBAL_CLIP_RECT) as i16;
+        let clip_left = read_u16_le(base, GLOBAL_CLIP_RECT + 2) as i16;
+        let clip_bottom = read_u16_le(base, GLOBAL_CLIP_RECT + 4) as i16;
+        let clip_right = read_u16_le(base, GLOBAL_CLIP_RECT + 6) as i16;
+        if clip_left != 0 || clip_top != 0 || clip_right <= 0 || clip_bottom <= 0 {
+            return 0;
+        }
+        let width = clip_right as u32;
+        let height = clip_bottom as u32;
+        if width > 1920 || height > 1200 || color_pitch < width * 2 {
+            return 0;
+        }
+        let src_bytes = (height - 1).saturating_mul(color_pitch).saturating_add(width * 2);
+        if !within(color_base, src_bytes, mem_len) {
+            return 0;
+        }
+
+        let cam_x = read_u32_le(base, GLOBAL_CAM_X) as i32;
+        let cam_y = read_u32_le(base, GLOBAL_CAM_Y) as i32;
+        let zoom = read_u32_le(base, GLOBAL_ZOOM);
+        let g_scrolling = *base.add(GLOBAL_SCROLLING as usize) != 0;
+        let rotation = if within(GLOBAL_LOT_ROT_ROOT, 4, mem_len) {
+            let rot_root = read_u32_le(base, GLOBAL_LOT_ROT_ROOT);
+            if rot_root != 0 && within(rot_root, 0x88, mem_len) {
+                read_u32_le(base, rot_root + 0x84) & 3
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let mut rects = Vec::with_capacity(16);
+        if g_scrolling {
+            // During `g_scrolling != 0`, `HouseViewer::Draw` (`0x4a94b8`) skips `[win+0x1ec]`
+            // and only renders the newly-exposed L-strip `[esi+0x88]` into `[esi+0x70]`;
+            // `[win+0x1d4]`/`[win+0x1ec]` still hold stale pre-scroll rects (which now sit over
+            // shifted old HUD pixels in `[esi+0x70]`) until `0x4a9101` clears/replaces them.
+            collect_dirty_rects(base, mem_len, esi + 0x88, &mut rects);
+        } else {
+            // When `g_scrolling == 0`, `HouseViewer::Draw` (`0x4a94f2..0x4a955c`) merges
+            // `[esi+0x88]` into `[win+0x1ec]` (`0x5cf10c`) and blits ONLY `[win+0x1ec]` from
+            // offscreen `[esi+0x74]` into backbuffer `[esi+0x70]`. Do NOT collect `[win+0x1d4]`
+            // (`0x5cf113`), which holds child/UI dirty rects (e.g. Compact HUD clock/money ticks)
+            // that `HouseViewer` did not redraw and still contain previous-frame HUD pixels.
+            let win = read_u32_le(base, esi + 0x68);
+            if win != 0 && within(win, 0x200, mem_len) {
+                collect_dirty_rects(base, mem_len, win + 0x1ec, &mut rects);
+            }
+        }
+
+        let src_slice = &data[color_base as usize..(color_base as usize + src_bytes as usize)];
+        if smooth_pan.on_world_captured(
+            src_slice,
+            color_pitch as usize,
+            width,
+            height,
+            cam_x,
+            cam_y,
+            zoom,
+            rotation,
+            &rects,
+        ) {
+            WORLD_CAPTURE_OK.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    0
+}
+
+/// `op = 47`: Observer hook at `0x5c8eb0` inside `GraphicSystem::UpdateScreen` (`0x5c8e5f`).
+/// Atomically publishes the completed DirectDraw primary surface paired with the synchronized
+/// clean `world_fb` and per-frame Curved-HUD mask.
+fn atomic_frame_publish<H: KernelHost>(caller: &mut H) -> i32 {
+    caller.k_publish_atomic_frame();
+    ATOMIC_PUBLISH_OK.fetch_add(1, Ordering::Relaxed);
+    0
 }
 
 // =============================================================================
@@ -5258,6 +5438,8 @@ pub(crate) fn dispatch_phase_d_kernel_for_test<H: KernelHost>(
         43 => iso_floor_tile_whole(caller, false),
         44 => iso_floor_tile_whole(caller, true),
         45 => alpha_blend_lut_init(caller),
+        46 => world_capture(caller),
+        47 => atomic_frame_publish(caller),
         _ => 0,
     }
 }
@@ -10638,5 +10820,173 @@ mod tests {
         assert_eq!(iso_masked_draw_whole(&mut h), 0, "op=42 true aliasing must fall back");
         assert_ne!(MASKED_WHOLE_FB_MASK.load(Ordering::Relaxed) & (1 << 19), 0, "expected op=42 fb(19)");
         assert_eq!(u16::from_le_bytes([h.mem[dst_c as usize], h.mem[dst_c as usize + 1]]), 0x0000);
+    }
+
+    #[test]
+    fn world_capture_ignores_stale_win_rects_during_scrolling() {
+        use crate::smooth_pan::{FrameCameraMeta, PanMode, SmoothPanState, HUD_TOP_LIVE};
+
+        struct MockHost {
+            regs: [u32; 16],
+            mem: Vec<u8>,
+            smooth_pan: Arc<SmoothPanState>,
+        }
+        impl KernelHost for MockHost {
+            fn k_get_reg(&mut self, idx: usize) -> u32 {
+                self.regs[idx]
+            }
+            fn k_set_reg(&mut self, idx: usize, val: u32) {
+                self.regs[idx] = val;
+            }
+            fn k_mem(&mut self) -> &[u8] {
+                &self.mem
+            }
+            fn k_mem_mut(&mut self) -> &mut [u8] {
+                &mut self.mem
+            }
+            fn k_smooth_pan(&self) -> Option<Arc<SmoothPanState>> {
+                Some(Arc::clone(&self.smooth_pan))
+            }
+        }
+
+        let put_u16 = |m: &mut [u8], addr: u32, v: u16| {
+            m[addr as usize..addr as usize + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_u32 = |m: &mut [u8], addr: u32, v: u32| {
+            m[addr as usize..addr as usize + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_rect = |m: &mut [u8], addr: u32, l: i32, t: i32, r: i32, b: i32| {
+            put_u32(m, addr, l as u32);
+            put_u32(m, addr + 4, t as u32);
+            put_u32(m, addr + 8, r as u32);
+            put_u32(m, addr + 12, b as u32);
+        };
+
+        let smooth_pan = Arc::new(SmoothPanState::new(PanMode::Smooth, 320.0, true));
+        let mut h = MockHost {
+            regs: [0; 16],
+            mem: vec![0u8; 0x700000],
+            smooth_pan: Arc::clone(&smooth_pan),
+        };
+
+        let esi: u32 = 0x100000;
+        let ebp: u32 = 0x108000;
+        let flags_va: u32 = 0x109000;
+        let win: u32 = 0x110000;
+        let scroll_rects_va: u32 = 0x120000;
+        let win_1ec_rects_va: u32 = 0x121000;
+        let color_va: u32 = 0x130000;
+        let (w, ht) = (16u32, 12u32);
+        let pitch = w * 2;
+
+        h.regs[ESI] = esi;
+        h.regs[EBP] = ebp;
+        put_u32(&mut h.mem, ebp - 0x14, flags_va);
+        put_u32(&mut h.mem, flags_va + 0x58, 0x7); // HasColorFlag = 1
+        put_u32(&mut h.mem, esi + 0x68, win);
+        put_u32(&mut h.mem, GLOBAL_COLOR_PTR, color_va);
+        put_u32(&mut h.mem, GLOBAL_COLOR_PITCH, pitch);
+        put_u16(&mut h.mem, GLOBAL_CLIP_RECT, 0); // top
+        put_u16(&mut h.mem, GLOBAL_CLIP_RECT + 2, 0); // left
+        put_u16(&mut h.mem, GLOBAL_CLIP_RECT + 4, ht as u16); // bottom
+        put_u16(&mut h.mem, GLOBAL_CLIP_RECT + 6, w as u16); // right
+        put_u32(&mut h.mem, GLOBAL_CAM_X, 100);
+        put_u32(&mut h.mem, GLOBAL_CAM_Y, 200);
+        put_u32(&mut h.mem, GLOBAL_ZOOM, 2);
+
+        // Frame 1 (`g_scrolling = 0`): Full-screen clean green world in `win + 0x1ec`.
+        h.mem[GLOBAL_SCROLLING as usize] = 0;
+        put_rect(&mut h.mem, win_1ec_rects_va, 0, 0, w as i32, ht as i32);
+        put_u32(&mut h.mem, win + 0x1ec, win_1ec_rects_va);
+        put_u32(&mut h.mem, win + 0x1ec + 4, win_1ec_rects_va + 16);
+        for px in 0..(w * ht) as usize {
+            put_u16(&mut h.mem, color_va + (px * 2) as u32, 0x07E0);
+        }
+        world_capture(&mut h);
+        assert!(smooth_pan.is_world_valid());
+
+        // Frame 1b (`g_scrolling = 0`, idle UI tick): `win + 0x1d4` receives a child/UI dirty rect
+        // (e.g. Compact HUD clock tick) where `color_va` still holds stale HUD magenta `0xF81F`,
+        // while `win + 0x1ec` is empty (HouseViewer did not redraw that rect).
+        // `world_capture` MUST ignore `win + 0x1d4` so stale HUD pixels never poison `world_fb`.
+        let win_1d4_rects_va: u32 = 0x122000;
+        put_rect(&mut h.mem, win_1d4_rects_va, 0, 6, 8, 12);
+        put_u32(&mut h.mem, win + 0x1d4, win_1d4_rects_va);
+        put_u32(&mut h.mem, win + 0x1d4 + 4, win_1d4_rects_va + 16);
+        put_u32(&mut h.mem, win + 0x1ec, win_1ec_rects_va);
+        put_u32(&mut h.mem, win + 0x1ec + 4, win_1ec_rects_va); // empty
+        for y in 6..12usize {
+            for x in 0..8usize {
+                put_u16(&mut h.mem, color_va + ((y * w as usize + x) * 2) as u32, 0xF81F);
+            }
+        }
+        world_capture(&mut h);
+        // Restore `win + 0x1ec` to stale full-screen rect for the scrolling test below.
+        put_u32(&mut h.mem, win + 0x1ec + 4, win_1ec_rects_va + 16);
+
+        // Frame 2 Pass 0 (`g_scrolling = 1`, cam_x += 4, `flags = 0x8` -> HasColorFlag = 0):
+        // Pass 0 has not drawn color yet (`color_va` still has stale red `0xF800` everywhere).
+        // `world_capture` MUST ignore Pass 0 completely so `world_fb` stays at cam_x = 100.
+        h.mem[GLOBAL_SCROLLING as usize] = 1;
+        put_u32(&mut h.mem, GLOBAL_CAM_X, 104);
+        put_rect(&mut h.mem, scroll_rects_va, 0, 0, 4, 12);
+        put_u32(&mut h.mem, esi + 0x88, scroll_rects_va);
+        put_u32(&mut h.mem, esi + 0x88 + 4, scroll_rects_va + 16);
+        put_u32(&mut h.mem, flags_va + 0x58, 0x8); // Pass 0: HasColorFlag = 0
+        for px in 0..(w * ht) as usize {
+            put_u16(&mut h.mem, color_va + (px * 2) as u32, 0xF800);
+        }
+        world_capture(&mut h);
+
+        // Frame 2 Pass 1 (`g_scrolling = 1`, cam_x += 4, `flags = 0x7` -> HasColorFlag = 1):
+        // In `Sims.exe` (`0x4aad81`), `dx = +4` shifts world RIGHT (`0..12 -> 4..16`) and
+        // draws clean blue `0x001F` into the newly-exposed LEFT L-strip `esi + 0x88` = (0, 0, 4, 12),
+        // while `x = 4..16` of `color_va` holds stale red `0xF800` and `win + 0x1ec` still holds
+        // the stale full-screen rect `(0, 0, 16, 12)` until `0x4a910c` clears it.
+        put_u32(&mut h.mem, flags_va + 0x58, 0x7); // Pass 1: HasColorFlag = 1
+        for y in 0..ht as usize {
+            for x in 0..w as usize {
+                let c = if x < 4 { 0x001Fu16 } else { 0xF800u16 };
+                put_u16(&mut h.mem, color_va + ((y * w as usize + x) * 2) as u32, c);
+            }
+        }
+        world_capture(&mut h);
+
+        // Verify `world_fb` stayed 100% clean (blue x=0..4, green x=4..16; zero red HUD leak!).
+        let primary = vec![0u8; (w * ht * 2) as usize];
+        let mut world_out = Vec::new();
+        let mut mask_out = Vec::new();
+        let mut scratch = Vec::new();
+        let cam = FrameCameraMeta {
+            in_lot: true,
+            cam_x: 104,
+            cam_y: 200,
+            zoom: 2,
+            rotation: 0,
+            hud_top_y: HUD_TOP_LIVE,
+        };
+        assert_eq!(
+            smooth_pan.try_build_world_and_mask(
+                &primary,
+                pitch as usize,
+                w,
+                ht,
+                cam,
+                &mut world_out,
+                &mut mask_out,
+                &mut scratch,
+            ),
+            Some(ht)
+        );
+        assert_eq!(
+            u16::from_le_bytes([world_out[(6 * 16 + 2) * 2], world_out[(6 * 16 + 2) * 2 + 1]]),
+            0x001F,
+            "newly-scrolled left L-strip esi+0x88 must be copied into world_fb!"
+        );
+        assert_eq!(
+            u16::from_le_bytes([world_out[(6 * 16 + 10) * 2], world_out[(6 * 16 + 10) * 2 + 1]]),
+            0x07E0,
+            "stale win+0x1ec or Pass 0 leaked red into world_fb during g_scrolling!"
+        );
     }
 }

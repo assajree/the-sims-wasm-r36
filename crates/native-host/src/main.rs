@@ -561,6 +561,7 @@ fn main() -> Result<()> {
     if already_restored {
         kernel.sync_cs_to_guest(&mut process);
         sync_host_flags()?;
+        smooth_pan.request_world_invalidate();
     }
 
     // 6. Initialize display/audio mode (headless vs SDL2 KMSDRM/GLES2 + Audio).

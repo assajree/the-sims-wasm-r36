@@ -69,6 +69,7 @@ pub(super) enum Kernel {
     IsoFloorTileUnclipped,
     IsoFloorTileClipped,
     AlphaBlendLutInit,
+    GraphicSystemUpdateScreen,
 }
 
 mod compositor;
@@ -169,7 +170,8 @@ impl Kernel {
             | Self::IsoFloorTileSkip
             | Self::IsoFloorTileUnclipped
             | Self::IsoFloorTileClipped
-            | Self::AlphaBlendLutInit => None,
+            | Self::AlphaBlendLutInit
+            | Self::GraphicSystemUpdateScreen => None,
         }
     }
 
@@ -241,6 +243,18 @@ impl Kernel {
             code.push(Op::BR);
             code.extend(crate::wasm::leb::uleb(depth as u32 + 1));
             code.push(Op::END);
+            code
+        };
+
+        let emit_observer_call = |op: i32| -> Seq {
+            let mut code = Vec::new();
+            code.extend(i32c(op));
+            code.extend(i32c(0));
+            code.extend(i32c(0));
+            code.extend(i32c(0));
+            code.push(Op::CALL);
+            code.extend(crate::wasm::leb::uleb(nk_import));
+            code.push(Op::DROP);
             code
         };
 
@@ -481,6 +495,9 @@ impl Kernel {
                 // is idle) to track live Lot camera telemetry and feed clamped 4-px-aligned
                 // direct-deltas directly into `0x4a8d72` (`push eax; mov ecx, esi; call 0x4a83dc`).
                 0x4a8d7c => Some(emit_block_jump_call(31, *context.id.get(&0x4a8d72)?)),
+                // Hook `0x4a90e7` right after 2D + 3D World draws finish and right before
+                // `Unlock` (`0x4a90f0`) to capture the clean World framebuffer before HUD composition.
+                0x4a90e7 => Some(emit_observer_call(46)),
                 _ => None,
             },
             Self::Spr2DecodeRow => match address {
@@ -539,6 +556,12 @@ impl Kernel {
             },
             Self::AlphaBlendLutInit => match address {
                 0x49a47f => Some(emit_block_jump_call(45, *context.id.get(&0x49a58b)?)),
+                _ => None,
+            },
+            Self::GraphicSystemUpdateScreen => match address {
+                // Hook `0x5c8eb0` right after all dirty-rect blits finish inside
+                // `GraphicSystem::UpdateScreen` (`0x5c8e5f`) for atomic World + Primary publish.
+                0x5c8eb0 => Some(emit_observer_call(47)),
                 _ => None,
             },
             _ => None,
@@ -612,6 +635,7 @@ pub(super) fn recognize(image: &GuestMem, base: u32, address: u32) -> Option<Ker
         0x49d3f7 => (1309, 0xbf0c5b19a3995715u64, Kernel::IsoFloorTileUnclipped),
         0x49dc44 => (1197, 0x0b9d49a19deacd4bu64, Kernel::IsoFloorTileClipped),
         0x49a42a => (355, 0x97b3b3cb76bc1f61u64, Kernel::AlphaBlendLutInit),
+        0x5c8e5f => (88, 0x5878368ebb39e817u64, Kernel::GraphicSystemUpdateScreen),
         _ => return None,
     };
     let offset = address.checked_sub(base)? as usize;

@@ -291,6 +291,7 @@ pub struct SharedHost {
     last_snap_journal: Mutex<(u64, u32)>,
     calls_count: AtomicU64,
     yields_count: AtomicU64,
+    last_atomic_publish_ms: AtomicU64,
     turn_lock: Mutex<TurnState>,
     turn_cv: Condvar,
     core: UnsafeCell<RuntimeCore>,
@@ -353,6 +354,7 @@ impl SharedHost {
             last_snap_journal: Mutex::new(init_journal),
             calls_count: AtomicU64::new(0),
             yields_count: AtomicU64::new(0),
+            last_atomic_publish_ms: AtomicU64::new(0),
             turn_lock: Mutex::new(TurnState {
                 active_thread: None,
                 ready_queue: VecDeque::new(),
@@ -690,6 +692,61 @@ impl SharedHost {
         }
     }
 
+    /// Called by `op = 47` (`GraphicSystem::UpdateScreen` `0x5c8eb0`) after all dirty-rect
+    /// blits finish so `primary_fb` and `world_fb` (from `op = 46`) are published atomically.
+    /// Safety: Caller is a guest thread currently holding `TurnScheduler`'s exclusive turn.
+    pub(crate) fn on_atomic_frame_publish(&self, tid: u32) {
+        // During cold-boot loading, let the `ddraw.dll` path handle frame publish + loader yield.
+        if !self.loader_finished.load(Ordering::Acquire) {
+            return;
+        }
+        let now_ms = self.start_instant.elapsed().as_millis().max(1) as u64;
+        self.last_atomic_publish_ms.store(now_ms, Ordering::Release);
+
+        let min_publish = if self.fps_cap_interval.is_some() {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(10)
+        };
+        if !self.mailbox.should_accept_frame_with_min(min_publish) {
+            return;
+        }
+
+        unsafe {
+            let core = self.core_mut();
+            let Some(frame) = core.kernel.take_packed_frame() else {
+                return;
+            };
+            let dd_t0 = self.profiler.is_enabled().then(Instant::now);
+            let live_cam = (|| -> Option<(i32, i32)> {
+                let mut buf = [0u8; 8];
+                core.process.read(crate::kernels::GLOBAL_CAM_X, &mut buf).ok()?;
+                let cx = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                let cy = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                Some((cx, cy))
+            })();
+            let cam_meta = self.smooth_pan.on_guest_frame_published(live_cam);
+            self.mailbox.publish_with_world(frame, cam_meta, &self.smooth_pan);
+            self.post_loader_frames.fetch_add(1, Ordering::Release);
+            if let Some(t) = dd_t0 {
+                self.profiler.record_ddraw_frame(t.elapsed().as_nanos() as u64);
+            }
+            if tid == 1 && self.fps_cap_interval.is_some() {
+                core.frame_published_since_pace = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn is_atomic_publish_active(&self) -> bool {
+        let last = self.last_atomic_publish_ms.load(Ordering::Acquire);
+        if last == 0 {
+            return false;
+        }
+        let now = self.start_instant.elapsed().as_millis() as u64;
+        now.saturating_sub(last) < 500
+    }
+
     /// Wait briefly for worker threads to unwind and compact/flush save storage.
     pub fn shutdown_and_flush(&self) {
         self.request_abort("shutdown");
@@ -743,6 +800,11 @@ impl ThreadStoreData {
     #[inline]
     pub(crate) fn smooth_pan(&self) -> Arc<SmoothPanState> {
         Arc::clone(&self.host.smooth_pan)
+    }
+
+    #[inline]
+    pub(crate) fn publish_atomic_frame(&self) {
+        self.host.on_atomic_frame_publish(self.thread_id);
     }
 }
 
@@ -1158,7 +1220,7 @@ unsafe extern "C" fn w2c_native_kernel_cb(
 ) -> u32 {
     let st = &*(user_data as *const Wasm2cThreadState);
     let committed = st.host.shared_mem.committed_bytes();
-    let mut kh = Wasm2cKernelHost::new(st.ctx.get(), committed, Some(&st.host.smooth_pan));
+    let mut kh = Wasm2cKernelHost::new_with_host(st.ctx.get(), committed, &st.host, st.thread_id);
     crate::kernels::handle_native_kernel(&mut kh, op as i32, a0 as i32, a1 as i32, a2 as i32) as u32
 }
 
@@ -2343,7 +2405,10 @@ fn finish_call<C: GuestThreadCtx>(
         } else {
             Duration::from_millis(16)
         };
-        if api.dll == "ddraw.dll" && host.mailbox.should_accept_frame_with_min(min_publish) {
+        if api.dll == "ddraw.dll"
+            && !host.is_atomic_publish_active()
+            && host.mailbox.should_accept_frame_with_min(min_publish)
+        {
             if let Some(frame) = core.kernel.take_packed_frame() {
                 // Fallback for tight loops that never hit a `PeekMessageA(0)` idle boundary:
                 // pace BEFORE publishing so `last_publish` is stamped after sleep and any

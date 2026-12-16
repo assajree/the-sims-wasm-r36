@@ -214,11 +214,45 @@ struct PanInner {
 
     // Previous display frame camera for discontinuous jump detection
     last_disp_meta: Option<FrameCameraMeta>,
+
+    // One-shot world-capture invalidation flag (e.g., after warmboot.snap restore or partial-frame miss).
+    world_needs_invalidate: bool,
+    world_invalidate_issued_cam: Option<(i32, i32, u32, u32)>,
+}
+
+/// Persistent clean-World RGB565 framebuffer captured by `op = 46` (`HouseViewer::Draw` `0x4a90e7`)
+/// right before `cWinMgr` composites the Curved HUD on top.
+struct WorldCapture {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    valid: bool,
+    cam_x: i32,
+    cam_y: i32,
+    zoom: u32,
+    rotation: u32,
+}
+
+impl Default for WorldCapture {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+            valid: false,
+            cam_x: 0,
+            cam_y: 0,
+            zoom: 0,
+            rotation: 0,
+        }
+    }
 }
 
 /// Thread-safe coordinator connecting `input.rs`, `kernels.rs`, `scheduler.rs`, and `display.rs`.
 pub struct SmoothPanState {
     inner: Mutex<PanInner>,
+    world: Mutex<WorldCapture>,
+    world_valid_fast: AtomicBool,
     /// Lock-free hot-path mirror of `inner.lod_active` read by `op = 16` and `op = 21`.
     lod_active_fast: AtomicBool,
     /// Set whenever `op = 21` skips a shadow span under Dynamic Pan LOD so exit guarantees a redraw.
@@ -284,7 +318,11 @@ impl SmoothPanState {
                 clamped_neg_y: false,
                 clamped_pos_y: false,
                 last_disp_meta: None,
+                world_needs_invalidate: false,
+                world_invalidate_issued_cam: None,
             }),
+            world: Mutex::new(WorldCapture::default()),
+            world_valid_fast: AtomicBool::new(false),
             lod_active_fast: AtomicBool::new(false),
             lod_shadow_skipped: AtomicBool::new(false),
             lod_activations: AtomicU64::new(0),
@@ -339,6 +377,217 @@ impl SmoothPanState {
         if us > 0 {
             self.pacing_sleep_us.fetch_add(us, Ordering::Relaxed);
         }
+    }
+
+    /// Returns `true` when GPU Smooth Pan is enabled in Smooth mode.
+    #[inline]
+    pub fn is_gpu_smooth_enabled(&self) -> bool {
+        let st = self.inner.lock().unwrap();
+        st.gpu_smooth_enabled && st.mode == PanMode::Smooth
+    }
+
+    /// Schedule a one-time `ForceInvalidate` on the next Lot `HouseViewer::Draw` tick
+    /// (used after `warmboot.snap` restore so `world_fb` becomes valid immediately before
+    /// the user's first Right-Stick pan).
+    pub fn request_world_invalidate(&self) {
+        let mut st = self.inner.lock().unwrap();
+        if st.gpu_smooth_enabled && st.mode == PanMode::Smooth {
+            st.world_needs_invalidate = true;
+            st.world_invalidate_issued_cam = None;
+        }
+    }
+
+    /// Returns `true` if `world_fb` currently holds a valid clean World capture.
+    #[inline]
+    pub fn is_world_valid(&self) -> bool {
+        self.world_valid_fast.load(Ordering::Acquire)
+    }
+
+    /// Called by `op = 46` at `HouseViewer::Draw` (`0x4a90e7`) right after 2D + 3D World
+    /// rendering completes and right before `Unlock` (`0x4a90f0`), while `color_src` holds
+    /// the clean World pixels (before `cWinMgr` composites the Curved HUD).
+    ///
+    /// Returns `true` if `world_fb` is valid after this update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_world_captured(
+        &self,
+        color_src: &[u8],
+        color_pitch: usize,
+        width: u32,
+        height: u32,
+        cam_x: i32,
+        cam_y: i32,
+        zoom: u32,
+        rotation: u32,
+        rects: &[(i32, i32, i32, i32)],
+    ) -> bool {
+        let w = width as usize;
+        let h = height as usize;
+        let row_bytes = w.saturating_mul(2);
+        if w == 0
+            || h == 0
+            || color_pitch < row_bytes
+            || color_src.len() < (h - 1).saturating_mul(color_pitch).saturating_add(row_bytes)
+        {
+            return false;
+        }
+
+        let full_cover = rects.iter().any(|&(l, t, r, b)| {
+            l <= 0 && t <= 0 && r >= width as i32 && b >= height as i32
+        });
+
+        let mut world = self.world.lock().unwrap();
+        if full_cover {
+            let needed = row_bytes * h;
+            if world.pixels.len() != needed {
+                world.pixels.resize(needed, 0);
+            }
+            if color_pitch == row_bytes {
+                world.pixels.copy_from_slice(&color_src[..needed]);
+            } else {
+                for y in 0..h {
+                    let s = y * color_pitch;
+                    let d = y * row_bytes;
+                    world.pixels[d..d + row_bytes].copy_from_slice(&color_src[s..s + row_bytes]);
+                }
+            }
+            world.width = width;
+            world.height = height;
+            world.cam_x = cam_x;
+            world.cam_y = cam_y;
+            world.zoom = zoom;
+            world.rotation = rotation;
+            world.valid = true;
+            self.world_valid_fast.store(true, Ordering::Release);
+            drop(world);
+            let mut st = self.inner.lock().unwrap();
+            st.world_needs_invalidate = false;
+            st.world_invalidate_issued_cam = None;
+            return true;
+        }
+
+        if world.valid
+            && world.width == width
+            && world.height == height
+            && world.zoom == zoom
+            && world.rotation == rotation
+        {
+            let dx = cam_x.wrapping_sub(world.cam_x);
+            let dy = cam_y.wrapping_sub(world.cam_y);
+            if dx.abs() >= width as i32 || dy.abs() >= height as i32 {
+                world.valid = false;
+                self.world_valid_fast.store(false, Ordering::Release);
+                drop(world);
+                let mut st = self.inner.lock().unwrap();
+                if st.gpu_smooth_enabled && st.mode == PanMode::Smooth {
+                    st.world_needs_invalidate = true;
+                    st.world_invalidate_issued_cam = None;
+                }
+                return false;
+            }
+            if dx != 0 || dy != 0 {
+                scroll_shift_rgb565(&mut world.pixels, w, h, dx, dy);
+            }
+            for &(l, t, r, b) in rects {
+                let x0 = l.clamp(0, width as i32) as usize;
+                let y0 = t.clamp(0, height as i32) as usize;
+                let x1 = r.clamp(0, width as i32) as usize;
+                let y1 = b.clamp(0, height as i32) as usize;
+                if x0 < x1 && y0 < y1 {
+                    let span_bytes = (x1 - x0) * 2;
+                    let x_off = x0 * 2;
+                    for y in y0..y1 {
+                        let s = y * color_pitch + x_off;
+                        let d = y * row_bytes + x_off;
+                        world.pixels[d..d + span_bytes]
+                            .copy_from_slice(&color_src[s..s + span_bytes]);
+                    }
+                }
+            }
+            world.cam_x = cam_x;
+            world.cam_y = cam_y;
+            return true;
+        }
+
+        // Partial frame arrived while `world_fb` is not yet valid (e.g. post-warmboot or
+        // after a zoom/rotation change without a full-screen dirty rect): request a one-shot
+        // `ForceInvalidate` on the next `HouseViewer::Draw` tick so `world_fb` populates cleanly.
+        world.valid = false;
+        self.world_valid_fast.store(false, Ordering::Release);
+        drop(world);
+        let mut st = self.inner.lock().unwrap();
+        if st.gpu_smooth_enabled && st.mode == PanMode::Smooth {
+            st.world_needs_invalidate = true;
+        }
+        false
+    }
+
+    /// Snapshot the current clean `world_fb` and compute the per-frame Curved-HUD mask
+    /// (`primary_fb != world_fb` + single-frame 3x3 morphological closing) into recycled
+    /// caller-owned buffers. Supports both Compact HUD (`world.height == height`, e.g. `600`)
+    /// and Full HUD (`world.height < height`, e.g. `500` Live / `450` Buy/Build) by padding
+    /// `world_out` with the bottom world row and locking `mask_out[world_h..height] = 0xFF`.
+    /// Returns `Some(world.height)` on success, or `None` if `world_fb` is unavailable/mismatched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_build_world_and_mask(
+        &self,
+        primary: &[u8],
+        primary_pitch: usize,
+        width: u32,
+        height: u32,
+        cam: FrameCameraMeta,
+        world_out: &mut Vec<u8>,
+        mask_out: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+    ) -> Option<u32> {
+        if !self.world_valid_fast.load(Ordering::Acquire) {
+            return None;
+        }
+        let world = self.world.lock().unwrap();
+        if !world.valid
+            || world.width != width
+            || world.height == 0
+            || world.height > height
+            || world.cam_x != cam.cam_x
+            || world.cam_y != cam.cam_y
+            || world.zoom != cam.zoom
+            || world.rotation != cam.rotation
+        {
+            return None;
+        }
+        let w = width as usize;
+        let full_h = height as usize;
+        let world_h = world.height as usize;
+        let row_bytes = w * 2;
+        if world.pixels.len() != row_bytes * world_h
+            || primary_pitch < row_bytes
+            || primary.len() < (full_h.saturating_sub(1)) * primary_pitch + row_bytes
+        {
+            return None;
+        }
+        let full_bytes = row_bytes * full_h;
+        world_out.clear();
+        world_out.reserve(full_bytes);
+        world_out.extend_from_slice(&world.pixels);
+        if world_h < full_h {
+            // Repeat the bottom clean World row into padding rows so bilinear filtering
+            // near `y = world_h - 1` never bleeds black.
+            let last_row_start = (world_h - 1) * row_bytes;
+            let last_row = &world.pixels[last_row_start..last_row_start + row_bytes];
+            for _ in world_h..full_h {
+                world_out.extend_from_slice(last_row);
+            }
+        }
+        let captured_h = world.height;
+        drop(world);
+
+        // Compute per-pixel diff + 3x3 morphological closing over the active World viewport
+        // (`0..world_h`), then extend `mask_out` to `full_h` with `0xFF` for Full HUD rows.
+        compute_hud_mask_rgb565(primary, primary_pitch, world_out, w, world_h, mask_out, scratch);
+        if world_h < full_h {
+            mask_out.resize(w * full_h, 0xFF);
+        }
+        Some(captured_h)
     }
 
     /// Lock-free hot-path query used by `op = 16` (`CacheGcSweep`) and `op = 21` (`IsoShadowSpan`).
@@ -425,6 +674,12 @@ impl SmoothPanState {
             st.in_lot = false;
             st.lod_was_panning = false;
             self.deactivate_lod(&mut st);
+            if self.world_valid_fast.swap(false, Ordering::AcqRel) {
+                if let Ok(mut w) = self.world.lock() {
+                    w.valid = false;
+                }
+            }
+            st.world_invalidate_issued_cam = None;
             // Preserve `host_owns_scroll` across heartbeat expiry so a >1.8s modal pause
             // or heavy hitch inside a Lot still emits `StopScrolling` on resume instead of
             // leaving guest `GLOBAL_SCROLLING = 1` permanently wedged. If we genuinely left
@@ -515,6 +770,12 @@ impl SmoothPanState {
             st.in_lot = false;
             st.lod_was_panning = false;
             self.deactivate_lod(&mut st);
+            if self.world_valid_fast.swap(false, Ordering::AcqRel) {
+                if let Ok(mut w) = self.world.lock() {
+                    w.valid = false;
+                }
+            }
+            st.world_invalidate_issued_cam = None;
         }
         if st.in_lot {
             if let Some((cx, cy)) = live_cam {
@@ -772,6 +1033,16 @@ impl SmoothPanState {
                 self.lod_invalidates.fetch_add(1, Ordering::Relaxed);
                 return GuestPanAction::ForceInvalidate;
             }
+            if st.gpu_smooth_enabled
+                && st.world_needs_invalidate
+                && !g_scrolling
+                && !self.world_valid_fast.load(Ordering::Acquire)
+                && st.world_invalidate_issued_cam != Some((cur_x, cur_y, zoom, rotation))
+            {
+                st.world_needs_invalidate = false;
+                st.world_invalidate_issued_cam = Some((cur_x, cur_y, zoom, rotation));
+                return GuestPanAction::ForceInvalidate;
+            }
             return GuestPanAction::None;
         }
 
@@ -846,6 +1117,282 @@ fn round_step_y(diff: f32, max_step: i32) -> i32 {
         return 0;
     }
     (diff.round() as i32).clamp(-max_step, max_step)
+}
+
+/// Shift a tightly-packed RGB565 framebuffer in-place by `(+dx, +dy)` so pixel
+/// `(x - dx, y - dy)` moves to `(x, y)`, matching `HouseViewer::ScrollBuffer` (`0x4ab1fb`)
+/// and `0x4aad1d` (where `screen = world + GLOBAL_CAM`, so `dx > 0` shifts pixels RIGHT and
+/// exposes the left strip `[0..dx]`, and `dy > 0` shifts pixels DOWN and exposes `[0..dy]`).
+pub(crate) fn scroll_shift_rgb565(pixels: &mut [u8], width: usize, height: usize, dx: i32, dy: i32) {
+    if width == 0 || height == 0 || (dx == 0 && dy == 0) {
+        return;
+    }
+    let abs_dx = dx.unsigned_abs() as usize;
+    let abs_dy = dy.unsigned_abs() as usize;
+    if abs_dx >= width || abs_dy >= height {
+        return;
+    }
+    let row_bytes = width * 2;
+    let copy_px = width - abs_dx;
+    let copy_bytes = copy_px * 2;
+    let (src_x_off, dst_x_off) = if dx >= 0 {
+        (0usize, abs_dx * 2)
+    } else {
+        (abs_dx * 2, 0usize)
+    };
+    let copy_rows = height - abs_dy;
+
+    if dy == 0 {
+        for y in 0..height {
+            let row = y * row_bytes;
+            pixels.copy_within(
+                row + src_x_off..row + src_x_off + copy_bytes,
+                row + dst_x_off,
+            );
+        }
+    } else if dy > 0 {
+        // World shifts down (`dst_y > src_y`): iterate bottom-to-top.
+        for i in (0..copy_rows).rev() {
+            let src_y = i;
+            let dst_y = i + abs_dy;
+            let src_start = src_y * row_bytes + src_x_off;
+            let dst_start = dst_y * row_bytes + dst_x_off;
+            pixels.copy_within(src_start..src_start + copy_bytes, dst_start);
+        }
+    } else {
+        // World shifts up (`dst_y < src_y`): iterate top-to-bottom.
+        for dst_y in 0..copy_rows {
+            let src_y = dst_y + abs_dy;
+            let src_start = src_y * row_bytes + src_x_off;
+            let dst_start = dst_y * row_bytes + dst_x_off;
+            pixels.copy_within(src_start..src_start + copy_bytes, dst_start);
+        }
+    }
+}
+
+#[inline]
+fn diff_row_rgb565(primary_row: &[u8], world_row: &[u8], out_row: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let w = out_row.len();
+        let p_ptr = primary_row.as_ptr();
+        let w_ptr = world_row.as_ptr();
+        let o_ptr = out_row.as_mut_ptr();
+        let mut x = 0usize;
+        while x + 16 <= w {
+            let p0 = vreinterpretq_u16_u8(vld1q_u8(p_ptr.add(x * 2)));
+            let w0 = vreinterpretq_u16_u8(vld1q_u8(w_ptr.add(x * 2)));
+            let p1 = vreinterpretq_u16_u8(vld1q_u8(p_ptr.add(x * 2 + 16)));
+            let w1 = vreinterpretq_u16_u8(vld1q_u8(w_ptr.add(x * 2 + 16)));
+            let neq0 = vmvnq_u16(vceqq_u16(p0, w0));
+            let neq1 = vmvnq_u16(vceqq_u16(p1, w1));
+            let m = vcombine_u8(vmovn_u16(neq0), vmovn_u16(neq1));
+            vst1q_u8(o_ptr.add(x), m);
+            x += 16;
+        }
+        while x < w {
+            let pv = u16::from_le_bytes([*p_ptr.add(x * 2), *p_ptr.add(x * 2 + 1)]);
+            let wv = u16::from_le_bytes([*w_ptr.add(x * 2), *w_ptr.add(x * 2 + 1)]);
+            *o_ptr.add(x) = if pv != wv { 0xFF } else { 0x00 };
+            x += 1;
+        }
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for ((p_px, w_px), dst) in primary_row
+            .chunks_exact(2)
+            .zip(world_row.chunks_exact(2))
+            .zip(out_row.iter_mut())
+        {
+            *dst = if p_px[0] != w_px[0] || p_px[1] != w_px[1] {
+                0xFF
+            } else {
+                0x00
+            };
+        }
+    }
+}
+
+#[inline]
+fn horiz_3tap_op<const IS_OR: bool>(src: &[u8], dst: &mut [u8]) {
+    let w = src.len();
+    if w == 0 {
+        return;
+    }
+    if w == 1 {
+        dst[0] = src[0];
+        return;
+    }
+    dst[0] = if IS_OR {
+        src[0] | src[1]
+    } else {
+        src[0] & src[1]
+    };
+    dst[w - 1] = if IS_OR {
+        src[w - 2] | src[w - 1]
+    } else {
+        src[w - 2] & src[w - 1]
+    };
+
+    let mut x = 1usize;
+    let end = w - 1;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let s_ptr = src.as_ptr();
+        let d_ptr = dst.as_mut_ptr();
+        while x + 16 <= end {
+            let a = vld1q_u8(s_ptr.add(x - 1));
+            let b = vld1q_u8(s_ptr.add(x));
+            let c = vld1q_u8(s_ptr.add(x + 1));
+            let res = if IS_OR {
+                vorrq_u8(vorrq_u8(a, b), c)
+            } else {
+                vandq_u8(vandq_u8(a, b), c)
+            };
+            vst1q_u8(d_ptr.add(x), res);
+            x += 16;
+        }
+    }
+    while x < end {
+        dst[x] = if IS_OR {
+            src[x - 1] | src[x] | src[x + 1]
+        } else {
+            src[x - 1] & src[x] & src[x + 1]
+        };
+        x += 1;
+    }
+}
+
+#[inline]
+fn vert_3tap_op<const IS_OR: bool>(r0: &[u8], r1: &[u8], r2: &[u8], dst: &mut [u8]) {
+    let w = dst.len();
+    let mut x = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let p0 = r0.as_ptr();
+        let p1 = r1.as_ptr();
+        let p2 = r2.as_ptr();
+        let pd = dst.as_mut_ptr();
+        while x + 16 <= w {
+            let a = vld1q_u8(p0.add(x));
+            let b = vld1q_u8(p1.add(x));
+            let c = vld1q_u8(p2.add(x));
+            let res = if IS_OR {
+                vorrq_u8(vorrq_u8(a, b), c)
+            } else {
+                vandq_u8(vandq_u8(a, b), c)
+            };
+            vst1q_u8(pd.add(x), res);
+            x += 16;
+        }
+    }
+    while x < w {
+        dst[x] = if IS_OR {
+            r0[x] | r1[x] | r2[x]
+        } else {
+            r0[x] & r1[x] & r2[x]
+        };
+        x += 1;
+    }
+}
+
+fn morph_3x3_pass<const IS_OR: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    ring: &mut [u8],
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    // Pre-fill row 0 and row 1 (clamped) into the 3-row horizontal ring buffer.
+    {
+        let (r0_slice, rest) = ring.split_at_mut(width);
+        let (r1_slice, _) = rest.split_at_mut(width);
+        horiz_3tap_op::<IS_OR>(&src[..width], r0_slice);
+        if height == 1 {
+            dst[..width].copy_from_slice(r0_slice);
+            return;
+        }
+        horiz_3tap_op::<IS_OR>(&src[width..2 * width], r1_slice);
+        // y = 0: clamp top border -> (row 0, row 0, row 1)
+        vert_3tap_op::<IS_OR>(r0_slice, r0_slice, r1_slice, &mut dst[..width]);
+    }
+
+    // Track which ring slot holds (y-1, y, y+1).
+    let mut prev_slot = 0usize;
+    let mut cur_slot = 1usize;
+    let mut next_slot = 2usize;
+
+    for y in 1..height {
+        let next_y = (y + 1).min(height - 1);
+        let next_src = &src[next_y * width..(next_y + 1) * width];
+        let next_dst = &mut ring[next_slot * width..(next_slot + 1) * width];
+        horiz_3tap_op::<IS_OR>(next_src, next_dst);
+
+        let a = &ring[prev_slot * width..(prev_slot + 1) * width];
+        let b = &ring[cur_slot * width..(cur_slot + 1) * width];
+        let c = &ring[next_slot * width..(next_slot + 1) * width];
+        vert_3tap_op::<IS_OR>(a, b, c, &mut dst[y * width..(y + 1) * width]);
+
+        let old_prev = prev_slot;
+        prev_slot = cur_slot;
+        cur_slot = next_slot;
+        next_slot = old_prev;
+    }
+}
+
+/// Compute a per-frame Curved-HUD mask (`0x00` = World, `0xFF` = HUD) via:
+/// 1. Per-pixel RGB565 diff (`primary != world`) using ARM64 NEON (or scalar fallback).
+/// 2. Single-frame 3x3 morphological closing (`dilate 3x3` -> `erode 3x3`) to seal 1x1/2x2
+///    color-coincidence pinholes inside the HUD without dilating the outer curved silhouette
+///    or leaving temporal trails when tooltips/bubbles move.
+pub(crate) fn compute_hud_mask_rgb565(
+    primary: &[u8],
+    primary_pitch: usize,
+    world: &[u8],
+    width: usize,
+    height: usize,
+    out_mask: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) {
+    let total = width.saturating_mul(height);
+    if total == 0 {
+        out_mask.clear();
+        return;
+    }
+    if scratch.len() != total {
+        scratch.resize(total, 0);
+    }
+    if out_mask.len() != total {
+        out_mask.resize(total, 0);
+    }
+
+    let row_bytes = width * 2;
+    for y in 0..height {
+        let p_off = y * primary_pitch;
+        let w_off = y * row_bytes;
+        let m_off = y * width;
+        diff_row_rgb565(
+            &primary[p_off..p_off + row_bytes],
+            &world[w_off..w_off + row_bytes],
+            &mut scratch[m_off..m_off + width],
+        );
+    }
+
+    let mut row_ring = vec![0u8; width * 3];
+    // Pass 2a: 3x3 dilate (`scratch` -> `out_mask`)
+    morph_3x3_pass::<true>(scratch, out_mask, width, height, &mut row_ring);
+    // Pass 2b: 3x3 erode (`out_mask` -> `scratch`)
+    morph_3x3_pass::<false>(out_mask, scratch, width, height, &mut row_ring);
+    // Zero-copy swap so `out_mask` receives the final eroded mask.
+    std::mem::swap(out_mask, scratch);
 }
 
 #[cfg(test)]
@@ -1450,5 +1997,397 @@ mod tests {
         );
         assert_eq!(act, GuestPanAction::ForceInvalidate);
         assert_eq!(pan.lod_stats().invalidates, 1);
+    }
+
+    fn ref_morph_3x3(src: &[u8], w: usize, h: usize, is_or: bool) -> Vec<u8> {
+        let mut out = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = if is_or { 0x00u8 } else { 0xFFu8 };
+                for dy in -1isize..=1 {
+                    let ny = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                    for dx in -1isize..=1 {
+                        let nx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                        let v = src[ny * w + nx];
+                        acc = if is_or { acc | v } else { acc & v };
+                    }
+                }
+                out[y * w + x] = acc;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn hud_mask_matches_reference_3x3_closing_and_seals_pinholes_without_bloating_curve() {
+        let w = 37usize; // intentionally non-multiple of 16
+        let h = 23usize;
+        let pitch = w * 2 + 6; // padded pitch
+        let mut world = vec![0u8; w * h * 2];
+        let mut primary = vec![0u8; h * pitch];
+
+        // Fill world with distinct pattern.
+        for y in 0..h {
+            for x in 0..w {
+                let px: u16 = ((x as u16) << 6) | (y as u16) | 0x0020;
+                let b = px.to_le_bytes();
+                world[(y * w + x) * 2] = b[0];
+                world[(y * w + x) * 2 + 1] = b[1];
+                primary[y * pitch + x * 2] = b[0];
+                primary[y * pitch + x * 2 + 1] = b[1];
+            }
+        }
+
+        // Paint a bottom-left curved dome HUD + screen corner + 1-px thin tooltip line.
+        let mut expected_raw = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as i32;
+                let dy = (h as i32 - 1) - y as i32;
+                let in_dome = dx * dx + dy * dy <= 10 * 10;
+                let in_thin_line = y == 4 && (10..=26).contains(&x);
+                let in_corner = (x == w - 1 && y == 0) || (x == 0 && y == h - 1);
+                if in_dome || in_thin_line || in_corner {
+                    let hud_px: u16 = 0xF81F; // magenta HUD
+                    let b = hud_px.to_le_bytes();
+                    primary[y * pitch + x * 2] = b[0];
+                    primary[y * pitch + x * 2 + 1] = b[1];
+                    expected_raw[y * w + x] = 0xFF;
+                }
+            }
+        }
+
+        // Punch a 1x1 pinhole at (3, h-4) and a 2x2 pinhole at (5..=6, h-6..=h-5) inside dome.
+        for &(px_x, px_y) in &[(3, h - 4), (5, h - 6), (6, h - 6), (5, h - 5), (6, h - 5)] {
+            let wo = (px_y * w + px_x) * 2;
+            primary[px_y * pitch + px_x * 2] = world[wo];
+            primary[px_y * pitch + px_x * 2 + 1] = world[wo + 1];
+            expected_raw[px_y * w + px_x] = 0x00;
+        }
+
+        let ref_dil = ref_morph_3x3(&expected_raw, w, h, true);
+        let ref_close = ref_morph_3x3(&ref_dil, w, h, false);
+
+        let mut mask = Vec::new();
+        let mut scratch = Vec::new();
+        compute_hud_mask_rgb565(&primary, pitch, &world, w, h, &mut mask, &mut scratch);
+        assert_eq!(mask, ref_close, "fast separable closing must be bit-exact with 2D reference");
+
+        // All interior pinholes must be sealed to 0xFF.
+        for &(px_x, px_y) in &[(3, h - 4), (5, h - 6), (6, h - 6), (5, h - 5), (6, h - 5)] {
+            assert_eq!(mask[px_y * w + px_x], 0xFF, "pinhole ({px_x},{px_y}) was not sealed");
+        }
+        // Thin 1-px tooltip line must remain intact and NOT bloated vertically.
+        assert_eq!(mask[4 * w + 18], 0xFF);
+        assert_eq!(mask[3 * w + 18], 0x00);
+        assert_eq!(mask[5 * w + 18], 0x00);
+        // Bottom-left screen corner HUD pixel must stay 0xFF (clamp-to-edge).
+        assert_eq!(mask[(h - 1) * w], 0xFF);
+        // World pixels strictly outside the curve must stay 0x00.
+        assert_eq!(mask[0], 0x00);
+    }
+
+    #[test]
+    fn scroll_shift_rgb565_handles_all_directions_without_corruption() {
+        let w = 8usize;
+        let h = 6usize;
+        let make_grid = || -> Vec<u8> {
+            let mut buf = vec![0u8; w * h * 2];
+            for y in 0..h {
+                for x in 0..w {
+                    let v = ((y as u16) << 8) | (x as u16);
+                    buf[(y * w + x) * 2..][..2].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            buf
+        };
+        for &(dx, dy) in &[(2, 1), (-2, 1), (2, -1), (-2, -1), (3, 0), (-3, 0), (0, 2), (0, -2)] {
+            let mut buf = make_grid();
+            scroll_shift_rgb565(&mut buf, w, h, dx, dy);
+            for y in 0..h {
+                for x in 0..w {
+                    let sx = x as i32 - dx;
+                    let sy = y as i32 - dy;
+                    if (0..w as i32).contains(&sx) && (0..h as i32).contains(&sy) {
+                        let got = u16::from_le_bytes([
+                            buf[(y * w + x) * 2],
+                            buf[(y * w + x) * 2 + 1],
+                        ]);
+                        let expected = ((sy as u16) << 8) | (sx as u16);
+                        assert_eq!(got, expected, "mismatch at ({x},{y}) for shift ({dx},{dy})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn world_capture_warmboot_invalidate_and_scroll_dirty_rects() {
+        let pan = SmoothPanState::new(PanMode::Smooth, 320.0, true);
+        let t0 = Instant::now();
+
+        // Warmboot restore requests a one-shot ForceInvalidate on the first Lot tick.
+        pan.request_world_invalidate();
+        assert!(!pan.is_world_valid());
+        assert_eq!(
+            pan.guest_house_viewer_tick_at(100, 200, 0, 0, 2, 0, HUD_TOP_LIVE, false, t0),
+            GuestPanAction::ForceInvalidate
+        );
+        // Must NOT infinite-loop ForceInvalidate at the same camera if op=46 hasn't fired yet.
+        assert_eq!(
+            pan.guest_house_viewer_tick_at(100, 200, 0, 0, 2, 0, HUD_TOP_LIVE, false, t0),
+            GuestPanAction::None
+        );
+
+        // Full-screen op=46 capture makes world_fb valid immediately.
+        let w = 16u32;
+        let h = 12u32;
+        let mut src = vec![0u8; (w * h * 2) as usize];
+        for px in src.chunks_exact_mut(2) {
+            px.copy_from_slice(&0x07E0u16.to_le_bytes()); // green grass
+        }
+        assert!(pan.on_world_captured(
+            &src,
+            (w * 2) as usize,
+            w,
+            h,
+            100,
+            200,
+            2,
+            0,
+            &[(0, 0, w as i32, h as i32)],
+        ));
+        assert!(pan.is_world_valid());
+
+        // Scrolling frame (+4, 0): `dx = +4` shifts world RIGHT (`0..12 -> 4..16`) and
+        // exposes the LEFT L-strip [0..4, 0..12] painted blue (`0x4aad81`).
+        let mut scroll_src = vec![0u8; (w * h * 2) as usize];
+        for y in 0..h as usize {
+            for x in 0..4usize {
+                scroll_src[(y * w as usize + x) * 2..][..2]
+                    .copy_from_slice(&0x001Fu16.to_le_bytes());
+            }
+        }
+        assert!(pan.on_world_captured(
+            &scroll_src,
+            (w * 2) as usize,
+            w,
+            h,
+            104,
+            200,
+            2,
+            0,
+            &[(0, 0, 4, 12)],
+        ));
+
+        // Build primary = world + red HUD block at bottom-left [0..6, 6..12].
+        let mut world_out = Vec::new();
+        let mut mask_out = Vec::new();
+        let mut scratch = Vec::new();
+        let mut primary = vec![0u8; (w * h * 2) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let c = if x < 4 { 0x001Fu16 } else { 0x07E0u16 };
+                primary[(y * w as usize + x) * 2..][..2].copy_from_slice(&c.to_le_bytes());
+            }
+        }
+        for y in 6..12usize {
+            for x in 0..6usize {
+                primary[(y * w as usize + x) * 2..][..2].copy_from_slice(&0xF800u16.to_le_bytes());
+            }
+        }
+        let matching_cam = FrameCameraMeta {
+            in_lot: true,
+            cam_x: 104,
+            cam_y: 200,
+            zoom: 2,
+            rotation: 0,
+            hud_top_y: HUD_TOP_LIVE,
+        };
+        // Camera/zoom/rotation mismatch must safely fall back (`None`) instead of diffing
+        // desynchronized primary_fb vs world_fb.
+        assert!(pan
+            .try_build_world_and_mask(
+                &primary,
+                (w * 2) as usize,
+                w,
+                h,
+                FrameCameraMeta { cam_x: 108, ..matching_cam },
+                &mut world_out,
+                &mut mask_out,
+                &mut scratch,
+            )
+            .is_none());
+        assert!(pan
+            .try_build_world_and_mask(
+                &primary,
+                (w * 2) as usize,
+                w,
+                h,
+                FrameCameraMeta { zoom: 1, ..matching_cam },
+                &mut world_out,
+                &mut mask_out,
+                &mut scratch,
+            )
+            .is_none());
+
+        assert_eq!(
+            pan.try_build_world_and_mask(
+                &primary,
+                (w * 2) as usize,
+                w,
+                h,
+                matching_cam,
+                &mut world_out,
+                &mut mask_out,
+                &mut scratch,
+            ),
+            Some(h)
+        );
+        // World pixels must have blue on [0..4] and green on [4..16], even under the red HUD!
+        assert_eq!(u16::from_le_bytes([world_out[(8 * 16 + 2) * 2], world_out[(8 * 16 + 2) * 2 + 1]]), 0x001F);
+        assert_eq!(u16::from_le_bytes([world_out[(8 * 16 + 10) * 2], world_out[(8 * 16 + 10) * 2 + 1]]), 0x07E0);
+        // HUD mask must be 0xFF inside [0..6, 6..12] and 0x00 outside!
+        assert_eq!(mask_out[8 * 16 + 2], 0xFF);
+        assert_eq!(mask_out[2 * 16 + 2], 0x00);
+        assert_eq!(mask_out[8 * 16 + 10], 0x00);
+    }
+
+    #[test]
+    fn full_hud_world_capture_masks_bottom_panel_and_floating_overlays() {
+        let pan = SmoothPanState::new(PanMode::Smooth, 320.0, true);
+        let (w, world_h, full_h) = (16u32, 10u32, 12u32);
+        let mut world_src = vec![0u8; (w * world_h * 2) as usize];
+        for y in 0..world_h as usize {
+            let color: u16 = if y == (world_h - 1) as usize { 0x07FF } else { 0x07E0 };
+            for x in 0..w as usize {
+                world_src[(y * w as usize + x) * 2..][..2].copy_from_slice(&color.to_le_bytes());
+            }
+        }
+        assert!(pan.on_world_captured(
+            &world_src,
+            (w * 2) as usize,
+            w,
+            world_h,
+            50,
+            60,
+            2,
+            0,
+            &[(0, 0, w as i32, world_h as i32)],
+        ));
+
+        // Primary framebuffer (16x12): rows 0..10 = world + floating popup at [4..8, 2..5];
+        // rows 10..12 = Full HUD panel (magenta 0xF81F).
+        let mut primary = vec![0u8; (w * full_h * 2) as usize];
+        primary[..(w * world_h * 2) as usize].copy_from_slice(&world_src);
+        for y in 2..5usize {
+            for x in 4..8usize {
+                primary[(y * w as usize + x) * 2..][..2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            }
+        }
+        for y in world_h as usize..full_h as usize {
+            for x in 0..w as usize {
+                primary[(y * w as usize + x) * 2..][..2].copy_from_slice(&0xF81Fu16.to_le_bytes());
+            }
+        }
+
+        let cam = FrameCameraMeta {
+            in_lot: true,
+            cam_x: 50,
+            cam_y: 60,
+            zoom: 2,
+            rotation: 0,
+            hud_top_y: HUD_TOP_LIVE,
+        };
+        let mut world_out = Vec::new();
+        let mut mask_out = Vec::new();
+        let mut scratch = Vec::new();
+        assert_eq!(
+            pan.try_build_world_and_mask(
+                &primary,
+                (w * 2) as usize,
+                w,
+                full_h,
+                cam,
+                &mut world_out,
+                &mut mask_out,
+                &mut scratch,
+            ),
+            Some(world_h)
+        );
+        assert_eq!(world_out.len(), (w * full_h * 2) as usize);
+        assert_eq!(mask_out.len(), (w * full_h) as usize);
+        // Padding rows below world_h repeat the bottom clean World row (0x07FF).
+        assert_eq!(
+            u16::from_le_bytes([world_out[(11 * 16 + 3) * 2], world_out[(11 * 16 + 3) * 2 + 1]]),
+            0x07FF
+        );
+        // Bottom Full HUD rows [10..12] are 100% locked (0xFF).
+        assert_eq!(mask_out[10 * 16 + 0], 0xFF);
+        assert_eq!(mask_out[11 * 16 + 15], 0xFF);
+        // Floating popup inside viewport is masked (0xFF), clean world outside is 0x00.
+        assert_eq!(mask_out[3 * 16 + 6], 0xFF);
+        assert_eq!(mask_out[0 * 16 + 0], 0x00);
+    }
+
+    #[test]
+    fn hud_mode_toggle_at_same_camera_retriggers_force_invalidate() {
+        let pan = SmoothPanState::new(PanMode::Smooth, 320.0, true);
+        let (w, compact_h, full_h) = (16u32, 12u32, 10u32);
+        let compact_src = vec![0xE0u8; (w * compact_h * 2) as usize];
+        let full_src = vec![0x1Fu8; (w * full_h * 2) as usize];
+
+        // 1. Warmboot requests a one-shot ForceInvalidate at (100, 200, zoom=2, rot=0).
+        pan.request_world_invalidate();
+        assert_eq!(
+            pan.guest_house_viewer_tick(100, 200, 0, 0, 2, 0, HUD_TOP_LIVE, false),
+            GuestPanAction::ForceInvalidate
+        );
+        // Full-cover Compact HUD capture succeeds and clears `world_invalidate_issued_cam`.
+        assert!(pan.on_world_captured(
+            &compact_src,
+            (w * 2) as usize,
+            w,
+            compact_h,
+            100,
+            200,
+            2,
+            0,
+            &[(0, 0, w as i32, compact_h as i32)],
+        ));
+        assert!(pan.is_world_valid());
+
+        // 2. User toggles Compact -> Full HUD without moving camera; first frame has partial rect.
+        assert!(!pan.on_world_captured(
+            &full_src,
+            (w * 2) as usize,
+            w,
+            full_h,
+            100,
+            200,
+            2,
+            0,
+            &[(0, 0, 4, 4)],
+        ));
+        assert!(!pan.is_world_valid());
+
+        // Next idle tick at the EXACT same camera MUST re-issue ForceInvalidate (not be blocked!).
+        assert_eq!(
+            pan.guest_house_viewer_tick(100, 200, 0, 0, 2, 0, HUD_TOP_LIVE, false),
+            GuestPanAction::ForceInvalidate
+        );
+        // Full-cover Full HUD capture succeeds at height = full_h.
+        assert!(pan.on_world_captured(
+            &full_src,
+            (w * 2) as usize,
+            w,
+            full_h,
+            100,
+            200,
+            2,
+            0,
+            &[(0, 0, w as i32, full_h as i32)],
+        ));
+        assert!(pan.is_world_valid());
     }
 }
