@@ -6,17 +6,19 @@ Entries are written in plain, player-friendly English for use in release notes.
 ## [Unreleased]
 
 ### Added
-- Host-side C + ARM64 NEON override implementations (`overrides/src/sprite_shaded.c`, `sprite_cutout.c`, `sprite_pal16.c`, `iso_zspan.c`) with shared LUT/NEON helpers (`overrides/include/sims_shade_lut.h`) and centralized slot registry/diagnostics (`overrides/src/registry.c`) printed in `--profile-boot`.
+- Host-side C + ARM64 NEON override implementations (`overrides/src/sprite_shaded.c`, `sprite_cutout.c`, `sprite_pal16.c`, `iso_zspan.c`, `iso_zspan_alpha_rev.c`, `iso_zsprite_flipped.c`, `rect_alpha_blend.c`, `dirty_rect_add.c`) with shared LUT/NEON helpers (`overrides/include/sims_shade_lut.h`) and centralized slot registry/diagnostics (`overrides/src/registry.c`, `11/11` slots) printed in `--profile-boot`.
 - Dual-backend sharded `wasm2c` native guest loader (`sims_guest.{x86_64,aarch64}.so` via `dlopen`) alongside Wasmtime `.cwasm`, with `SIMS_BACKEND="auto"` selection in `sims.sh` and `--no-c-overrides` diagnostic flag.
 - Host-side editable C override layer (`overrides/overrides.txt`, `overrides/include/sims_guest_api.h`, `overrides/src/sample_override.c` for `0x005b8dba` `StringHash`) and incremental 256-shard builder (`scripts/build_wasm2c_so.sh`).
 - Manual warm-start snapshot hotkey (`Select + L2`) with minimalist `SAVING...` top-left OSD and automatic input lock during capture.
 
 ### Improved
+- Accelerated flipped Z-alpha sprite/span rendering, 2D RGB565 constant-alpha rectangle compositing, and dirty-rect insertion on `wasm2c` (`0x004bd1e9`, `0x004bd781`, `0x0049911a`, `0x005cddcf`) via native C + Cortex-A35 NEON overrides with direct native C-to-C span dispatch.
 - Accelerated hot isometric sprite/cutout and Z-span rendering on `wasm2c` (`0x004b6f85`, `0x004b738d`, `0x004b7808`, `0x0049f7a1`, `0x0049fac2`, `0x004bcef1`) via native C + Cortex-A35 NEON overrides, eliminating `Spr2DecodeRow (op=32)` overhead on `0x004b7808`.
 - Multi-core LZ4 warm-start snapshots (`SNAP_VERSION = 6`), cutting `warmboot.snap` size from ~135 MiB to ~44 MiB and SD write time to ~1.8 s.
 - Lowered default `SIMS_FPS_CAP` from `30` to `20` in `sims.cfg` for steadier pacing and battery life.
 
 ### Fixed
+- Eliminated false aliasing fallbacks (`fb(17)` / `mask=0x20000` and `fb(19)` / `mask=0x80000`) in `IsoZMaskDrawWhole` (`op=41`) and `IsoMaskedDrawWhole` (`op=42`) on interleaved guest heaps by tracking mask and color SPR2 source ranges separately (`m_src_range` / `c_src_range`).
 - Eliminated false aliasing fallbacks (`mask=0x4000`, `fb(14)`) in `IsoFloorTileUnclipped` (`op=43`) and `IsoFloorTileClipped` (`op=44`) on interleaved guest heaps by replacing merged range bounds with two-tier per-row/per-column exact disjoint checks and tightened `this` field write ranges.
 - Deferred auto-refresh snapshots while transient modals (Create-A-Family, Select-A-Family, dialogs) are open via `gWinMgr` vtable inspection, with net no-op save-journal tail handling for cancelled family creation and clean `1.2 s` post-modal settle delay.
 - Prevented post-stall DirectSound looping music stutter/desync after snapshot saves or heavy modal loads by anchoring `GetCurrentPosition()` to the mixer read cursor and pausing the host virtual clock during snapshot writes.

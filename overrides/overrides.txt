@@ -20,3 +20,9 @@
 0x0049f7a1 = sims_override_sprite_pal16_unclipped
 0x0049fac2 = sims_override_sprite_pal16_clipped
 0x004bcef1 = sims_override_iso_zspan
+
+# Milestone 2.2: Secondary CPU push (Flipped Z-Alpha Span/RLE + Rect Alpha Blend + DirtyRect Add)
+0x004bd1e9 = sims_override_iso_zspan_alpha_rev
+0x0049911a = sims_override_rect_alpha_blend
+0x005cddcf = sims_override_dirty_rect_add
+0x004bd781 = sims_override_iso_zsprite_flipped_clipped

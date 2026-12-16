@@ -85,7 +85,11 @@ enum SimsOverrideSlotId {
     SIMS_OV_SPRITE_PAL16_UNCLIP    = 4,
     SIMS_OV_SPRITE_PAL16_CLIP      = 5,
     SIMS_OV_ISO_ZSPAN              = 6,
-    SIMS_OV_COUNT                  = 7
+    SIMS_OV_ISO_ZSPAN_ALPHA_REV    = 7,
+    SIMS_OV_RECT_ALPHA_BLEND       = 8,
+    SIMS_OV_DIRTY_RECT_ADD         = 9,
+    SIMS_OV_ISO_ZSPRITE_FLIP_CLIP  = 10,
+    SIMS_OV_COUNT                  = 11
 };
 
 /* Per-override runtime diagnostics. */

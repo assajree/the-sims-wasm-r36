@@ -92,7 +92,34 @@ SIMS_OVERRIDE_FN(sims_override_iso_zspan) {
         return;
     }
 
-    uint8_t* mem = ctx->mem_base;
+    sims_iso_zspan_exec(
+        ctx->mem_base,
+        count,
+        src_va,
+        dst_c_start,
+        dst_z_start,
+        pal_va,
+        z_off,
+        z_lut_va,
+        src_stride
+    );
+
+    SIMS_OV_HIT(SIMS_OV_ISO_ZSPAN);
+    sims_ret_cdecl_void(ctx);
+}
+
+void sims_iso_zspan_exec(
+    uint8_t* mem,
+    int32_t count,
+    uint32_t src_va,
+    uint32_t dst_c_start,
+    uint32_t dst_z_start,
+    uint32_t pal_va,
+    int32_t z_off,
+    uint32_t z_lut_va,
+    int32_t src_stride
+) {
+    uint32_t cnt_u = (uint32_t)count;
     const uint8_t* sp = mem + src_va;
     const uint8_t* pal = mem + pal_va;
     const uint8_t* z_lut = mem + z_lut_va;
@@ -178,7 +205,4 @@ SIMS_OVERRIDE_FN(sims_override_iso_zspan) {
         }
         i++;
     }
-
-    SIMS_OV_HIT(SIMS_OV_ISO_ZSPAN);
-    sims_ret_cdecl_void(ctx);
 }

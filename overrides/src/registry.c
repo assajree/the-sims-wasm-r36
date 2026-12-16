@@ -17,6 +17,10 @@ SIMS_OVERRIDE_FN(sims_override_spr2_shaded_unclipped);
 SIMS_OVERRIDE_FN(sims_override_sprite_pal16_unclipped);
 SIMS_OVERRIDE_FN(sims_override_sprite_pal16_clipped);
 SIMS_OVERRIDE_FN(sims_override_iso_zspan);
+SIMS_OVERRIDE_FN(sims_override_iso_zspan_alpha_rev);
+SIMS_OVERRIDE_FN(sims_override_rect_alpha_blend);
+SIMS_OVERRIDE_FN(sims_override_dirty_rect_add);
+SIMS_OVERRIDE_FN(sims_override_iso_zsprite_flipped_clipped);
 
 static const sims_override_entry_t g_host_overrides[SIMS_OV_COUNT] = {
     { 0x005b8dbau, "sims_override_string_hash",            sims_override_string_hash },
@@ -26,6 +30,10 @@ static const sims_override_entry_t g_host_overrides[SIMS_OV_COUNT] = {
     { 0x0049f7a1u, "sims_override_sprite_pal16_unclipped",  sims_override_sprite_pal16_unclipped },
     { 0x0049fac2u, "sims_override_sprite_pal16_clipped",    sims_override_sprite_pal16_clipped },
     { 0x004bcef1u, "sims_override_iso_zspan",               sims_override_iso_zspan },
+    { 0x004bd1e9u, "sims_override_iso_zspan_alpha_rev",     sims_override_iso_zspan_alpha_rev },
+    { 0x0049911au, "sims_override_rect_alpha_blend",        sims_override_rect_alpha_blend },
+    { 0x005cddcfu, "sims_override_dirty_rect_add",          sims_override_dirty_rect_add },
+    { 0x004bd781u, "sims_override_iso_zsprite_flipped_clipped", sims_override_iso_zsprite_flipped_clipped },
 };
 
 const sims_override_entry_t* sims_host_overrides_table(size_t* out_count) {

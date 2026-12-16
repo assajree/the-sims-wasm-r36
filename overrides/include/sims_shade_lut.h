@@ -250,4 +250,48 @@ static inline void sims_zspan_commit_chunk8(
 #endif
 }
 
+/* ============================================================================
+ * 32x32x32 RGB565 Alpha-Blend LUT (`0x006e5e5c`, 32768 B) & Shared Exec Helpers
+ * ============================================================================ */
+
+#define SIMS_ALPHA_LUT_BASE 0x006e5e5cu
+#define SIMS_ALPHA_LUT_SIZE 0x00008000u
+
+static inline uint16_t sims_alpha_blend_rgb565_a5(
+    const uint8_t* lut,
+    uint32_t src_c,
+    uint32_t dst_c,
+    uint32_t a5
+) {
+    uint32_t a_off = (a5 & 0x1fu) << 5;
+    uint32_t r = (uint32_t)lut[((a_off + ((src_c >> 11) & 0x1fu)) << 5) | ((dst_c >> 11) & 0x1fu)];
+    uint32_t g = (uint32_t)lut[((a_off + ((src_c >> 6)  & 0x1fu)) << 5) | ((dst_c >> 6)  & 0x1fu)];
+    uint32_t b = (uint32_t)lut[((a_off + ( src_c        & 0x1fu)) << 5) | ( dst_c        & 0x1fu)];
+    return (uint16_t)((((r << 5) | g) << 6) | b);
+}
+
+/* Direct internal C entrypoints for RLE drivers (`0x004bd781`) after full dry-scan validation. */
+void sims_iso_zspan_exec(
+    uint8_t* mem,
+    int32_t count,
+    uint32_t src_va,
+    uint32_t dst_c_start,
+    uint32_t dst_z_start,
+    uint32_t pal_va,
+    int32_t z_off,
+    uint32_t z_lut_va,
+    int32_t src_stride
+);
+
+void sims_iso_zspan_alpha_rev_exec(
+    uint8_t* mem,
+    int32_t count,
+    uint32_t src_va,
+    uint32_t dst_c_in,
+    uint32_t dst_z_in,
+    uint32_t pal_va,
+    int32_t z_off,
+    uint32_t z_lut_va
+);
+
 #endif /* SIMS_SHADE_LUT_H */

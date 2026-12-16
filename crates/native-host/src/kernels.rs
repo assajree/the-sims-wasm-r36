@@ -7306,12 +7306,13 @@ fn iso_z_mask_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
     let (m_init, c_init) = unsafe { (Spr2State::load(base, mask_spr), Spr2State::load(base, color_spr)) };
     let mut m_dry = m_init;
     let mut c_dry = c_init;
-    let mut src_range: ByteRange = None;
+    let mut m_src_range: ByteRange = None;
+    let mut c_src_range: ByteRange = None;
     let mut cmds = 0usize;
 
     if clip_top > 0
-        && (!unsafe { spr2_skip_dry(base, mem_len, &mut m_dry, clip_top, &mut src_range, &mut cmds) }
-            || !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, clip_top, &mut src_range, &mut cmds) })
+        && (!unsafe { spr2_skip_dry(base, mem_len, &mut m_dry, clip_top, &mut m_src_range, &mut cmds) }
+            || !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, clip_top, &mut c_src_range, &mut cmds) })
     {
         return fb(3);
     }
@@ -7319,8 +7320,10 @@ fn iso_z_mask_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
     if clip_top >= y_end {
         // Early-exit: only the optional `clip_top > 0` skips run.
         if clip_top > 0 {
-            if !range_disjoint_fixed(src_range, mask_spr, 0x18)
-                || !range_disjoint_fixed(src_range, color_spr, 0x18)
+            if !range_disjoint_fixed(m_src_range, mask_spr, 0x18)
+                || !range_disjoint_fixed(m_src_range, color_spr, 0x18)
+                || !range_disjoint_fixed(c_src_range, mask_spr, 0x18)
+                || !range_disjoint_fixed(c_src_range, color_spr, 0x18)
             {
                 return fb(4);
             }
@@ -7405,7 +7408,7 @@ fn iso_z_mask_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
                 &mut m_dry,
                 MASK_BUF,
                 1,
-                &mut src_range,
+                &mut m_src_range,
                 &mut mask_w_range,
                 &mut cmds,
             )
@@ -7413,7 +7416,7 @@ fn iso_z_mask_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
             return fb(9);
         };
         if al != 1 {
-            if !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, 1, &mut src_range, &mut cmds) } {
+            if !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, 1, &mut c_src_range, &mut cmds) } {
                 return fb(10);
             }
         } else {
@@ -7424,7 +7427,7 @@ fn iso_z_mask_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
                     &mut c_dry,
                     COLOR_BUF,
                     2,
-                    &mut src_range,
+                    &mut c_src_range,
                     &mut color_w_range,
                     &mut cmds,
                 )
@@ -7506,7 +7509,8 @@ fn iso_z_mask_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
         dst_z_range,
     ];
     let reads = [
-        src_range,
+        m_src_range,
+        c_src_range,
         z_tbl_range,
         src_z_range,
         Some((u64::from(pal_base), u64::from(pal_base) + 512)),
@@ -7702,20 +7706,23 @@ fn iso_masked_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
     let (m_init, c_init) = unsafe { (Spr2State::load(base, mask_spr), Spr2State::load(base, color_spr)) };
     let mut m_dry = m_init;
     let mut c_dry = c_init;
-    let mut src_range: ByteRange = None;
+    let mut m_src_range: ByteRange = None;
+    let mut c_src_range: ByteRange = None;
     let mut cmds = 0usize;
 
     if clip_top > 0
-        && (!unsafe { spr2_skip_dry(base, mem_len, &mut m_dry, clip_top, &mut src_range, &mut cmds) }
-            || !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, clip_top, &mut src_range, &mut cmds) })
+        && (!unsafe { spr2_skip_dry(base, mem_len, &mut m_dry, clip_top, &mut m_src_range, &mut cmds) }
+            || !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, clip_top, &mut c_src_range, &mut cmds) })
     {
         return fb(4);
     }
 
     if clip_top >= y_end {
         if clip_top > 0 {
-            if !range_disjoint_fixed(src_range, mask_spr, 0x18)
-                || !range_disjoint_fixed(src_range, color_spr, 0x18)
+            if !range_disjoint_fixed(m_src_range, mask_spr, 0x18)
+                || !range_disjoint_fixed(m_src_range, color_spr, 0x18)
+                || !range_disjoint_fixed(c_src_range, mask_spr, 0x18)
+                || !range_disjoint_fixed(c_src_range, color_spr, 0x18)
             {
                 return fb(5);
             }
@@ -7830,7 +7837,7 @@ fn iso_masked_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
                 &mut m_dry,
                 MASK_BUF,
                 1,
-                &mut src_range,
+                &mut m_src_range,
                 &mut mask_w_range,
                 &mut cmds,
             )
@@ -7838,7 +7845,7 @@ fn iso_masked_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
             return fb(10);
         };
         if al != 1 {
-            if !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, 1, &mut src_range, &mut cmds) } {
+            if !unsafe { spr2_skip_dry(base, mem_len, &mut c_dry, 1, &mut c_src_range, &mut cmds) } {
                 return fb(11);
             }
         } else {
@@ -7849,7 +7856,7 @@ fn iso_masked_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
                     &mut c_dry,
                     COLOR_BUF,
                     1,
-                    &mut src_range,
+                    &mut c_src_range,
                     &mut color_w_range,
                     &mut cmds,
                 )
@@ -7931,7 +7938,8 @@ fn iso_masked_draw_whole<H: KernelHost>(caller: &mut H) -> i32 {
         dst_z_range,
     ];
     let reads = [
-        src_range,
+        m_src_range,
+        c_src_range,
         z_tbl_range,
         Some((u64::from(palette), u64::from(palette) + 512)),
         Some((u64::from(MASK_LUT), u64::from(MASK_LUT) + 256)),
@@ -10408,5 +10416,227 @@ mod tests {
         h.regs[ESP] = esp;
         assert_eq!(iso_floor_tile_whole(&mut h, true), 0);
         assert_ne!(FLOOR_CLIP_FB_MASK.load(Ordering::Relaxed) & (1 << 17), 0, "expected fb(17)");
+    }
+
+    #[test]
+    fn test_op41_op42_interleaved_heap_and_true_aliasing() {
+        struct MockHost {
+            regs: [u32; 16],
+            mem: Vec<u8>,
+        }
+        impl KernelHost for MockHost {
+            fn k_get_reg(&mut self, idx: usize) -> u32 {
+                self.regs[idx]
+            }
+            fn k_set_reg(&mut self, idx: usize, val: u32) {
+                self.regs[idx] = val;
+            }
+            fn k_mem(&mut self) -> &[u8] {
+                &self.mem
+            }
+            fn k_mem_mut(&mut self) -> &mut [u8] {
+                &mut self.mem
+            }
+        }
+        let put_u16 = |m: &mut [u8], addr: usize, v: u16| {
+            m[addr..addr + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_u32 = |m: &mut [u8], addr: usize, v: u32| {
+            m[addr..addr + 4].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // Shared 0x700000-byte guest RAM covering static scratch buffers:
+        // MASK_BUF=0x6c6664, COLOR_BUF=0x6ede70, MASK_LUT=0x668440, ZERO_Z_ROW=0x668540.
+        let mut h = MockHost {
+            regs: [0; 16],
+            mem: vec![0u8; 0x700000],
+        };
+
+        // Interleaved heap layout:
+        //   mask_stream  @ 0x10000  (LOW)
+        //   mask_spr     @ 0x20000  (MIDDLE - between mask_stream & color_stream!)
+        //   color_spr    @ 0x20040  (MIDDLE)
+        //   dst_color    @ 0x24000  (MIDDLE - straddled by merged src_range!)
+        //   dst_z        @ 0x28000  (MIDDLE - straddled by merged src_range!)
+        //   color_stream @ 0x40000  (HIGH)
+        let esp = 0x08000u32;
+        let mask_stream = 0x10000u32;
+        let color_stream = 0x40000u32;
+        let mask_spr = 0x20000u32;
+        let color_spr = 0x20040u32;
+        let dst_c = 0x24000u32;
+        let dst_z = 0x28000u32;
+        let src_z_row = 0x30000u32;
+        let pal = 0x32000u32;
+        let clip_rect = 0x33000u32;
+        let draw_ctx = 0x34000u32;
+        let z_table_obj = 0x35000u32;
+        let row_tbl = 0x36000u32;
+
+        // SPR2 stream encoding for 2 rows of 4 pixels:
+        // Row header: cmd=4, len=8; cmd=3, count=4, 4 bytes payload; then second row; cmd=5, 0 (EOF).
+        let write_spr2_stream = |m: &mut [u8], base: u32, payload: [u8; 4]| {
+            let mut p = base as usize;
+            for _ in 0..2 {
+                m[p] = 4;
+                m[p + 1] = 8;
+                m[p + 2] = 3;
+                m[p + 3] = 4;
+                m[p + 4..p + 8].copy_from_slice(&payload);
+                p += 8;
+            }
+            m[p] = 5;
+            m[p + 1] = 0;
+        };
+
+        // --- Test op=41 (IsoZMaskDrawWhole) ---
+        let setup_op41 = |m: &mut [u8], c_stream_addr: u32| {
+            m[0x08000..0x48000].fill(0);
+            write_spr2_stream(m, mask_stream, [0x01, 0x01, 0xff, 0x01]);
+            write_spr2_stream(m, c_stream_addr, [1, 2, 3, 4]);
+            // Palette: entry i -> 0x1000 + i
+            for i in 0..256u16 {
+                put_u16(m, pal as usize + (i as usize) * 2, 0x1000 + i);
+            }
+            // Spr2State: vt (+0x00), src (+0x08), rem (+0x0c), pal_base (+0x10), eof (+0x14)
+            put_u32(m, mask_spr as usize, SPR2_VTABLE_VA);
+            put_u32(m, mask_spr as usize + 0x08, mask_stream);
+            put_u32(m, color_spr as usize, SPR2_VTABLE_VA);
+            put_u32(m, color_spr as usize + 0x08, c_stream_addr);
+            put_u32(m, color_spr as usize + 0x10, pal);
+            // dst_z initialized to 0x7fff (far) so all masked pixels pass Z-test
+            for r in 0..2usize {
+                for x in 0..4usize {
+                    put_u16(m, dst_z as usize + (r * 8 + x) * 2, 0x7fff);
+                    put_u16(m, dst_c as usize + (r * 8 + x) * 2, 0x0000);
+                }
+            }
+            for x in 0..4usize {
+                put_u16(m, src_z_row as usize + x * 2, 100);
+            }
+            // clip_rect = (0, 0, 0, 0)
+            put_u32(m, clip_rect as usize, 0);
+            put_u32(m, clip_rect as usize + 4, 0);
+            put_u32(m, clip_rect as usize + 8, 0);
+            put_u32(m, clip_rect as usize + 12, 0);
+            // draw_ctx: zoom=1 (+0x20), ctx_y_off=0 (+0x24), ctx_z_add=10 (+0x28), z_table_obj (+0x44)
+            put_u32(m, draw_ctx as usize + 0x20, 1);
+            put_u32(m, draw_ctx as usize + 0x24, 0);
+            put_u32(m, draw_ctx as usize + 0x28, 10);
+            put_u32(m, draw_ctx as usize + 0x44, z_table_obj);
+            put_u32(m, z_table_obj as usize + ((3 - 1) * 4 + 4) as usize, row_tbl);
+            for i in 0..32usize {
+                put_u16(m, row_tbl as usize + i * 2, 20);
+            }
+            // Stack args for op=41:
+            put_u32(m, esp as usize, 0xdeadbeef);
+            put_u32(m, esp as usize + 0x08, 0); // y_init
+            put_u32(m, esp as usize + 0x0c, 4); // width
+            put_u32(m, esp as usize + 0x10, 2); // height
+            put_u32(m, esp as usize + 0x14, color_spr);
+            put_u32(m, esp as usize + 0x18, mask_spr);
+            put_u32(m, esp as usize + 0x1c, dst_c);
+            put_u32(m, esp as usize + 0x20, 8); // dst_color_stride_px
+            put_u32(m, esp as usize + 0x24, dst_z);
+            put_u32(m, esp as usize + 0x28, 8); // dst_z_stride_px
+            put_u32(m, esp as usize + 0x2c, clip_rect);
+            put_u32(m, esp as usize + 0x30, src_z_row);
+            put_u32(m, esp as usize + 0x34, draw_ctx);
+            put_u32(m, esp as usize + 0x38, 5); // z_offset
+        };
+
+        // 1) Interleaved non-aliasing must SUCCEED with 0 fallbacks!
+        setup_op41(&mut h.mem, color_stream);
+        ZMASK_WHOLE_FB_MASK.store(0, Ordering::Relaxed);
+        h.regs[ESP] = esp;
+        assert_eq!(iso_z_mask_draw_whole(&mut h), 1, "op=41 interleaved heap must not fall back");
+        assert_eq!(ZMASK_WHOLE_FB_MASK.load(Ordering::Relaxed), 0);
+        // Pixel 0 (mask=1): drawn with pal[1]=0x1001, z=100+20+10+5=135
+        assert_eq!(u16::from_le_bytes([h.mem[dst_c as usize], h.mem[dst_c as usize + 1]]), 0x1001);
+        assert_eq!(u16::from_le_bytes([h.mem[dst_z as usize], h.mem[dst_z as usize + 1]]), 135);
+        // Pixel 2 (mask=0): untouched
+        assert_eq!(u16::from_le_bytes([h.mem[dst_c as usize + 4], h.mem[dst_c as usize + 5]]), 0x0000);
+
+        // 2) True aliasing (color_stream overlaps dst_c) MUST fall back to fb(17) with 0 writes!
+        setup_op41(&mut h.mem, dst_c);
+        ZMASK_WHOLE_FB_MASK.store(0, Ordering::Relaxed);
+        h.regs[ESP] = esp;
+        assert_eq!(iso_z_mask_draw_whole(&mut h), 0, "op=41 true aliasing must fall back");
+        assert_ne!(ZMASK_WHOLE_FB_MASK.load(Ordering::Relaxed) & (1 << 17), 0, "expected op=41 fb(17)");
+        // dst_z must remain untouched (0x7fff)
+        assert_eq!(u16::from_le_bytes([h.mem[dst_z as usize], h.mem[dst_z as usize + 1]]), 0x7fff);
+
+        // --- Test op=42 (IsoMaskedDrawWhole) ---
+        let setup_op42 = |m: &mut [u8], c_stream_addr: u32| {
+            m[0x08000..0x48000].fill(0);
+            // MASK_LUT @ 0x668440: map mask byte 1 -> slot 2 (uses src_z_row)
+            m[0x668440..0x668540].fill(0);
+            m[0x668440 + 1] = 2;
+            write_spr2_stream(m, mask_stream, [0x01, 0x01, 0xff, 0x01]);
+            write_spr2_stream(m, c_stream_addr, [5, 6, 7, 8]);
+            for i in 0..256u16 {
+                put_u16(m, pal as usize + (i as usize) * 2, 0x2000 + i);
+            }
+            put_u32(m, mask_spr as usize, SPR2_VTABLE_VA);
+            put_u32(m, mask_spr as usize + 0x08, mask_stream);
+            put_u32(m, color_spr as usize, SPR2_VTABLE_VA);
+            put_u32(m, color_spr as usize + 0x08, c_stream_addr);
+            for r in 0..2usize {
+                for x in 0..4usize {
+                    put_u16(m, dst_z as usize + (r * 8 + x) * 2, 0x7fff);
+                    put_u16(m, dst_c as usize + (r * 8 + x) * 2, 0x0000);
+                }
+            }
+            for x in 0..4usize {
+                put_u16(m, src_z_row as usize + x * 2, 200);
+            }
+            put_u32(m, clip_rect as usize, 0);
+            put_u32(m, clip_rect as usize + 4, 0);
+            put_u32(m, clip_rect as usize + 8, 0);
+            put_u32(m, clip_rect as usize + 12, 0);
+            put_u32(m, draw_ctx as usize + 0x20, 1);
+            put_u32(m, draw_ctx as usize + 0x24, 0);
+            put_u32(m, draw_ctx as usize + 0x28, 10);
+            put_u32(m, draw_ctx as usize + 0x44, z_table_obj);
+            put_u32(m, z_table_obj as usize + ((3 - 1) * 4 + 4) as usize, row_tbl);
+            put_u32(m, z_table_obj as usize + ((0x12 - 1) * 4) as usize, 16);
+            for i in 0..32usize {
+                put_u16(m, row_tbl as usize + i * 2, 30);
+            }
+            // Stack args for op=42:
+            put_u32(m, esp as usize, 0xdeadbeef);
+            put_u32(m, esp as usize + 0x08, 0); // y_init
+            put_u32(m, esp as usize + 0x0c, 4); // width
+            put_u32(m, esp as usize + 0x10, 2); // height
+            put_u32(m, esp as usize + 0x14, color_spr);
+            put_u32(m, esp as usize + 0x18, pal);
+            put_u32(m, esp as usize + 0x1c, mask_spr);
+            put_u32(m, esp as usize + 0x20, dst_c);
+            put_u32(m, esp as usize + 0x24, 8); // dst_color_stride_px
+            put_u32(m, esp as usize + 0x28, dst_z);
+            put_u32(m, esp as usize + 0x2c, 8); // dst_z_stride_px
+            put_u32(m, esp as usize + 0x30, clip_rect);
+            put_u32(m, esp as usize + 0x34, src_z_row);
+            put_u32(m, esp as usize + 0x38, draw_ctx);
+        };
+
+        // 3) Interleaved non-aliasing must SUCCEED with 0 fallbacks!
+        setup_op42(&mut h.mem, color_stream);
+        MASKED_WHOLE_FB_MASK.store(0, Ordering::Relaxed);
+        h.regs[ESP] = esp;
+        assert_eq!(iso_masked_draw_whole(&mut h), 1, "op=42 interleaved heap must not fall back");
+        assert_eq!(MASKED_WHOLE_FB_MASK.load(Ordering::Relaxed), 0);
+        assert_eq!(u16::from_le_bytes([h.mem[dst_c as usize], h.mem[dst_c as usize + 1]]), 0x2005);
+        assert_eq!(u16::from_le_bytes([h.mem[dst_z as usize], h.mem[dst_z as usize + 1]]), 240);
+        // Pixel 2 (mask=0xff): untouched
+        assert_eq!(u16::from_le_bytes([h.mem[dst_c as usize + 4], h.mem[dst_c as usize + 5]]), 0x0000);
+
+        // 4) True aliasing (color_stream overlaps dst_z) MUST fall back to fb(19) with 0 writes!
+        setup_op42(&mut h.mem, dst_z);
+        MASKED_WHOLE_FB_MASK.store(0, Ordering::Relaxed);
+        h.regs[ESP] = esp;
+        assert_eq!(iso_masked_draw_whole(&mut h), 0, "op=42 true aliasing must fall back");
+        assert_ne!(MASKED_WHOLE_FB_MASK.load(Ordering::Relaxed) & (1 << 19), 0, "expected op=42 fb(19)");
+        assert_eq!(u16::from_le_bytes([h.mem[dst_c as usize], h.mem[dst_c as usize + 1]]), 0x0000);
     }
 }
