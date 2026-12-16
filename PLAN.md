@@ -16,7 +16,8 @@ This is the active engineering roadmap for porting **The Sims 1: The Complete Co
 | **M3.13** (`NEON` + loop reg-promo) | Wasmtime `.cwasm` | `34–52–60` | `1–22–30–42` | `2–4–6` | `0–2–4` | `~316 MiB` |
 | **M3.14 Phase D** (`smooth pan` + `D1–D3`) | Wasmtime `.cwasm` | `52–57` | `28.6–33.2–42.3` | *(see Dense Pan)* | `2–6–8` (`6.2–9.6` log) | `303–343 MiB` |
 | **M3.15 E2.3** (`op=41..45` whole-fn lifting) | Wasmtime `.cwasm` | `52–57+` | `43.5–59.7/60` | `10–14–16` / `16–20–24` | `8–12–16` (`10.8–14.6` log) | `293–322 MiB` |
-| **Milestone 1** (`885ac4d`) | `wasm2c` `.so` + C overrides | `Pause 57–59–60` / `Buy 59–60` | `42–48–54` (`52.7–54.1` log) | `12–16–20` / `12–16–22` | `8–12–16` | **`223.9–319.9 MiB`** (`~305.3` steady) |
+| **Milestone 1** (`885ac4d`) | `wasm2c` `.so` + `1` override | `Pause 57–59–60` / `Buy 59–60` | `42–48–54` (`52.7–54.1` log) | `12–16–20` / `12–16–22` | `8–12–16` | `223.9–319.9 MiB` (`~305.3` steady) |
+| **Milestone 2** (`2A + 2B`) | `wasm2c` `.so` + `7` C/NEON overrides | `Pause 54–60` / `Buy 56–59–60` | `44–51–54` *(PiP `10`)* | `16–20` / `20–22–26` | **`14–18`** | **`219.1–271.1 MiB`** |
 
 *(M1 live R36H Kernel `4.4.189` verification: `68.33 ms` cold `dlopen` with `c_overrides=on (1/1)`, `1.66 s` Snapshot v6 restore, `8.5M+` Win32 calls, `0` traps, clean `exit 0`; headless smoke RSS `180.6–191.6 MiB`.)*
 
@@ -48,14 +49,17 @@ Eliminate Wasmtime FFI boundary overhead (`~60–65 ms/f` during Dense Pan) whil
 - [x] **0-FFI `KernelHost` (`op = 1..=45`) & Dual-Backend Scheduler (`wasm2c_backend.rs`, `kernels.rs`, `scheduler.rs`, `main.rs`, `ports/sims.sh`)**: Unified `Wasmtime`/`wasm2c` execution, `--no-c-overrides`, `SIMS_BACKEND="auto"`, cross-backend Snapshot v6 restore, `63/63` jit + `53/53` runtime-only tests, x86_64 headless Thai boot, and R36H Kernel `4.4.189` smoke deploy (`885ac4d`).
 - [x] **Live R36H Gameplay & FPS Verification**: Verified live from `playfe` on R36H (`8.5M+` calls, `0` traps, clean `exit 0`; Pause `57–59–60`, Buy `59–60`, Play `42–48–54`, Pause Pan `12–16–20`, Buy Pan `12–16–22`, Play Dense Pan `8–12–16`, RSS `223.9–319.9 MiB`); `SIMS_PROFILE="1"` hotspot capture queued directly into Milestone 2.
 
-### Milestone 2: Hot Outer-Loop C Rewrites + ARM64 NEON (`overrides/src/`) — ⏳ Next
+### Milestone 2 (2A + 2B): `op=43/44` Fix + Hot Sprite/ZSpan C & ARM64 NEON Overrides — ✅ COMPLETE (Verified Live on Physical R36H)
 
-- [x] **Post-M1 Hotspot Ranking (`build_cache/r36h_m1_wasm2c_profile.log`, `99.44s`, `1,590` frames, `87.1%` Guest CPU, `0x005b8dba`: `12,298` fast hits / `0` fallbacks)**:
-  1. **`op=43/44` (`IsoFloorTileUnclipped`/`Clipped`) `mask=0x4000` fallback (`43–50%`)**: `45,530` fallbacks re-trigger `886k` `IsoWallCols` (`2.57s`) + `912k` `IsoFloorSpan` (`1.12s`).
-  2. **`0x004b7xxx` Sprite/Cutout Cluster (`16.92%` Guest CPU)**: `0x004b7495` (`12.54%`), `0x004b7010` (`3.07%`), `0x004b73d6` (`1.31%`), plus `100%` of remaining `Spr2DecodeRow (op=32)` calls (`ret=0x004b78ba` `82.3%`, `0x004b78d3` `17.7%`).
-  3. **Secondary Hot VAs (`12.26%` Guest CPU)**: `0x005db10b` (`4.27%`), `0x0049fb09` (`3.07%`), `0x004bcfc8` (`3.01%`), `0x004bcf54` (`1.91%`).
-- [ ] **Fix `op=43/44` `mask=0x4000` + C/NEON Overrides**: Fix `0x4000` fallback in `IsoFloorTile*` and rewrite `0x004b7xxx` (`0x004b7495` / `0x004b7010`) + top secondary VAs (`0x005db10b`, `0x0049fb09`, `0x004bcf*`) + outer loops in `overrides/src/*.c` with ARM64 NEON & guarded `CALL_ORIG()` fallback — targeting **20–30+ true CPU Dense Pan FPS**.
-- [ ] **Differential & Hardware Verification**: Verify bit-exact parity (`Wasmtime` vs `wasm2c (orig)` vs `wasm2c (override)`) and live R36H FPS/visual correctness for every new override.
+- [x] **Fix `op=43/44` (`IsoFloorTile*`) `mask=0x4000` (`fb(14)`) (`kernels.rs`)**: Split `wall_tex_rows_range` / `wall_tex_px_range`, checked per-column wall vectors individually, added two-tier exact disjoint checks for interleaved Win32 heaps, and split `fb(14..=17)`. Live R36H result: **`100,234` ok (`5,527` + `94,707`), `0` fallbacks** (`IsoWallCols` `886k → 0`, `IsoFloorSpan` `912k → 0`).
+- [x] **6 New C + ARM64 NEON Overrides (`overrides/src/{sprite_shaded,sprite_cutout,sprite_pal16,iso_zspan,registry}.c`)**: Implemented `0x004b6f85`, `0x004b738d`, `0x004b7808` (collapsing `100%` of `0x4b78ba`/`0x4b78d3` `Spr2DecodeRow`), `0x0049f7a1`, `0x0049fac2`, and `0x004bcef1` (`0x6f0678..0x6f090c` scratch parity + `DF=1` guard); audited & skipped `0x005db0e6` (`EnterCriticalSection` + `[vt+0xd4]` UI virtuals).
+- [x] **Differential & Live R36H Verification (`build_cache/r36h_m2_wasm2c_profile.log`)**: All 4 verification gates passed (`225 + 19` runtime, `65` jit / `55` runtime-only with `:ro` `Sims.exe`); live R36H confirmed **`7/7` slots (`165,819` fast hits, `0` fallbacks)**, Play Dense Pan **`14–18 FPS`**, Buy Pan **`20–22–26 FPS`**, Pause Pan **`16–20 FPS`**.
+
+### Milestone 2.2: Secondary CPU Push & PiP Drop — ⏳ Optional / Next
+
+- [ ] **Post-M2 Profile Targets (`build_cache/r36h_m2_wasm2c_profile.log`, `110.48s`, `1,662` frames, `85.7%` Guest CPU)**:
+  1. **`0x004bd1e9` (`1,432 B`, 8 hot VAs = `8.88%` Guest CPU)** & **`0x005cce97` (`0x005ccf3c` = `7.53%`)**: RE & lift safe pixel/span loops to push Play Dense Pan `14–18 → 20+ FPS` and reduce PiP frame drop (`10 FPS`).
+  2. **`op=41` `fb(17)` (`488` fallbacks → `58,560` `Spr2DecodeRow`) & `op=42` `fb(19)` (`305` fallbacks → `13,786` `Spr2DecodeRow`)**: Fix false overlap rejections in `IsoZMaskDrawWhole` / `IsoMaskedDrawWhole`.
 
 ### Milestone 3 (E1): True Curved-HUD 60 FPS GPU Smooth Pan — ⏳ Planned
 

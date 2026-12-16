@@ -64,10 +64,11 @@ This document is the authoritative operational and development reference for AI 
 ├── images/
 │   └── sims-thumb.png                  <- 512x512 Cover Art for playfe
 └── sims/                               <- Port directory (auto-hidden via stem/ports rules)
-    ├── sims-r36h.aarch64               <- Native ARM64 Rust host (Wasmtime runtime-only + SDL2/GLES2/ALSA)
-    ├── sims_guest.aarch64.cwasm        <- Precompiled AOT ARM64 guest binary (mmap-loaded)
-    ├── sims_guest.json                 <- Linker & module metadata (or compact binary manifest)
-    ├── sims.cfg                        <- User config (lang, zoom, cursor speed, audio)
+    ├── sims-r36h.aarch64               <- Native ARM64 Rust host (Wasmtime + wasm2c + C overrides + SDL2/GLES2/ALSA)
+    ├── sims_guest.aarch64.so           <- Sharded wasm2c ARM64 guest library (preferred by SIMS_BACKEND="auto")
+    ├── sims_guest.aarch64.cwasm        <- Precompiled AOT ARM64 guest binary (fallback / differential ref)
+    ├── sims_guest.meta.json            <- Linker & module metadata (or sims_guest.json)
+    ├── sims.cfg                        <- User config (lang, backend, zoom, cursor speed, audio)
     ├── fonts/
     │   └── NotoLoopedThai-Regular.ttf  <- Thai TTF for Phase 2 GDI DrawTextA renderer
     ├── saves/                          <- Isolated writable overlay (UserData*, registry.json)
@@ -81,25 +82,30 @@ This document is the authoritative operational and development reference for AI 
 ```text
 /mnt/d/r36h/sims1/
 ├── AGENTS.md                           <- This file (R36H rules & conventions)
-├── KNOWLEDGE.md                        <- RE findings, upstream internals, Phase 0 measurements
-├── PLAN.md                             <- Concise active roadmap (< 10 KB, Milestone 1–4)
+├── KNOWLEDGE.md                        <- RE findings, upstream internals, M1–M2 reference
+├── PLAN.md                             <- Concise active roadmap (< 10 KB, Milestone 2–4)
 ├── plans/                              <- Archived/detailed milestone plans (plans/.gitignore: !*.md)
 │   └── archive-phase1-4.md             <- Preserved Phase 1–4 & M3.1–M3.15 logs
-├── overrides/                          <- Host-side C override layer & wasm2c runtime glue
-├── build_cache/                        <- Phase 0 prebuilt artifacts (git-excluded)
-│   ├── sims_guest.wasm                 <- 62.23 MiB validated WASM 1.0 MVP
-│   ├── sims_guest.aarch64.cwasm        <- 137 MiB AOT ARM64 ELF (wasmtime 51.0.0)
-│   └── sims_guest.json                 <- 108 MiB compiler metadata
+├── overrides/                          <- Host-side C/NEON overrides (`src/*.c`) & `wasm2c` runtime glue
+├── scripts/                            <- `build_wasm2c_so.sh` & `patch_wasm2c_overrides.py`
+├── build_cache/                        <- Prebuilt guest artifacts (git-excluded)
+│   ├── sims_guest.wasm                 <- Validated WASM 1.0 MVP
+│   ├── sims_guest.{x86_64,aarch64}.so  <- Sharded wasm2c guest shared libraries (7 override slots)
+│   ├── sims_guest.{x86_64,aarch64}.cwasm <- Wasmtime 51 AOT binaries
+│   └── sims_guest.meta.json            <- Compact runtime metadata
 ├── crates/
 │   ├── compiler/                       <- Upstream Rust x86 -> WASM compiler (WTFPL)
 │   ├── runtime/                        <- Upstream Rust Win32/DDraw/D3D3/Audio runtime (WTFPL)
 │   ├── tools/                          <- Upstream web build/check tooling
 │   └── native-host/                    <- [R36H] Standalone native Linux/ARM64 host crate
 │       ├── Cargo.toml                  <- Standalone [workspace] referencing ../runtime & ../compiler
+│       ├── build.rs                    <- Linux-gated C/NEON override compilation
 │       └── src/
-│           ├── main.rs                 <- Native host entrypoint & CLI
+│           ├── main.rs                 <- Native host entrypoint, CLI & differential tests
 │           ├── bin/compile_guest.rs    <- Guest compiler CLI (reads complete-collection.json)
-│           ├── host_memory.rs          <- Wasmtime linear memory <-> GuestMemory trait bridge
+│           ├── wasm2c_backend.rs       <- dlopen loader & 0-FFI KernelHost for wasm2c `.so`
+│           ├── kernels.rs              <- Native ARM64/NEON host kernels (op=1..=45)
+│           ├── host_memory.rs          <- Shared 4 GiB mmap <-> GuestMemory bridge
 │           ├── linker.rs               <- Port of web/runtime/linker.js + import trampolines
 │           ├── scheduler.rs            <- Cooperative/native thread scheduler (no JSPI needed)
 │           ├── files.rs                <- Lazy POSIX FileReader + isolated save overlay + 1080p filter

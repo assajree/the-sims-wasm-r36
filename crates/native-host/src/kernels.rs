@@ -8079,6 +8079,127 @@ struct FloorTileCol {
     wall_cur_end: u32,
 }
 
+#[inline(always)]
+unsafe fn floor_tex_data_disjoint(
+    tex_row_cache: &[u32; 256],
+    vi_min: i32,
+    vi_max: i32,
+    u_lo_b: u32,
+    u_span_b: u32,
+    bbox: ByteRange,
+    target_addr: u32,
+    target_len: u32,
+) -> bool {
+    if target_len == 0 || range_disjoint_fixed(bbox, target_addr, target_len) {
+        return true;
+    }
+    for vi in vi_min..=vi_max {
+        let r_addr = (*tex_row_cache.get_unchecked(vi as usize)).wrapping_add(u_lo_b);
+        if !disjoint(r_addr, u_span_b, target_addr, target_len) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+unsafe fn floor_tex_data_disjoint_range(
+    tex_row_cache: &[u32; 256],
+    vi_min: i32,
+    vi_max: i32,
+    u_lo_b: u32,
+    u_span_b: u32,
+    bbox: ByteRange,
+    target: ByteRange,
+) -> bool {
+    match target {
+        Some((lo, hi)) if hi > lo => floor_tex_data_disjoint(
+            tex_row_cache,
+            vi_min,
+            vi_max,
+            u_lo_b,
+            u_span_b,
+            bbox,
+            lo as u32,
+            (hi - lo) as u32,
+        ),
+        _ => true,
+    }
+}
+
+#[inline(always)]
+unsafe fn wall_tex_px_disjoint(
+    base: *const u8,
+    cols: &[FloorTileCol],
+    tex_rows_0: u32,
+    tex_u_max: i32,
+    tex_v_max: i32,
+    bbox: ByteRange,
+    target_addr: u32,
+    target_len: u32,
+) -> bool {
+    if target_len == 0 || range_disjoint_fixed(bbox, target_addr, target_len) {
+        return true;
+    }
+    for c in cols {
+        if c.wall_cur_start >= c.wall_cur_end {
+            continue;
+        }
+        let span_f = f64::from(c.span_h);
+        let mut cur = c.wall_cur_start;
+        while cur < c.wall_cur_end {
+            let t_f32 = read_f32_bits(base, cur + 0x10);
+            let dy_e = ((span_f * f64::from(t_f32)) as i64) as i32;
+            let mut u_idx = (c.u_val.wrapping_add(c.u_step.wrapping_mul(dy_e)) >> 8)
+                .wrapping_add(read_u32_le(base, cur + 0x14) as i32);
+            if u_idx < 0 {
+                u_idx = 0;
+            } else if u_idx >= tex_u_max {
+                u_idx = tex_u_max - 1;
+            }
+            let mut v_idx = c.v_val.wrapping_add(c.v_step.wrapping_mul(dy_e)) >> 8;
+            if v_idx < 0 {
+                v_idx = 0;
+            } else if v_idx >= tex_v_max {
+                v_idx = tex_v_max - 1;
+            }
+            let rp_addr = tex_rows_0.wrapping_add((v_idx as u32).wrapping_mul(4));
+            let row = read_u32_le(base, rp_addr);
+            let px_addr = row.wrapping_add((u_idx as u32).wrapping_shl(4));
+            if !disjoint(px_addr, 2, target_addr, target_len) {
+                return false;
+            }
+            cur += 40;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+unsafe fn wall_tex_px_disjoint_range(
+    base: *const u8,
+    cols: &[FloorTileCol],
+    tex_rows_0: u32,
+    tex_u_max: i32,
+    tex_v_max: i32,
+    bbox: ByteRange,
+    target: ByteRange,
+) -> bool {
+    match target {
+        Some((lo, hi)) if hi > lo => wall_tex_px_disjoint(
+            base,
+            cols,
+            tex_rows_0,
+            tex_u_max,
+            tex_v_max,
+            bbox,
+            lo as u32,
+            (hi - lo) as u32,
+        ),
+        _ => true,
+    }
+}
+
 /// `op = 43` (`clipped = false`, `0x49d3f7`, 1,309 B) and `op = 44` (`clipped = true`, `0x49dc44`, 1,197 B).
 /// Whole-function diamond floor/terrain tile rasterizer collapsing `IsoFloorSpan (op=12)` +
 /// `IsoWallCols (op=14)` + `IsoUvSpan (op=25)` into 1 native call with single-pass pre-validated writes.
@@ -8396,8 +8517,8 @@ fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
     // caches floor texture row pointers, and validates all wall entries + wall column writes.
     let mut dc_range: ByteRange = None;
     let mut dz_range: ByteRange = None;
-    let mut wall_entries_range: ByteRange = None;
-    let mut wall_tex_read_range: ByteRange = None;
+    let mut wall_tex_rows_range: ByteRange = None;
+    let mut wall_tex_px_range: ByteRange = None;
     let mut any_floor_pixels = false;
     let mut ui_min = i32::MAX;
     let mut ui_max = i32::MIN;
@@ -8479,7 +8600,6 @@ fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
                 if tex_u_max <= 0 || tex_v_max <= 0 {
                     return fb(7);
                 }
-                merge_range(&mut wall_entries_range, cur_start, cur_end - cur_start);
                 let span_f = f64::from(c.span_h);
                 let mut cur = cur_start;
                 while cur < cur_end {
@@ -8515,13 +8635,13 @@ fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
                     if !within(rp_addr, 4, mem_len) {
                         return fb(9);
                     }
-                    merge_range(&mut wall_tex_read_range, rp_addr, 4);
+                    merge_range(&mut wall_tex_rows_range, rp_addr, 4);
                     let row = unsafe { read_u32_le(base, rp_addr) };
                     let px_addr = row.wrapping_add((u_idx as u32).wrapping_shl(4));
                     if !within(px_addr, 2, mem_len) {
                         return fb(9);
                     }
-                    merge_range(&mut wall_tex_read_range, px_addr, 2);
+                    merge_range(&mut wall_tex_px_range, px_addr, 2);
 
                     if !use_alt {
                         let col_draw = if clipped {
@@ -8579,6 +8699,8 @@ fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
     let mut tex_row_cache = [0u32; 256];
     let mut floor_tex_rows_range: ByteRange = None;
     let mut floor_tex_data_range: ByteRange = None;
+    let mut floor_u_lo_b: u32 = 0;
+    let mut floor_u_span_b: u32 = 0;
     if any_floor_pixels {
         if ui_min < 0 || vi_min < 0 || vi_max >= 256 {
             return fb(11);
@@ -8596,6 +8718,8 @@ fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
             return fb(12);
         };
         let u_span_b = u_hi_b - u_lo_b;
+        floor_u_lo_b = u_lo_b;
+        floor_u_span_b = u_span_b;
         for vi in vi_min..=vi_max {
             let row = unsafe { read_u32_le(base, tex_rows.wrapping_add((vi as u32) * 4)) };
             let r_addr = row.wrapping_add(u_lo_b);
@@ -8608,6 +8732,14 @@ fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
     }
 
     // Verify non-aliasing between framebuffer/wall/this writes and all read-only inputs.
+    // Pass 2 only mutates `this` inside `[this + 0xe0, this + 0x360)` (when `has_walls || clipped`).
+    let this_write: Option<(u32, u32)> = if has_walls || clipped {
+        Some((this.wrapping_add(0xe0), 0x280))
+    } else {
+        None
+    };
+
+    // fb(14): Core framebuffer / struct / global aliasing.
     if !range_disjoint_fixed(dc_range, this, 0x380)
         || !range_disjoint_fixed(dz_range, this, 0x380)
         || !range_disjoint_fixed(dc_range, heights_ptr, 4)
@@ -8615,35 +8747,141 @@ fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
         || !range_disjoint_fixed(dc_range, G_COLOR_PITCH, 0x20)
         || !range_disjoint_fixed(dz_range, G_COLOR_PITCH, 0x20)
         || !ranges_disjoint(dc_range, dz_range)
-        || !ranges_disjoint(dc_range, floor_tex_rows_range)
-        || !ranges_disjoint(dz_range, floor_tex_rows_range)
-        || !ranges_disjoint(dc_range, floor_tex_data_range)
-        || !ranges_disjoint(dz_range, floor_tex_data_range)
-        || !ranges_disjoint(dc_range, wall_entries_range)
-        || !ranges_disjoint(dz_range, wall_entries_range)
-        || !ranges_disjoint(dc_range, wall_tex_read_range)
-        || !ranges_disjoint(dz_range, wall_tex_read_range)
-        || !range_disjoint_fixed(wall_entries_range, this, 0x380)
-        || !range_disjoint_fixed(wall_entries_range, G_COLOR_PITCH, 0x20)
-        || !ranges_disjoint(wall_entries_range, floor_tex_rows_range)
-        || !ranges_disjoint(wall_entries_range, floor_tex_data_range)
-        || !ranges_disjoint(wall_entries_range, wall_tex_read_range)
-        || ((has_walls || clipped)
-            && (!range_disjoint_fixed(floor_tex_rows_range, this, 0x380)
-                || !range_disjoint_fixed(floor_tex_data_range, this, 0x380)
-                || !range_disjoint_fixed(wall_tex_read_range, this, 0x380)
-                || !disjoint(this, 0x380, G_COLOR_PITCH, 0x20)))
     {
         return fb(14);
     }
 
-    // Ensure no column's Pass 2 wall-entry writes can mutate another column's wall-entry array.
+    // fb(15): Floor texture rows / data aliasing (two-tier exact per-row check on bbox overlap).
+    if !ranges_disjoint(dc_range, floor_tex_rows_range)
+        || !ranges_disjoint(dz_range, floor_tex_rows_range)
+        || unsafe {
+            !floor_tex_data_disjoint_range(
+                &tex_row_cache,
+                vi_min,
+                vi_max,
+                floor_u_lo_b,
+                floor_u_span_b,
+                floor_tex_data_range,
+                dc_range,
+            ) || !floor_tex_data_disjoint_range(
+                &tex_row_cache,
+                vi_min,
+                vi_max,
+                floor_u_lo_b,
+                floor_u_span_b,
+                floor_tex_data_range,
+                dz_range,
+            )
+        }
+        || this_write.is_some_and(|(tw_addr, tw_len)| {
+            !range_disjoint_fixed(floor_tex_rows_range, tw_addr, tw_len)
+                || unsafe {
+                    !floor_tex_data_disjoint(
+                        &tex_row_cache,
+                        vi_min,
+                        vi_max,
+                        floor_u_lo_b,
+                        floor_u_span_b,
+                        floor_tex_data_range,
+                        tw_addr,
+                        tw_len,
+                    )
+                }
+        })
+    {
+        return fb(15);
+    }
+
+    // fb(16): Wall texture row-pointer / pixel aliasing (split + two-tier exact check).
+    if !ranges_disjoint(dc_range, wall_tex_rows_range)
+        || !ranges_disjoint(dz_range, wall_tex_rows_range)
+        || unsafe {
+            !wall_tex_px_disjoint_range(
+                base,
+                &cols[..num_cols],
+                tex_rows_0,
+                tex_u_max,
+                tex_v_max,
+                wall_tex_px_range,
+                dc_range,
+            ) || !wall_tex_px_disjoint_range(
+                base,
+                &cols[..num_cols],
+                tex_rows_0,
+                tex_u_max,
+                tex_v_max,
+                wall_tex_px_range,
+                dz_range,
+            )
+        }
+        || this_write.is_some_and(|(tw_addr, tw_len)| {
+            !range_disjoint_fixed(wall_tex_rows_range, tw_addr, tw_len)
+                || unsafe {
+                    !wall_tex_px_disjoint(
+                        base,
+                        &cols[..num_cols],
+                        tex_rows_0,
+                        tex_u_max,
+                        tex_v_max,
+                        wall_tex_px_range,
+                        tw_addr,
+                        tw_len,
+                    )
+                }
+        })
+    {
+        return fb(16);
+    }
+
+    // fb(17): Active column wall entries & `this_write` vs globals / cross-column overlap.
+    if this_write.is_some_and(|(tw_addr, tw_len)| !disjoint(tw_addr, tw_len, G_COLOR_PITCH, 0x20)) {
+        return fb(17);
+    }
     if has_walls {
         for (i, ci) in cols[..num_cols].iter().enumerate() {
             if ci.wall_cur_start >= ci.wall_cur_end {
                 continue;
             }
             let len_i = ci.wall_cur_end - ci.wall_cur_start;
+            if !range_disjoint_fixed(dc_range, ci.wall_cur_start, len_i)
+                || !range_disjoint_fixed(dz_range, ci.wall_cur_start, len_i)
+                || !disjoint(ci.wall_cur_start, len_i, this, 0x380)
+                || !disjoint(ci.wall_cur_start, len_i, G_COLOR_PITCH, 0x20)
+            {
+                return fb(17);
+            }
+            if !range_disjoint_fixed(floor_tex_rows_range, ci.wall_cur_start, len_i)
+                || unsafe {
+                    !floor_tex_data_disjoint(
+                        &tex_row_cache,
+                        vi_min,
+                        vi_max,
+                        floor_u_lo_b,
+                        floor_u_span_b,
+                        floor_tex_data_range,
+                        ci.wall_cur_start,
+                        len_i,
+                    )
+                }
+            {
+                return fb(15);
+            }
+            if !range_disjoint_fixed(wall_tex_rows_range, ci.wall_cur_start, len_i)
+                || unsafe {
+                    !wall_tex_px_disjoint(
+                        base,
+                        &cols[..num_cols],
+                        tex_rows_0,
+                        tex_u_max,
+                        tex_v_max,
+                        wall_tex_px_range,
+                        ci.wall_cur_start,
+                        len_i,
+                    )
+                }
+            {
+                return fb(16);
+            }
             for (j, cj) in cols[..num_cols].iter().enumerate() {
                 if i == j {
                     continue;
@@ -8651,7 +8889,7 @@ fn iso_floor_tile_whole<H: KernelHost>(caller: &mut H, clipped: bool) -> i32 {
                 if cj.wall_begin < cj.wall_end
                     && !disjoint(ci.wall_cur_start, len_i, cj.wall_begin, cj.wall_end - cj.wall_begin)
                 {
-                    return fb(14);
+                    return fb(17);
                 }
             }
         }
@@ -9969,5 +10207,206 @@ mod tests {
             mem[0x6e5e5c..0x6e5e5c + 32768].iter().all(|&b| b == 0xab),
             "fallback must not mutate LUT"
         );
+    }
+
+    #[test]
+    fn iso_floor_tile_whole_interleaved_heap_and_aliasing_bits() {
+        struct MockHost {
+            regs: [u32; 16],
+            mem: Vec<u8>,
+        }
+        impl KernelHost for MockHost {
+            fn k_get_reg(&mut self, idx: usize) -> u32 {
+                self.regs[idx]
+            }
+            fn k_set_reg(&mut self, idx: usize, val: u32) {
+                self.regs[idx] = val;
+            }
+            fn k_mem(&mut self) -> &[u8] {
+                &self.mem
+            }
+            fn k_mem_mut(&mut self) -> &mut [u8] {
+                &mut self.mem
+            }
+        }
+
+        // Interleaved heap layout:
+        // - Floor texture rows split across 0x10000 and 0x50000 (straddling `this`, FB, and wall_entries!)
+        // - Wall texture row pointer array at 0x14000, wall texture pixel rows at 0x60000 (far across FB!)
+        // - Column 0 wall entries at 0x18000, Column 7 wall entries at 0x48000 (straddling FB at 0x20000!)
+        // - `this` at 0x20000? Wait: put `this` at 0x1c000, color FB at 0x24000, z FB at 0x34000.
+        let mut h = MockHost {
+            regs: [0u32; 16],
+            mem: vec![0u8; 0x700000],
+        };
+        let this_va = 0x1c000u32;
+        let heights_va = 0x1b000u32;
+        let tex_rows_0 = 0x14000u32;
+        let color_fb = 0x24000u32;
+        let z_fb = 0x34000u32;
+        let esp = 0x8000u32;
+
+        let setup_interleaved = |mem: &mut [u8]| {
+            mem.fill(0);
+            let pitch = 320u32;
+            put_u32(mem, 0x6f0bbc, pitch);
+            put_u16(mem, 0x6f0bc0, 0);
+            put_u16(mem, 0x6f0bc2, 0);
+            put_u16(mem, 0x6f0bc4, 160);
+            put_u16(mem, 0x6f0bc6, 160);
+            put_u32(mem, 0x6f0bcc, color_fb);
+            put_u32(mem, 0x6f0bd0, z_fb);
+            put_u32(mem, 0x6f0bd4, pitch);
+
+            mem[heights_va as usize..heights_va as usize + 4].copy_from_slice(&[2, 4, 3, 1]);
+            mem[(this_va + 0x0c) as usize..(this_va + 0x10) as usize]
+                .copy_from_slice(&[1, 14, 11, 4]);
+            mem[(this_va + 0x360) as usize..(this_va + 0x364) as usize]
+                .copy_from_slice(&[1, 7, 15, 9]);
+            put_u32(mem, (this_va + 0x18) as usize, 0x0456_0123);
+            put_u32(mem, (this_va + 0x1c) as usize, 0x0abc_0789);
+            put_u32(mem, (this_va + 0x4c) as usize, 16);
+            put_u32(mem, (this_va + 0x70) as usize, tex_rows_0);
+            put_u32(mem, (this_va + 0x78) as usize, tex_rows_0);
+            put_u32(mem, (this_va + 0x7c) as usize, 16);
+            put_u32(mem, (this_va + 0x370) as usize, 10);
+            put_u32(mem, (this_va + 0x374) as usize, 5);
+            mem[(this_va + 0x378) as usize] = 0;
+            put_u32(mem, (this_va + 0x37c) as usize, 0);
+
+            // Split floor/wall texture rows on opposite sides of FB and `this`!
+            for r in 0..20usize {
+                let row_addr = if r < 8 {
+                    0x10000u32 + (r as u32) * 512
+                } else {
+                    0x50000u32 + ((r - 8) as u32) * 512
+                };
+                put_u32(mem, tex_rows_0 as usize + r * 4, row_addr);
+                for b in 0..512usize {
+                    mem[row_addr as usize + b] = ((r * 13 + b * 5 + 1) & 0xff) as u8;
+                }
+            }
+            // Wall texture pixels in a far-away heap block at 0x60000 (row[0..16] pointed to 0x60000+ for wall? Wait:
+            // reuse tex_rows_0: even rows at 0x10000 and 0x50000 already straddle color_fb/z_fb/this!)
+            // Also split column wall_entries across 0x18000 (cols 0..4) and 0x48000 (cols 4..8).
+            for col_idx in 0..32u32 {
+                let lp = this_va + 0xe0 + col_idx * 20;
+                let base_e = if col_idx < 4 {
+                    0x18000 + col_idx * 120
+                } else {
+                    0x48000 + col_idx * 120
+                };
+                put_u32(mem, lp as usize, base_e);
+                put_u32(mem, (lp + 4) as usize, base_e + 120);
+                for ei in 0..3u32 {
+                    let ep = (base_e + ei * 40) as usize;
+                    put_u32(mem, ep + 0x04, [2, 7, 12][ei as usize]);
+                    put_u32(mem, ep + 0x08, 3);
+                    put_u32(mem, ep + 0x0c, 0);
+                    put_u32(mem, ep + 0x10, 0.5f32.to_bits());
+                    put_u32(mem, ep + 0x14, 0);
+                }
+            }
+
+            put_u32(mem, esp as usize, 0xdead_beef);
+            put_u32(mem, (esp + 4) as usize, 40);
+            put_u32(mem, (esp + 8) as usize, 80);
+            put_u32(mem, (esp + 12) as usize, heights_va);
+            put_u32(mem, (esp + 16) as usize, 1);
+        };
+
+        setup_interleaved(&mut h.mem);
+        h.regs[ECX] = this_va;
+        h.regs[ESP] = esp;
+        let ok_before = FLOOR_CLIP_OK.load(Ordering::Relaxed);
+        let fb_before = FLOOR_CLIP_FB.load(Ordering::Relaxed);
+        assert_eq!(
+            iso_floor_tile_whole(&mut h, true),
+            1,
+            "interleaved heap rows & split column vectors must NOT falsely trigger aliasing fallback"
+        );
+        assert_eq!(FLOOR_CLIP_OK.load(Ordering::Relaxed), ok_before + 1);
+        assert_eq!(FLOOR_CLIP_FB.load(Ordering::Relaxed), fb_before);
+
+        // Verify `this` read-only head `[this, this + 0xe0)` is allowed to sit near/straddle
+        // texture rows when `[this + 0xe0, this + 0x360)` stays disjoint.
+        setup_interleaved(&mut h.mem);
+        h.mem[(this_va + 0x0c) as usize..(this_va + 0x10) as usize].copy_from_slice(&[1, 4, 3, 2]);
+        put_u32(&mut h.mem, tex_rows_0 as usize + 4, this_va + 0x20);
+        h.regs[ECX] = this_va;
+        h.regs[ESP] = esp;
+        assert_eq!(
+            iso_floor_tile_whole(&mut h, true),
+            1,
+            "read-only [this+0x20..+0x70) must not false-conflict with this_write [this+0xe0..+0x360)"
+        );
+
+        // Verify true aliasing bits fb(14..=17) individually:
+        // fb(14): dc_range overlaps dz_range
+        setup_interleaved(&mut h.mem);
+        put_u32(&mut h.mem, 0x6f0bd0, color_fb);
+        FLOOR_CLIP_FB_MASK.store(0, Ordering::Relaxed);
+        h.regs[ECX] = this_va;
+        h.regs[ESP] = esp;
+        assert_eq!(iso_floor_tile_whole(&mut h, true), 0);
+        assert_ne!(FLOOR_CLIP_FB_MASK.load(Ordering::Relaxed) & (1 << 14), 0, "expected fb(14)");
+
+        // fb(15): floor_tex_data overlaps this_write [this+0xe0..+0x360)
+        setup_interleaved(&mut h.mem);
+        put_u32(&mut h.mem, tex_rows_0 as usize + 4 * 4, this_va + 0xe0);
+        FLOOR_CLIP_FB_MASK.store(0, Ordering::Relaxed);
+        h.regs[ECX] = this_va;
+        h.regs[ESP] = esp;
+        assert_eq!(iso_floor_tile_whole(&mut h, true), 0);
+        assert_ne!(FLOOR_CLIP_FB_MASK.load(Ordering::Relaxed) & (1 << 15), 0, "expected fb(15)");
+
+        // fb(16): wall_tex_rows_range and wall_tex_px overlap drawn dc_range
+        setup_interleaved(&mut h.mem);
+        let fb_hit = color_fb + 72 * 320 + 80;
+        h.mem[(this_va + 0x360) as usize..(this_va + 0x364) as usize].copy_from_slice(&[0, 0, 0, 0]);
+        // Floor uses alt=true (`tex_rows_1` = `tex_rows_0`), while wall uses `tex_rows_0` (`fb_hit`).
+        put_u32(&mut h.mem, (this_va + 0x37c) as usize, 1);
+        put_u32(&mut h.mem, (this_va + 0x78) as usize, tex_rows_0);
+        put_u32(&mut h.mem, (this_va + 0x70) as usize, fb_hit);
+        put_u32(&mut h.mem, fb_hit as usize, 0x50000);
+        FLOOR_CLIP_FB_MASK.store(0, Ordering::Relaxed);
+        h.regs[ECX] = this_va;
+        h.regs[ESP] = esp;
+        assert_eq!(iso_floor_tile_whole(&mut h, true), 0);
+        assert_ne!(FLOOR_CLIP_FB_MASK.load(Ordering::Relaxed) & (1 << 16), 0, "expected fb(16) on wall_tex_rows");
+
+        // Also verify `wall_tex_px` (when `wall_tex_rows_range` is disjoint!) triggers fb(16).
+        setup_interleaved(&mut h.mem);
+        let wall_rows_alt = 0x15000u32;
+        h.mem[(this_va + 0x360) as usize..(this_va + 0x364) as usize].copy_from_slice(&[0, 0, 0, 0]);
+        put_u32(&mut h.mem, (this_va + 0x37c) as usize, 1);
+        put_u32(&mut h.mem, (this_va + 0x78) as usize, tex_rows_0);
+        put_u32(&mut h.mem, (this_va + 0x70) as usize, wall_rows_alt);
+        put_u32(&mut h.mem, wall_rows_alt as usize, fb_hit);
+        FLOOR_CLIP_FB_MASK.store(0, Ordering::Relaxed);
+        h.regs[ECX] = this_va;
+        h.regs[ESP] = esp;
+        assert_eq!(iso_floor_tile_whole(&mut h, true), 0);
+        assert_ne!(FLOOR_CLIP_FB_MASK.load(Ordering::Relaxed) & (1 << 16), 0, "expected fb(16) on wall_tex_px");
+
+        // fb(17): active wall entry overlaps `this`
+        setup_interleaved(&mut h.mem);
+        let bad_lp = this_va + 0xe0;
+        let bad_entries = this_va + 0x360;
+        put_u32(&mut h.mem, bad_lp as usize, bad_entries);
+        put_u32(&mut h.mem, (bad_lp + 4) as usize, bad_entries + 120);
+        for ei in 0..3u32 {
+            let ep = (bad_entries + ei * 40) as usize;
+            put_u32(&mut h.mem, ep + 0x04, [2, 7, 12][ei as usize]);
+            put_u32(&mut h.mem, ep + 0x08, 3);
+            put_u32(&mut h.mem, ep + 0x0c, 0);
+            put_u32(&mut h.mem, ep + 0x10, 0.5f32.to_bits());
+            put_u32(&mut h.mem, ep + 0x14, 0);
+        }
+        FLOOR_CLIP_FB_MASK.store(0, Ordering::Relaxed);
+        h.regs[ECX] = this_va;
+        h.regs[ESP] = esp;
+        assert_eq!(iso_floor_tile_whole(&mut h, true), 0);
+        assert_ne!(FLOOR_CLIP_FB_MASK.load(Ordering::Relaxed) & (1 << 17), 0, "expected fb(17)");
     }
 }

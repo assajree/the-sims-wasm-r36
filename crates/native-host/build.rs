@@ -1,7 +1,9 @@
 fn main() {
     println!("cargo:rerun-if-changed=../../overrides/include/sims_types.h");
     println!("cargo:rerun-if-changed=../../overrides/include/sims_guest_api.h");
+    println!("cargo:rerun-if-changed=../../overrides/include/sims_shade_lut.h");
     println!("cargo:rerun-if-changed=../../overrides/overrides.txt");
+    println!("cargo:rerun-if-changed=../../overrides/src");
 
     // Gate C override compilation strictly to Linux targets so Windows MSVC
     // `compile_guest` (`sims-builder`) CI builds stay unaffected.
@@ -38,6 +40,10 @@ fn main() {
     build.flag_if_supported("-std=c11");
     build.flag_if_supported("-Wall");
     build.flag_if_supported("-Wextra");
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if target_arch == "aarch64" {
+        build.flag_if_supported("-mcpu=cortex-a35");
+    }
     for p in &c_files {
         build.file(p);
     }

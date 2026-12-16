@@ -76,11 +76,37 @@ typedef struct sims_sample_override_stats {
     uint64_t orig_fallbacks;
 } sims_sample_override_stats_t;
 
+/* Slot indices into centralized override counters (`overrides/src/registry.c`). */
+enum SimsOverrideSlotId {
+    SIMS_OV_STRING_HASH            = 0,
+    SIMS_OV_SPRITE_SHADED_UNCLIP   = 1,
+    SIMS_OV_SPRITE_SHADED_CLIP     = 2,
+    SIMS_OV_SPR2_SHADED_UNCLIP     = 3,
+    SIMS_OV_SPRITE_PAL16_UNCLIP    = 4,
+    SIMS_OV_SPRITE_PAL16_CLIP      = 5,
+    SIMS_OV_ISO_ZSPAN              = 6,
+    SIMS_OV_COUNT                  = 7
+};
+
+/* Per-override runtime diagnostics. */
+typedef struct sims_override_stat_entry {
+    uint32_t    va;
+    const char* name;
+    uint64_t    fast_hits;
+    uint64_t    orig_fallbacks;
+} sims_override_stat_entry_t;
+
 /* Exported by host-side `overrides/src/` (linked into `sims-r36h`). */
 const sims_override_entry_t* sims_host_overrides_table(size_t* out_count);
 void sims_sample_override_set_force_orig(int force_orig);
 void sims_sample_override_get_stats(sims_sample_override_stats_t* out);
 void sims_sample_override_reset_stats(void);
+
+size_t sims_overrides_count(void);
+int    sims_overrides_get_stat(size_t idx, sims_override_stat_entry_t* out);
+void   sims_overrides_reset_stats(void);
+void   sims_overrides_set_force_orig(int force_orig);
+void   sims_overrides_set_force_orig_va(uint32_t va, int force_orig);
 
 #ifdef __cplusplus
 }

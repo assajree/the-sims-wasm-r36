@@ -86,6 +86,13 @@ static inline void sims_ret_cdecl(sims_guest_ctx_t* ctx, uint32_t eax_val) {
     REG_ESP(ctx) = esp + 4u;
 }
 
+/* Void x86 cdecl return epilogue: pop return address into ACTUAL_RETURN without altering EAX. */
+static inline void sims_ret_cdecl_void(sims_guest_ctx_t* ctx) {
+    uint32_t esp = REG_ESP(ctx);
+    REG_ACTUAL_RETURN(ctx) = MEM_U32(ctx, esp);
+    REG_ESP(ctx) = esp + 4u;
+}
+
 /* Standard x86 stdcall/thiscall return epilogue: pop return address + `pop_bytes` stack args. */
 static inline void sims_ret_stdcall(sims_guest_ctx_t* ctx, uint32_t eax_val, uint32_t pop_bytes) {
     uint32_t esp = REG_ESP(ctx);

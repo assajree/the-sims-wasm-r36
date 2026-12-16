@@ -882,11 +882,18 @@ fn main() -> Result<()> {
             lod.invalidates
         );
         if is_wasm2c_backend {
-            let ov = crate::wasm2c_backend::sample_override_stats();
+            let stats = crate::wasm2c_backend::overrides_stats();
+            let total_fast: u64 = stats.iter().map(|s| s.2).sum();
+            let total_fb: u64 = stats.iter().map(|s| s.3).sum();
             println!(
-                "  C Overrides (0x005b8dba StringHash): fast_hits={}, orig_fallbacks={}",
-                ov.fast_hits, ov.orig_fallbacks
+                "  C Overrides ({} slots, total fast_hits={}, orig_fallbacks={}):",
+                stats.len(),
+                total_fast,
+                total_fb
             );
+            for (va, name, fast, fb) in stats {
+                println!("    0x{va:08x} {name}: fast_hits={fast}, orig_fallbacks={fb}");
+            }
         }
     }
     let guest_res = guest_thread
@@ -5322,6 +5329,55 @@ mod promote_native_exec_tests {
             let o_c = run_case(true, 0x49d3f7, this_va, &args, None, &setup_alias_walls);
             assert_eq!(o_c.work_mem, p_c.work_mem, "op=43 inter-column wall_entries alias fallback mismatch");
             assert_eq!(e2_fb_count(43), fb43_before + 3, "op=43 expected (c) inter-column wall_entries alias fallback");
+
+            // (d) Interleaved heap layout on real Sims.exe: split floor texture rows, wall texture
+            //     pointer array vs pixel buffers, and column wall-entry vectors across opposite sides
+            //     of `color_fb`/`z_fb`/`this` so old merged bounding boxes would falsely trigger `fb(14)`.
+            let ok43_inter_before = d1_ok_count(43);
+            let fb43_inter_before = e2_fb_count(43);
+            let setup_interleaved_heap = |mem: &mut [u8]| {
+                setup_floor_tile(mem, this_va, heights_va, [2, 4, 3, 1], true, false, 0, (0, 0, 160, 160));
+                let tex_rows_0 = WORK_BASE + 0x1000;
+                // Place rows 0..8 before FB (0x2000..) and rows 8..20 after FB (0x32000..).
+                for r in 8..20u32 {
+                    let new_row = WORK_BASE + 0x32000 + (r - 8) * 512;
+                    put32(mem, tex_rows_0 + r * 4, new_row);
+                    for b in 0..512u32 {
+                        mem[(new_row + b) as usize] = ((r * 19 + b * 7 + 3) & 0xff) as u8;
+                    }
+                }
+                // Place col 16..32 wall entries after FB (0x36000..), straddling color_fb/z_fb!
+                for col_idx in 16..32u32 {
+                    let lp = this_va + 0xe0 + col_idx * 20;
+                    let base_e = WORK_BASE + 0x36000 + (col_idx - 16) * 120;
+                    put32(mem, lp, base_e);
+                    put32(mem, lp + 4, base_e + 120);
+                    put32(mem, lp + 0x0c, base_e);
+                    put32(mem, lp + 0x10, base_e);
+                    for (ei, &(key, h_wall, dx, t_frac, u_add)) in [
+                        (2i32, 3i32, 0i32, 0.25f32, 0i32),
+                        (7i32, 1i32, 1i32, 0.50f32, 1i32),
+                        (12i32, 4i32, 2i32, 0.75f32, -1i32),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let ep = base_e + (ei as u32) * 40;
+                        put32(mem, ep + 0x04, key as u32);
+                        put32(mem, ep + 0x08, h_wall as u32);
+                        put32(mem, ep + 0x0c, dx as u32);
+                        put32(mem, ep + 0x10, t_frac.to_bits());
+                        put32(mem, ep + 0x14, u_add as u32);
+                    }
+                }
+            };
+            let p_d = run_case(false, 0x49d3f7, this_va, &args, Some((WORK_BASE + 0x36000, 0x2000)), &setup_interleaved_heap);
+            let o_d = run_case(true, 0x49d3f7, this_va, &args, Some((WORK_BASE + 0x36000, 0x2000)), &setup_interleaved_heap);
+            assert_eq!(o_d.work_mem, p_d.work_mem, "op=43 interleaved-heap work_mem mismatch");
+            assert_eq!(o_d.extra_mem, p_d.extra_mem, "op=43 interleaved-heap extra_mem mismatch");
+            assert_eq!(o_d.inner_ffi_calls, 0, "op=43 interleaved-heap must make 0 inner FFI calls");
+            assert_eq!(d1_ok_count(43), ok43_inter_before + 1, "op=43 interleaved-heap must hit native path");
+            assert_eq!(e2_fb_count(43), fb43_inter_before, "op=43 interleaved-heap must NOT fallback");
         }
 
         let ok44_before = d1_ok_count(44);
@@ -6025,6 +6081,885 @@ mod wasm2c_differential_tests {
         assert_eq!(via_call_guest.1, stack_va + 4);
         assert_eq!(via_call_guest.2, fake_ret);
 
+        unsafe { lib.destroy_thread(handle) };
+    }
+
+    #[test]
+    fn wasmtime_vs_wasm2c_m2_sprite_and_zspan_overrides_differential() {
+        use crate::wasm2c_backend::{
+            overrides_reset_stats, overrides_set_force_orig, overrides_stats,
+        };
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let cache = build_cache_dir();
+        let so_path = cache.join("sims_guest.x86_64.so");
+        let cwasm_path = cache.join("sims_guest.x86_64.cwasm");
+        let meta_path = cache.join("sims_guest.meta.json");
+        assert!(
+            so_path.is_file() && cwasm_path.is_file() && meta_path.is_file(),
+            "Required artifacts missing in {}",
+            cache.display()
+        );
+
+        let meta = RuntimeMetadata::load(&meta_path).expect("load sims_guest.meta.json");
+        let empty_imports = PreparedImports {
+            bindings: Vec::new(),
+            aliases: Vec::new(),
+            trap_slot: meta.tramp_base,
+        };
+
+        // 1. Setup Wasmtime reference instance.
+        let wt_mem = SharedGuestMemory::new((4usize << 30) + (64usize << 20)).unwrap();
+        populate_func_table(&wt_mem, &meta);
+        let mut cfg = Config::new();
+        cfg.with_host_memory(Arc::new(SharedMemoryCreator::new(Arc::clone(&wt_mem))));
+        let engine = Engine::new(&cfg).unwrap();
+        let module = unsafe { Module::deserialize_file(&engine, &cwasm_path) }
+            .expect("deserialize sims_guest.x86_64.cwasm");
+
+        let mut store = Store::new(&engine, ());
+        let memory =
+            Memory::new(&mut store, MemoryType::new(INITIAL_PAGES, Some(MAX_PAGES)).unwrap())
+                .unwrap();
+        wt_mem.sync_store_memory(store.as_context_mut(), &memory).unwrap();
+        let table_len = meta.tramp_base + TRAMPOLINE_CAPACITY;
+        let table = Table::new(
+            &mut store,
+            TableType::new(RefType::FUNCREF, table_len, None).unwrap(),
+            Ref::Func(None),
+        )
+        .unwrap();
+
+        let mut init_vals = [0i32; 16];
+        init_vals[4] = 0x00ef_f000u32 as i32;
+        init_vals[9] = 7;
+        let mut regs_vec = Vec::with_capacity(16);
+        for (i, &_name) in REGISTER_NAMES.iter().enumerate() {
+            let g = Global::new(
+                &mut store,
+                GlobalType::new(ValType::I32, Mutability::Var),
+                Val::I32(init_vals[i]),
+            )
+            .unwrap();
+            regs_vec.push(g);
+        }
+        let regs_imp: [Global; 16] = regs_vec.try_into().unwrap();
+        let mut linker = Linker::new(&engine);
+        linker.define(&store, "env", "memory", memory).unwrap();
+        linker.define(&store, "env", "table", table).unwrap();
+        for (i, &name) in REGISTER_NAMES.iter().enumerate() {
+            linker.define(&store, "env", name, regs_imp[i]).unwrap();
+        }
+        let disp = Func::wrap(&mut store, |_slot: i32| -> wasmtime::Result<()> {
+            Err(wasmtime::Error::msg("unexpected dispatch"))
+        });
+        let bt = Func::wrap(&mut store, |_va: i32| -> wasmtime::Result<()> { Ok(()) });
+        let nk = Func::wrap(&mut store, |_op: i32, _a0: i32, _a1: i32, _a2: i32| -> i32 { 0 });
+        linker.define(&store, "env", "dispatch", disp).unwrap();
+        linker.define(&store, "env", "blockTrace", bt).unwrap();
+        linker.define(&store, "env", "nativeKernel", nk).unwrap();
+        let inst = linker.instantiate(&mut store, &module).unwrap();
+        let wt_regs =
+            resolve_register_globals(store.as_context_mut(), &inst, regs_imp, init_vals).unwrap();
+        attach_imports(store.as_context_mut(), &table, &empty_imports).unwrap();
+        let wt_run_at = inst.get_typed_func::<i32, ()>(&mut store, "runAt").unwrap();
+
+        // 2. Setup wasm2c instance.
+        let w2c_mem = SharedGuestMemory::new((4usize << 30) + (64usize << 20)).unwrap();
+        populate_func_table(&w2c_mem, &meta);
+        let lib = Wasm2cGuestLib::load(&so_path, &w2c_mem, true).expect("load sims_guest.x86_64.so");
+        let slot_vas = lib.override_slot_vas();
+        for &va in &[
+            0x005b_8dba,
+            0x004b_6f85,
+            0x004b_738d,
+            0x004b_7808,
+            0x0049_f7a1,
+            0x0049_fac2,
+            0x004b_cef1,
+        ] {
+            assert!(
+                slot_vas.contains(&va),
+                "hook slot 0x{va:08x} missing in sims_guest.x86_64.so"
+            );
+        }
+        assert_eq!(lib.registered_overrides, 7, "all 7 C overrides must register");
+
+        let mut ud: (*mut SimsGuestCtx, usize) = (std::ptr::null_mut(), w2c_mem.committed_bytes());
+        let cbs = SimsHostCallbacks {
+            dispatch: dummy_dispatch,
+            block_trace: dummy_block_trace,
+            native_kernel: dummy_native_kernel,
+            grow_memory: dummy_grow_mem,
+        };
+        let (handle, ctx) = unsafe {
+            lib.create_thread(
+                &w2c_mem,
+                &meta,
+                &empty_imports,
+                &init_vals,
+                1,
+                (&mut ud as *mut _) as *mut c_void,
+                &cbs,
+            )
+            .expect("create wasm2c thread")
+        };
+        ud.0 = ctx;
+        let _ = ud.0;
+
+        const WORK_BASE: u32 = 0x00d0_0000;
+        const WORK_LEN: usize = 0x0008_0000; // 512 KiB arena
+        const STACK_VA: u32 = 0x00ef_c000;
+        const FAKE_RET: u32 = 0x0040_5555;
+
+        let put_u8 = |mem: &SharedGuestMemory, a: u32, v: u8| mem.write_bytes(a, &[v]).unwrap();
+        let put_u16 =
+            |mem: &SharedGuestMemory, a: u32, v: u16| mem.write_bytes(a, &v.to_le_bytes()).unwrap();
+        let put_u32 = |mem: &SharedGuestMemory, a: u32, v: u32| mem.write_u32(a, v).unwrap();
+        let put_u64 =
+            |mem: &SharedGuestMemory, a: u32, v: u64| mem.write_bytes(a, &v.to_le_bytes()).unwrap();
+
+        let seed_shared_tables = |mem: &SharedGuestMemory| {
+            // Zero work arena
+            let zeros = vec![0u8; WORK_LEN];
+            mem.write_bytes(WORK_BASE, &zeros).unwrap();
+            // Clear scratch buffers used by 0x004b7808 and 0x004bcef1
+            let z200 = vec![0u8; 0x300];
+            mem.write_bytes(0x006c_74cc, &z200).unwrap();
+            mem.write_bytes(0x006f_0300, &z200).unwrap();
+            mem.write_bytes(0x006f_0678, &z200).unwrap();
+
+            // .rdata float/double constants for 0x004b7808
+            put_u64(mem, 0x0066_83b0, 255.0f64.to_bits());
+            put_u64(mem, 0x0066_7270, 0.5f64.to_bits());
+            put_u32(mem, 0x0066_6748, 1.0f32.to_bits());
+
+            // Vtables for 0x004b7808 (SPR2 0x668958 + Raw 0x668970)
+            put_u32(mem, 0x0066_8958 + 0x08, 0x004b_a5c5);
+            put_u32(mem, 0x0066_8958 + 0x0c, 0x004b_a71b);
+            put_u32(mem, 0x0066_8970 + 0x08, 0x0049_badc);
+            put_u32(mem, 0x0066_8970 + 0x0c, 0x0049_baf0);
+
+            // Shade LUT (`0x6c66ec` + `0x6edef8..0x6ef198`)
+            put_u8(mem, 0x006c_66ec, 2);
+            let mut lut = vec![0u8; 0x12a0];
+            for s in 0..32usize {
+                for b in 0..32usize {
+                    lut[(s << 5) + b] = ((b * (s + 1)) >> 5) as u8;
+                }
+                for g in 0..64usize {
+                    lut[0x0400 + (s << 6) + g] = ((g * (s + 1)) >> 5) as u8;
+                }
+                for r in 0..32usize {
+                    lut[0x0c00 + (s << 5) + r] = ((r * (s + 1)) >> 5) as u8;
+                }
+            }
+            for b in 0..32usize {
+                lut[0x1000 + b] = b as u8;
+            }
+            for g in 0..64usize {
+                let gv = ((g as u16) << 5).to_le_bytes();
+                lut[0x1020 + g * 2] = gv[0];
+                lut[0x1020 + g * 2 + 1] = gv[1];
+            }
+            for r in 0..32usize {
+                let rv = ((r as u16) << 11).to_le_bytes();
+                lut[0x10a0 + r * 2] = rv[0];
+                lut[0x10a0 + r * 2 + 1] = rv[1];
+            }
+            mem.write_bytes(0x006e_def8, &lut).unwrap();
+        };
+
+        let setup_shaded_sprite = |mem: &SharedGuestMemory, shade_bias: i32, g_shift: u8| -> (u32, Vec<u32>) {
+            seed_shared_tables(mem);
+            put_u8(mem, 0x006c_66ec, g_shift);
+            let c_desc = WORK_BASE + 0x100;
+            let z_desc = WORK_BASE + 0x110;
+            let a_desc = WORK_BASE + 0x120;
+            let clip_va = WORK_BASE + 0x130;
+            let pal_va = WORK_BASE + 0x200;
+            let row_z_va = WORK_BASE + 0x700;
+            let spr_va = WORK_BASE + 0x1000;
+            let c_buf = WORK_BASE + 0x4000;
+            let z_buf = WORK_BASE + 0x8000;
+            let a_buf = WORK_BASE + 0xc000;
+
+            let pitch_px = 32u32;
+            put_u32(mem, c_desc, c_buf);
+            put_u32(mem, c_desc + 4, pitch_px);
+            put_u32(mem, z_desc, z_buf);
+            put_u32(mem, z_desc + 4, pitch_px);
+            put_u32(mem, a_desc, a_buf);
+            put_u32(mem, a_desc + 4, pitch_px);
+
+            put_u32(mem, clip_va, 2); // left
+            put_u32(mem, clip_va + 4, 1); // top
+            put_u32(mem, clip_va + 8, 3); // right
+            put_u32(mem, clip_va + 12, 1); // bottom
+
+            for i in 0..256u32 {
+                let rgb = ((i * 37) & 0xff)
+                    | (((i * 73) & 0xff) << 8)
+                    | (((i * 113) & 0xff) << 16);
+                put_u32(mem, pal_va + i * 4, rgb);
+            }
+            for r in 0..8u32 {
+                put_u32(mem, row_z_va + r * 4, 100 + r * 20);
+            }
+            let mut buf16 = vec![0u8; 32 * 8 * 2];
+            for i in 0..(32 * 8) {
+                let zv = (if i % 3 == 0 { 110u16 } else { 300u16 }).to_le_bytes();
+                buf16[i * 2] = zv[0];
+                buf16[i * 2 + 1] = zv[1];
+            }
+            mem.write_bytes(z_buf, &buf16).unwrap();
+            let mut abuf = vec![0u8; 32 * 8];
+            for (i, b) in abuf.iter_mut().enumerate() {
+                *b = ((i * 29 + 17) & 0xff) as u8;
+            }
+            mem.write_bytes(a_buf, &abuf).unwrap();
+
+            // Build RLE sprite (width=24, height=5)
+            put_u16(mem, spr_va, 24);
+            put_u16(mem, spr_va + 2, 5);
+            let mut p = spr_va + 0x10;
+            // Row 0 (clipped by top=1 in clipped mode): total len = 6 bytes (hdr + 4)
+            put_u16(mem, p, 0x0000 | 6);
+            p += 2;
+            put_u16(mem, p, 0xc000 | 2);
+            p += 2;
+            put_u8(mem, p, 5);
+            put_u8(mem, p + 1, 6);
+            p += 2;
+            // Row 1: skip 1 px, then 19-px run (exercises 16-px NEON clamp + 3-px tail + pad!)
+            put_u16(mem, p, 0x0000 | 26);
+            p += 2;
+            put_u16(mem, p, 0x6000 | 1);
+            p += 2;
+            put_u16(mem, p, 0xc000 | 19);
+            p += 2;
+            for j in 0..19u8 {
+                put_u8(mem, p + u32::from(j), j.wrapping_mul(11));
+            }
+            p += 20; // 19 + 1 pad
+            // SkipRows(1) -> skips Row 2
+            put_u16(mem, p, 0x8000 | 1);
+            p += 2;
+            // Row 3: 5-px run
+            put_u16(mem, p, 0x0000 | 10);
+            p += 2;
+            put_u16(mem, p, 0xc000 | 5);
+            p += 2;
+            for j in 0..5u8 {
+                put_u8(mem, p + u32::from(j), j + 40);
+            }
+            p += 6;
+            // Row 4 (clipped by bottom=1 in clipped mode)
+            put_u16(mem, p, 0x0000 | 6);
+            p += 2;
+            put_u16(mem, p, 0xc000 | 2);
+            p += 2;
+            put_u8(mem, p, 7);
+            put_u8(mem, p + 1, 8);
+            p += 2;
+            put_u16(mem, p, 0xa000);
+
+            (
+                clip_va,
+                vec![
+                    c_desc,
+                    z_desc,
+                    spr_va,
+                    a_desc,
+                    shade_bias as u32,
+                    pal_va,
+                    15,
+                    row_z_va,
+                ],
+            )
+        };
+
+        let setup_pal16_sprite = |mem: &SharedGuestMemory| -> (u32, Vec<u32>) {
+            seed_shared_tables(mem);
+            let c_desc = WORK_BASE + 0x100;
+            let z_desc = WORK_BASE + 0x110;
+            let clip_va = WORK_BASE + 0x130;
+            let pal_va = WORK_BASE + 0x200;
+            let row_z_va = WORK_BASE + 0x700;
+            let spr_va = WORK_BASE + 0x1000;
+            let c_buf = WORK_BASE + 0x4000;
+            let z_buf = WORK_BASE + 0x8000;
+
+            let pitch_px = 32u32;
+            put_u32(mem, c_desc, c_buf);
+            put_u32(mem, c_desc + 4, pitch_px);
+            put_u32(mem, z_desc, z_buf);
+            put_u32(mem, z_desc + 4, pitch_px);
+            put_u32(mem, clip_va, 2);
+            put_u32(mem, clip_va + 4, 1);
+            put_u32(mem, clip_va + 8, 2);
+            put_u32(mem, clip_va + 12, 1);
+
+            for i in 0..256u32 {
+                put_u16(mem, pal_va + i * 2, ((i * 0x0213) ^ 0x1234) as u16);
+            }
+            for r in 0..6u32 {
+                put_u32(mem, row_z_va + r * 4, 200 + r * 15);
+            }
+            put_u16(mem, spr_va, 20);
+            put_u16(mem, spr_va + 2, 4);
+            let mut p = spr_va + 0x10;
+            // Row 0 (top-clipped in clipped mode)
+            put_u16(mem, p, 0x0000 | 6);
+            p += 2;
+            put_u16(mem, p, 0xc000 | 2);
+            p += 2;
+            put_u8(mem, p, 1);
+            put_u8(mem, p + 1, 2);
+            p += 2;
+            // Row 1: skip 1, run 17 (NEON fill + 8x unroll + tail!)
+            put_u16(mem, p, 0x0000 | 24);
+            p += 2;
+            put_u16(mem, p, 0x6000 | 1);
+            p += 2;
+            put_u16(mem, p, 0xc000 | 17);
+            p += 2;
+            for j in 0..17u8 {
+                put_u8(mem, p + u32::from(j), j * 7 + 3);
+            }
+            p += 18;
+            // SkipRows(1)
+            put_u16(mem, p, 0x8000 | 1);
+            p += 2;
+            // Row 3 (bottom-clipped in clipped mode)
+            put_u16(mem, p, 0x0000 | 6);
+            p += 2;
+            put_u16(mem, p, 0xc000 | 2);
+            p += 2;
+            put_u8(mem, p, 9);
+            put_u8(mem, p + 1, 10);
+            p += 2;
+            put_u16(mem, p, 0xa000);
+
+            (clip_va, vec![c_desc, z_desc, spr_va, pal_va, 25, row_z_va])
+        };
+
+        let setup_cutout = |mem: &SharedGuestMemory, alpha_raw: bool, force_bad_vt: bool| -> Vec<u32> {
+            seed_shared_tables(mem);
+            let rle_c = WORK_BASE + 0x100;
+            let rle_z = WORK_BASE + 0x140;
+            let rle_a = WORK_BASE + 0x180;
+            let clip_va = WORK_BASE + 0x200;
+            let shade_ctx = WORK_BASE + 0x240;
+            let z_obj = WORK_BASE + 0x300;
+            let row_tbl = WORK_BASE + 0x340;
+            let pal_va = WORK_BASE + 0x500;
+            let z_lut_va = WORK_BASE + 0xa00;
+            let c_buf = WORK_BASE + 0x4000;
+            let z_buf = WORK_BASE + 0x8000;
+            let raw_a_buf = WORK_BASE + 0xc000;
+            let z_stream = WORK_BASE + 0x10000;
+            let c_stream = WORK_BASE + 0x11000;
+            let a_stream = WORK_BASE + 0x12000;
+
+            let width = 26i32;
+            let height = 4i32;
+            let pitch_px = 32i32;
+            put_u32(mem, clip_va, 1); // left
+            put_u32(mem, clip_va + 4, 1); // top
+            put_u32(mem, clip_va + 8, 2); // right (x_end = 24)
+            put_u32(mem, clip_va + 12, 0); // bottom (rows = 3)
+
+            put_u32(mem, shade_ctx + 0x20, 1); // zoom = 1
+            put_u32(mem, shade_ctx + 0x24, 20); // ctx_y_off
+            put_u32(mem, shade_ctx + 0x28, 10); // ctx_z_add
+            put_u8(mem, shade_ctx + 0x34, 0);
+            put_u32(mem, shade_ctx + 0x44, z_obj);
+            put_u32(mem, shade_ctx + 0x48, 0.25f32.to_bits());
+            put_u32(mem, z_obj + (3 - 1) * 4 + 4, row_tbl);
+            for idx in 0..64u32 {
+                put_u16(mem, row_tbl + idx * 2, (idx * 5) as u16);
+            }
+            for i in 0..256u32 {
+                let rgb = ((i * 19) & 0xff)
+                    | (((i * 41) & 0xff) << 8)
+                    | (((i * 83) & 0xff) << 16);
+                put_u32(mem, pal_va + 0x20 + i * 4, rgb);
+            }
+            for i in 0..32u32 {
+                put_u16(mem, z_lut_va + i * 2, (i * 3) as u16);
+            }
+            let mut zinit = vec![0u8; 32 * 4 * 2];
+            for i in 0..(32 * 4) {
+                let v = (if i % 4 == 0 { 50u16 } else { 500u16 }).to_le_bytes();
+                zinit[i * 2] = v[0];
+                zinit[i * 2 + 1] = v[1];
+            }
+            mem.write_bytes(z_buf, &zinit).unwrap();
+
+            // Build SPR2 streams for 4 rows:
+            // Row 0: skipped by clip_top=1
+            // Row 1: empty row (cmd 4, no pixels -> al=0 -> skips c & a!)
+            // Row 2: 18 px of 0xff (NEON all-0xff skip!) + 6 px of 0x00 (active!)
+            // Row 3: 24 px of 0x00 (active!)
+            let z_bytes: Vec<u8> = vec![
+                // Row 0: row_hdr(6 B total), fill(2, 4, 0x00)
+                4, 6, 2, 4, 0, 0,
+                // Row 1: empty row
+                4, 2,
+                // Row 2: fill(2, 18, 0xff), fill(2, 6, 0x00)
+                4, 2, 2, 18, 0xff, 0, 2, 6, 0x00, 0,
+                // Row 3: fill(2, 24, 0x00), end(5)
+                4, 2, 2, 24, 0x00, 0, 5, 0,
+            ];
+            let mut c_bytes: Vec<u8> = vec![4, 6, 2, 4, 1, 0, 4, 2, 4, 2, 3, 24];
+            for x in 0..24u8 {
+                c_bytes.push(x * 9 + 1);
+            }
+            c_bytes.extend_from_slice(&[4, 2, 3, 24]);
+            for x in 0..24u8 {
+                c_bytes.push(x * 5 + 7);
+            }
+            c_bytes.extend_from_slice(&[5, 0]);
+
+            mem.write_bytes(z_stream, &z_bytes).unwrap();
+            mem.write_bytes(c_stream, &c_bytes).unwrap();
+
+            put_u32(mem, rle_z, if force_bad_vt { 0x0066_0000 } else { 0x0066_8958 });
+            put_u32(mem, rle_z + 0x08, z_stream);
+            put_u32(mem, rle_c, 0x0066_8958);
+            put_u32(mem, rle_c + 0x08, c_stream);
+
+            if alpha_raw {
+                let mut a_raw = vec![0u8; 32 * 4];
+                for (i, b) in a_raw.iter_mut().enumerate() {
+                    *b = ((i * 31) & 0xff) as u8;
+                }
+                mem.write_bytes(raw_a_buf, &a_raw).unwrap();
+                put_u32(mem, rle_a, 0x0066_8970);
+                put_u32(mem, rle_a + 0x08, raw_a_buf);
+                put_u32(mem, rle_a + 0x0c, 32);
+            } else {
+                let mut a_bytes: Vec<u8> = vec![4, 6, 2, 4, 10, 0, 4, 2, 4, 2, 3, 24];
+                for x in 0..24u8 {
+                    a_bytes.push(x * 10);
+                }
+                a_bytes.extend_from_slice(&[4, 2, 2, 24, 0x80, 0, 5, 0]);
+                mem.write_bytes(a_stream, &a_bytes).unwrap();
+                put_u32(mem, rle_a, 0x0066_8958);
+                put_u32(mem, rle_a + 0x08, a_stream);
+            }
+
+            vec![
+                0,
+                5,
+                width as u32,
+                height as u32,
+                rle_c,
+                pal_va,
+                rle_z,
+                rle_a,
+                c_buf,
+                pitch_px as u32,
+                z_buf,
+                pitch_px as u32,
+                clip_va,
+                z_lut_va,
+                shade_ctx,
+            ]
+        };
+
+        let setup_iso_zspan = |mem: &SharedGuestMemory, count: i32, stride: i32| -> (u32, u32, Vec<u32>) {
+            seed_shared_tables(mem);
+            // Seed 0x006f0678..0x006f090c (0x294 bytes) with non-zero pattern so mask zeroing
+            // and partial [0..count) vs preserved [count..160) scratch behavior are tested.
+            let mut scratch_seed = vec![0u8; 0x294];
+            for (idx, b) in scratch_seed.iter_mut().enumerate() {
+                *b = ((idx.wrapping_mul(37) ^ 0xa5) & 0xff) as u8;
+            }
+            mem.write_bytes(0x006f_0678, &scratch_seed).unwrap();
+            let pal_va = WORK_BASE + 0x200;
+            let z_lut_va = WORK_BASE + 0x500;
+            let src_va = WORK_BASE + 0x1000;
+            let dst_c_start = WORK_BASE + 0x4000;
+            let dst_z_start = WORK_BASE + 0x5000;
+
+            for i in 0..256u32 {
+                put_u16(mem, pal_va + i * 2, ((i * 0x0135) ^ 0x4321) as u16);
+                let zv = ((i as i16).wrapping_sub(64)).wrapping_mul(3) as u16;
+                put_u16(mem, z_lut_va + i * 2, zv);
+            }
+            for i in 0..200u32 {
+                put_u16(mem, dst_c_start + i * 2, 0x1111);
+                put_u16(mem, dst_z_start + i * 2, if i % 3 == 0 { 50 } else { 500 });
+            }
+            let start_src = if stride < 0 { src_va + 0x800 } else { src_va };
+            for k in 0..count {
+                let p = (start_src as i64 + (k as i64) * (stride as i64)) as u32;
+                put_u8(mem, p, ((k * 7 + 10) & 0xff) as u8);
+                put_u8(mem, p + 1, ((k * 13 + 5) & 0xff) as u8);
+            }
+            let dst_c_right = dst_c_start + ((count as u32) - 1) * 2;
+            let dst_z_right = dst_z_start + ((count as u32) - 1) * 2;
+            (
+                dst_c_start,
+                dst_z_start,
+                vec![
+                    count as u32,
+                    start_src,
+                    dst_c_right,
+                    dst_z_right,
+                    pal_va,
+                    120,
+                    z_lut_va,
+                    stride as u32,
+                ],
+            )
+        };
+
+        let mut run_wt_fn = |va: u32, args: &[u32], init_flags: u32| -> (u32, u32, [u32; 4], Vec<u8>, Vec<u8>) {
+            wt_mem.write_u32(STACK_VA, FAKE_RET).unwrap();
+            for (i, &a) in args.iter().enumerate() {
+                wt_mem.write_u32(STACK_VA + 4 + (i as u32) * 4, a).unwrap();
+            }
+            let mut sctx = store.as_context_mut();
+            wt_regs[3].set(&mut sctx, Val::I32(0x1357_9bdfu32 as i32)).unwrap();
+            wt_regs[4].set(&mut sctx, Val::I32(STACK_VA as i32)).unwrap();
+            wt_regs[5].set(&mut sctx, Val::I32(0x2468_ace0u32 as i32)).unwrap();
+            wt_regs[6].set(&mut sctx, Val::I32(0x3579_bdf1u32 as i32)).unwrap();
+            wt_regs[7].set(&mut sctx, Val::I32(0x468a_ce02u32 as i32)).unwrap();
+            wt_regs[8].set(&mut sctx, Val::I32(init_flags as i32)).unwrap();
+            wt_regs[13].set(&mut sctx, Val::I32(0)).unwrap();
+            wt_regs[14].set(&mut sctx, Val::I32(0)).unwrap();
+            wt_run_at.call(&mut store, va as i32).expect("wt runAt");
+            let mut sctx = store.as_context_mut();
+            let mut arena = vec![0u8; WORK_LEN];
+            let wt_hm = crate::host_memory::HostMemory::new(Arc::clone(&wt_mem));
+            sims_runtime::GuestMemory::read(&wt_hm, WORK_BASE, &mut arena).unwrap();
+            let mut zspan_scratch = vec![0u8; 0x294];
+            sims_runtime::GuestMemory::read(&wt_hm, 0x006f_0678, &mut zspan_scratch).unwrap();
+            (
+                wt_regs[4].get(&mut sctx).unwrap_i32() as u32,
+                wt_regs[14].get(&mut sctx).unwrap_i32() as u32,
+                [
+                    wt_regs[3].get(&mut sctx).unwrap_i32() as u32,
+                    wt_regs[5].get(&mut sctx).unwrap_i32() as u32,
+                    wt_regs[6].get(&mut sctx).unwrap_i32() as u32,
+                    wt_regs[7].get(&mut sctx).unwrap_i32() as u32,
+                ],
+                arena,
+                zspan_scratch,
+            )
+        };
+
+        let run_w2c_fn_flags = |va: u32, args: &[u32], init_flags: u32| -> (u32, u32, [u32; 4], Vec<u8>, Vec<u8>) {
+            w2c_mem.write_u32(STACK_VA, FAKE_RET).unwrap();
+            for (i, &a) in args.iter().enumerate() {
+                w2c_mem.write_u32(STACK_VA + 4 + (i as u32) * 4, a).unwrap();
+            }
+            unsafe {
+                *(*ctx).regs[3] = 0x1357_9bdfu32;
+                *(*ctx).regs[4] = STACK_VA;
+                *(*ctx).regs[5] = 0x2468_ace0u32;
+                *(*ctx).regs[6] = 0x3579_bdf1u32;
+                *(*ctx).regs[7] = 0x468a_ce02u32;
+                *(*ctx).regs[8] = init_flags;
+                *(*ctx).regs[13] = 0;
+                *(*ctx).regs[14] = 0;
+                let rc = lib.run_at(handle, va);
+                assert_eq!(rc, SIMS_EXEC_OK, "wasm2c run_at(0x{va:08x}) failed: {}", lib.trap_str(rc));
+                let mut arena = vec![0u8; WORK_LEN];
+                let w2c_hm = crate::host_memory::HostMemory::new(Arc::clone(&w2c_mem));
+                sims_runtime::GuestMemory::read(&w2c_hm, WORK_BASE, &mut arena).unwrap();
+                let mut zspan_scratch = vec![0u8; 0x294];
+                sims_runtime::GuestMemory::read(&w2c_hm, 0x006f_0678, &mut zspan_scratch).unwrap();
+                (
+                    *(*ctx).regs[4],
+                    *(*ctx).regs[14],
+                    [
+                        *(*ctx).regs[3],
+                        *(*ctx).regs[5],
+                        *(*ctx).regs[6],
+                        *(*ctx).regs[7],
+                    ],
+                    arena,
+                    zspan_scratch,
+                )
+            }
+        };
+        let run_w2c_fn = |va: u32, args: &[u32]| run_w2c_fn_flags(va, args, 0);
+
+        let mut run_all_cases = |mode_label: &str, expect_hits: bool, expect_fbs: bool| {
+            macro_rules! run_wt_fn {
+                ($va:expr, $args:expr) => {
+                    run_wt_fn($va, $args, 0)
+                };
+            }
+            overrides_reset_stats();
+
+            // 1. 0x004b6f85 (unclipped shaded) fast + shade_bias=i32::MAX wrap + fallback (g_shift=1)
+            let (_, args_4b6f85_ok) = setup_shaded_sprite(&wt_mem, -12, 2);
+            let (_, args_4b6f85_ok_w) = setup_shaded_sprite(&w2c_mem, -12, 2);
+            assert_eq!(run_w2c_fn(0x004b_6f85, &args_4b6f85_ok_w), run_wt_fn!(0x004b_6f85, &args_4b6f85_ok), "{mode_label}: 0x004b6f85 ok");
+            let (_, args_4b6f85_max_wt) = setup_shaded_sprite(&wt_mem, i32::MAX, 2);
+            let (_, args_4b6f85_max_w2c) = setup_shaded_sprite(&w2c_mem, i32::MAX, 2);
+            assert_eq!(run_w2c_fn(0x004b_6f85, &args_4b6f85_max_w2c), run_wt_fn!(0x004b_6f85, &args_4b6f85_max_wt), "{mode_label}: 0x004b6f85 shade_bias=i32::MAX");
+            let (_, args_4b6f85_fb) = setup_shaded_sprite(&wt_mem, 20, 1);
+            let (_, args_4b6f85_fb_w) = setup_shaded_sprite(&w2c_mem, 20, 1);
+            assert_eq!(run_w2c_fn(0x004b_6f85, &args_4b6f85_fb_w), run_wt_fn!(0x004b_6f85, &args_4b6f85_fb), "{mode_label}: 0x004b6f85 fb");
+
+            // 2. 0x004b738d (clipped shaded) fast + fallback (g_shift=1)
+            let (clip_wt, mut args_4b738d_ok) = setup_shaded_sprite(&wt_mem, 30, 2);
+            args_4b738d_ok.push(clip_wt);
+            let (clip_w2c, mut args_4b738d_ok_w) = setup_shaded_sprite(&w2c_mem, 30, 2);
+            args_4b738d_ok_w.push(clip_w2c);
+            assert_eq!(run_w2c_fn(0x004b_738d, &args_4b738d_ok_w), run_wt_fn!(0x004b_738d, &args_4b738d_ok), "{mode_label}: 0x004b738d ok");
+            let (clip_fb_wt, mut args_4b738d_fb) = setup_shaded_sprite(&wt_mem, -40, 1);
+            args_4b738d_fb.push(clip_fb_wt);
+            let (clip_fb_w2c, mut args_4b738d_fb_w) = setup_shaded_sprite(&w2c_mem, -40, 1);
+            args_4b738d_fb_w.push(clip_fb_w2c);
+            assert_eq!(run_w2c_fn(0x004b_738d, &args_4b738d_fb_w), run_wt_fn!(0x004b_738d, &args_4b738d_fb), "{mode_label}: 0x004b738d fb");
+
+            // 3. 0x004b7808 (SPR2 cutout shaded) fast (raw alpha + SPR2 alpha) + adversarial fallbacks
+            let args_cut_raw_wt = setup_cutout(&wt_mem, true, false);
+            let args_cut_raw_w2c = setup_cutout(&w2c_mem, true, false);
+            assert_eq!(run_w2c_fn(0x004b_7808, &args_cut_raw_w2c), run_wt_fn!(0x004b_7808, &args_cut_raw_wt), "{mode_label}: 0x004b7808 raw alpha");
+            let args_cut_spr2_wt = setup_cutout(&wt_mem, false, false);
+            let args_cut_spr2_w2c = setup_cutout(&w2c_mem, false, false);
+            assert_eq!(run_w2c_fn(0x004b_7808, &args_cut_spr2_w2c), run_wt_fn!(0x004b_7808, &args_cut_spr2_wt), "{mode_label}: 0x004b7808 spr2 alpha");
+            let args_cut_fb_wt = setup_cutout(&wt_mem, true, true);
+            let args_cut_fb_w2c = setup_cutout(&w2c_mem, true, true);
+            // Note: bad vt would trap in both if called, so test valid fallback via negative clip_left instead:
+            put_u32(&wt_mem, WORK_BASE + 0x200, (-1i32) as u32);
+            put_u32(&w2c_mem, WORK_BASE + 0x200, (-1i32) as u32);
+            put_u32(&wt_mem, WORK_BASE + 0x140, 0x0066_8958);
+            put_u32(&w2c_mem, WORK_BASE + 0x140, 0x0066_8958);
+            put_u32(&wt_mem, WORK_BASE + 0x200 + 4, 10); // clip_top >= y_end -> early exit
+            put_u32(&w2c_mem, WORK_BASE + 0x200 + 4, 10);
+            assert_eq!(run_w2c_fn(0x004b_7808, &args_cut_fb_w2c), run_wt_fn!(0x004b_7808, &args_cut_fb_wt), "{mode_label}: 0x004b7808 fb");
+
+            // Adversarial 3a: z_idx == i32::MIN on r=1 must NOT segfault (must fallback cleanly to CALL_ORIG).
+            // y_init=5, clip_top=1, r=1 -> y_cur=7. base_z_idx = ctx_y_off + 16.
+            // Want base_z_idx - 7 == i32::MIN => ctx_y_off = (i32::MIN as u32).wrapping_sub(9).
+            let args_cut_zmin_wt = setup_cutout(&wt_mem, false, false);
+            let args_cut_zmin_w2c = setup_cutout(&w2c_mem, false, false);
+            let zmin_y_off = (i32::MIN as u32).wrapping_sub(9);
+            put_u32(&wt_mem, WORK_BASE + 0x240 + 0x24, zmin_y_off);
+            put_u32(&w2c_mem, WORK_BASE + 0x240 + 0x24, zmin_y_off);
+            assert_eq!(run_w2c_fn(0x004b_7808, &args_cut_zmin_w2c), run_wt_fn!(0x004b_7808, &args_cut_zmin_wt), "{mode_label}: 0x004b7808 z_idx=i32::MIN");
+
+            // Adversarial 3b: u32 wrap in z_lut_va + clip_left * 2 (all-0xff z_mask so Sims.exe does not deref z_lut).
+            let mut args_cut_wrap_wt = setup_cutout(&wt_mem, false, false);
+            let mut args_cut_wrap_w2c = setup_cutout(&w2c_mem, false, false);
+            let all_ff_z: Vec<u8> = vec![4, 2, 4, 2, 4, 2, 2, 24, 0xff, 0, 4, 2, 2, 24, 0xff, 0, 5, 0];
+            wt_mem.write_bytes(WORK_BASE + 0x10000, &all_ff_z).unwrap();
+            w2c_mem.write_bytes(WORK_BASE + 0x10000, &all_ff_z).unwrap();
+            put_u32(&wt_mem, WORK_BASE + 0x200, 0x100); // clip_left = 0x100
+            put_u32(&w2c_mem, WORK_BASE + 0x200, 0x100);
+            put_u32(&wt_mem, WORK_BASE + 0x200 + 8, 0); // clip_right = 0 -> x_end = 26 (no span, or width=0x120)
+            put_u32(&w2c_mem, WORK_BASE + 0x200 + 8, 0);
+            args_cut_wrap_wt[2] = 0x120; // width
+            args_cut_wrap_w2c[2] = 0x120;
+            args_cut_wrap_wt[13] = 0xffff_fe00; // 0xffff_fe00 + 0x100*2 wraps u32 to 0!
+            args_cut_wrap_w2c[13] = 0xffff_fe00;
+            assert_eq!(run_w2c_fn(0x004b_7808, &args_cut_wrap_w2c), run_wt_fn!(0x004b_7808, &args_cut_wrap_wt), "{mode_label}: 0x004b7808 z_lut_va wrap");
+
+            // Adversarial 3c: SPR2 empty color row (`ac == 0`) while `dst_c` overlaps SIMS_COLOR_SCRATCH (`0x6f03d4`).
+            let mut args_cut_sc_wt = setup_cutout(&wt_mem, false, false);
+            let mut args_cut_sc_w2c = setup_cutout(&w2c_mem, false, false);
+            let empty_c: Vec<u8> = vec![4, 2, 4, 2, 4, 2, 4, 2, 5, 0];
+            wt_mem.write_bytes(WORK_BASE + 0x11000, &empty_c).unwrap();
+            w2c_mem.write_bytes(WORK_BASE + 0x11000, &empty_c).unwrap();
+            let mut saved_scratch_wt = [0u8; 64];
+            let mut saved_scratch_w2c = [0u8; 64];
+            sims_runtime::GuestMemory::read(
+                &crate::host_memory::HostMemory::new(Arc::clone(&wt_mem)),
+                0x006f_03d4,
+                &mut saved_scratch_wt,
+            )
+            .unwrap();
+            sims_runtime::GuestMemory::read(
+                &crate::host_memory::HostMemory::new(Arc::clone(&w2c_mem)),
+                0x006f_03d4,
+                &mut saved_scratch_w2c,
+            )
+            .unwrap();
+            args_cut_sc_wt[8] = 0x006f_03d4 - 2 * 32 * 2; // active row r=1 lands at 0x6f03d4
+            args_cut_sc_w2c[8] = 0x006f_03d4 - 2 * 32 * 2;
+            assert_eq!(run_w2c_fn(0x004b_7808, &args_cut_sc_w2c), run_wt_fn!(0x004b_7808, &args_cut_sc_wt), "{mode_label}: 0x004b7808 empty c scratch alias");
+            wt_mem.write_bytes(0x006f_03d4, &saved_scratch_wt).unwrap();
+            w2c_mem.write_bytes(0x006f_03d4, &saved_scratch_w2c).unwrap();
+
+            // 4. 0x0049f7a1 (pal16 unclipped) fast + fallback (c_buf overlaps pal_va)
+            let (_, args_pal_u_wt) = setup_pal16_sprite(&wt_mem);
+            let (_, args_pal_u_w2c) = setup_pal16_sprite(&w2c_mem);
+            assert_eq!(run_w2c_fn(0x0049_f7a1, &args_pal_u_w2c), run_wt_fn!(0x0049_f7a1, &args_pal_u_wt), "{mode_label}: 0x0049f7a1 ok");
+            let (_, mut args_pal_ufb_wt) = setup_pal16_sprite(&wt_mem);
+            let (_, mut args_pal_ufb_w2c) = setup_pal16_sprite(&w2c_mem);
+            args_pal_ufb_wt[3] = WORK_BASE + 0x4000; // pal_va == c_buf -> alias fallback
+            args_pal_ufb_w2c[3] = WORK_BASE + 0x4000;
+            assert_eq!(run_w2c_fn(0x0049_f7a1, &args_pal_ufb_w2c), run_wt_fn!(0x0049_f7a1, &args_pal_ufb_wt), "{mode_label}: 0x0049f7a1 fb");
+
+            // 5. 0x0049fac2 (pal16 clipped) fast + fallback (negative clip_left)
+            let (pclip_wt, mut args_pal_c_wt) = setup_pal16_sprite(&wt_mem);
+            args_pal_c_wt.push(pclip_wt);
+            let (pclip_w2c, mut args_pal_c_w2c) = setup_pal16_sprite(&w2c_mem);
+            args_pal_c_w2c.push(pclip_w2c);
+            assert_eq!(run_w2c_fn(0x0049_fac2, &args_pal_c_w2c), run_wt_fn!(0x0049_fac2, &args_pal_c_wt), "{mode_label}: 0x0049fac2 ok");
+            let (pclip_fb_wt, mut args_pal_cfb_wt) = setup_pal16_sprite(&wt_mem);
+            args_pal_cfb_wt.push(pclip_fb_wt);
+            let (pclip_fb_w2c, mut args_pal_cfb_w2c) = setup_pal16_sprite(&w2c_mem);
+            args_pal_cfb_w2c.push(pclip_fb_w2c);
+            put_u32(&wt_mem, pclip_fb_wt, (-1i32) as u32);
+            put_u32(&w2c_mem, pclip_fb_w2c, (-1i32) as u32);
+            put_u32(&wt_mem, pclip_fb_wt + 4, 10);
+            put_u32(&w2c_mem, pclip_fb_w2c + 4, 10);
+            assert_eq!(run_w2c_fn(0x0049_fac2, &args_pal_cfb_w2c), run_wt_fn!(0x0049_fac2, &args_pal_cfb_wt), "{mode_label}: 0x0049fac2 fb");
+
+            // 6. 0x004bcef1 (iso_zspan) fast (pos/neg stride + count=1 + count=32 + max 160 px + unaligned/u16-high Z)
+            //    + fallbacks (count=0 + scratch overlap + DF=1)
+            let (_, _, args_zs_pos_wt) = setup_iso_zspan(&wt_mem, 25, 2);
+            let (_, _, args_zs_pos_w2c) = setup_iso_zspan(&w2c_mem, 25, 2);
+            assert_eq!(run_w2c_fn(0x004b_cef1, &args_zs_pos_w2c), run_wt_fn!(0x004b_cef1, &args_zs_pos_wt), "{mode_label}: 0x004bcef1 pos stride");
+            let (_, _, args_zs_1_wt) = setup_iso_zspan(&wt_mem, 1, 2);
+            let (_, _, args_zs_1_w2c) = setup_iso_zspan(&w2c_mem, 1, 2);
+            assert_eq!(run_w2c_fn(0x004b_cef1, &args_zs_1_w2c), run_wt_fn!(0x004b_cef1, &args_zs_1_wt), "{mode_label}: 0x004bcef1 count=1");
+            let (_, _, args_zs_32_wt) = setup_iso_zspan(&wt_mem, 32, 2);
+            let (_, _, args_zs_32_w2c) = setup_iso_zspan(&w2c_mem, 32, 2);
+            assert_eq!(run_w2c_fn(0x004b_cef1, &args_zs_32_w2c), run_wt_fn!(0x004b_cef1, &args_zs_32_wt), "{mode_label}: 0x004bcef1 count=32");
+            let (_, _, args_zs_neg_wt) = setup_iso_zspan(&wt_mem, 41, -4);
+            let (_, _, args_zs_neg_w2c) = setup_iso_zspan(&w2c_mem, 41, -4);
+            assert_eq!(run_w2c_fn(0x004b_cef1, &args_zs_neg_w2c), run_wt_fn!(0x004b_cef1, &args_zs_neg_wt), "{mode_label}: 0x004bcef1 neg stride");
+            let (_, _, args_zs_max_wt) = setup_iso_zspan(&wt_mem, 160, 2);
+            let (_, _, args_zs_max_w2c) = setup_iso_zspan(&w2c_mem, 160, 2);
+            assert_eq!(run_w2c_fn(0x004b_cef1, &args_zs_max_w2c), run_wt_fn!(0x004b_cef1, &args_zs_max_wt), "{mode_label}: 0x004bcef1 max 160px");
+
+            // Unaligned odd-byte dst_c/dst_z + signed z32 (>65535 and <0) vs unsigned dst_z (>=0x8000 and 100)
+            let (zs_dc_wt, zs_dz_wt, mut args_zs_unal_wt) = setup_iso_zspan(&wt_mem, 19, 2);
+            let (zs_dc_w2c, zs_dz_w2c, mut args_zs_unal_w2c) = setup_iso_zspan(&w2c_mem, 19, 2);
+            for m in [&wt_mem, &w2c_mem] {
+                for i in 0..19u32 {
+                    let zv = if i % 2 == 0 { 60_000u16 } else { 100u16 };
+                    put_u16(m, zs_dz_wt + 1 + i * 2, zv);
+                    put_u16(m, zs_dc_wt + 1 + i * 2, 0x2222);
+                    let _ = (zs_dc_w2c, zs_dz_w2c);
+                }
+                put_u16(m, WORK_BASE + 0x500 + 10 * 2, 5);
+                put_u16(m, WORK_BASE + 0x500 + 17 * 2, (-10i16) as u16);
+            }
+            args_zs_unal_wt[2] += 1;
+            args_zs_unal_wt[3] += 1;
+            args_zs_unal_wt[5] = 0x10000;
+            args_zs_unal_w2c[2] += 1;
+            args_zs_unal_w2c[3] += 1;
+            args_zs_unal_w2c[5] = 0x10000;
+            assert_eq!(run_w2c_fn(0x004b_cef1, &args_zs_unal_w2c), run_wt_fn!(0x004b_cef1, &args_zs_unal_wt), "{mode_label}: 0x004bcef1 unaligned + z32>65535");
+
+            // Negative z32 (-10) vs unsigned dst_z=60000 (>32767)
+            let (zs_dc2, zs_dz2, mut args_zs_negz_wt) = setup_iso_zspan(&wt_mem, 16, 2);
+            let (_, _, mut args_zs_negz_w2c) = setup_iso_zspan(&w2c_mem, 16, 2);
+            for m in [&wt_mem, &w2c_mem] {
+                for i in 0..16u32 {
+                    put_u16(m, zs_dz2 + i * 2, if i % 2 == 0 { 60_000 } else { 10 });
+                    put_u16(m, zs_dc2 + i * 2, 0x3333);
+                }
+            }
+            args_zs_negz_wt[5] = (-50i32) as u32;
+            args_zs_negz_w2c[5] = (-50i32) as u32;
+            assert_eq!(run_w2c_fn(0x004b_cef1, &args_zs_negz_w2c), run_wt_fn!(0x004b_cef1, &args_zs_negz_wt), "{mode_label}: 0x004bcef1 neg z32 vs dst_z=60000");
+
+            let (_, _, mut args_zs_fb_wt) = setup_iso_zspan(&wt_mem, 8, 2);
+            let (_, _, mut args_zs_fb_w2c) = setup_iso_zspan(&w2c_mem, 8, 2);
+            args_zs_fb_wt[0] = 0; // count=0 fallback
+            args_zs_fb_w2c[0] = 0;
+            assert_eq!(run_w2c_fn(0x004b_cef1, &args_zs_fb_w2c), run_wt_fn!(0x004b_cef1, &args_zs_fb_wt), "{mode_label}: 0x004bcef1 fb");
+
+            // Adversarial 6a: dst_c overlaps 0x006f0678..0x006f090c (g_mask at 0x006f0678) -> must fallback to CALL_ORIG.
+            let (_, _, mut args_zs_dst_alias_wt) = setup_iso_zspan(&wt_mem, 36, 2);
+            let (_, _, mut args_zs_dst_alias_w2c) = setup_iso_zspan(&w2c_mem, 36, 2);
+            let alias_dst_c_right = 0x006f_0678u32 + (36u32 - 1u32) * 2u32;
+            args_zs_dst_alias_wt[2] = alias_dst_c_right;
+            args_zs_dst_alias_w2c[2] = alias_dst_c_right;
+            assert_eq!(
+                run_w2c_fn(0x004b_cef1, &args_zs_dst_alias_w2c),
+                run_wt_fn!(0x004b_cef1, &args_zs_dst_alias_wt),
+                "{mode_label}: 0x004bcef1 dst_c scratch overlap fallback"
+            );
+
+            // Adversarial 6b: src overlaps 0x006f0678..0x006f090c (g_z_buf at 0x006f068c) -> must fallback to CALL_ORIG.
+            let (_, _, mut args_zs_src_alias_wt) = setup_iso_zspan(&wt_mem, 16, 2);
+            let (_, _, mut args_zs_src_alias_w2c) = setup_iso_zspan(&w2c_mem, 16, 2);
+            args_zs_src_alias_wt[1] = 0x006f_068c;
+            args_zs_src_alias_w2c[1] = 0x006f_068c;
+            assert_eq!(
+                run_w2c_fn(0x004b_cef1, &args_zs_src_alias_w2c),
+                run_wt_fn!(0x004b_cef1, &args_zs_src_alias_wt),
+                "{mode_label}: 0x004bcef1 src scratch overlap fallback"
+            );
+
+            // Adversarial 6c: dst_z overlaps 0x006f0678..0x006f090c (g_c_buf at 0x006f07cc) -> must fallback to CALL_ORIG.
+            let (_, _, mut args_zs_dz_alias_wt) = setup_iso_zspan(&wt_mem, 16, 2);
+            let (_, _, mut args_zs_dz_alias_w2c) = setup_iso_zspan(&w2c_mem, 16, 2);
+            let alias_dst_z_right = 0x006f_07ccu32 + (16u32 - 1u32) * 2u32;
+            args_zs_dz_alias_wt[3] = alias_dst_z_right;
+            args_zs_dz_alias_w2c[3] = alias_dst_z_right;
+            assert_eq!(
+                run_w2c_fn(0x004b_cef1, &args_zs_dz_alias_w2c),
+                run_wt_fn!(0x004b_cef1, &args_zs_dz_alias_wt),
+                "{mode_label}: 0x004bcef1 dst_z scratch overlap fallback"
+            );
+
+            // Adversarial 6d: DF=1 (EFLAGS 0x400) -> must fallback to CALL_ORIG.
+            let (_, _, args_zs_df_wt) = setup_iso_zspan(&wt_mem, 10, 2);
+            let (_, _, args_zs_df_w2c) = setup_iso_zspan(&w2c_mem, 10, 2);
+            assert_eq!(
+                run_w2c_fn_flags(0x004b_cef1, &args_zs_df_w2c, 0x400),
+                run_wt_fn(0x004b_cef1, &args_zs_df_wt, 0x400),
+                "{mode_label}: 0x004bcef1 DF=1 fallback"
+            );
+
+            let stats = overrides_stats();
+            for &(va, expected_fast, expected_fb) in &[
+                (0x004b_6f85u32, 2u64, 1u64),
+                (0x004b_738du32, 1u64, 1u64),
+                (0x004b_7808u32, 2u64, 4u64),
+                (0x0049_f7a1u32, 1u64, 1u64),
+                (0x0049_fac2u32, 1u64, 1u64),
+                (0x004b_cef1u32, 7u64, 5u64),
+            ] {
+                let (_, name, fast, fb) = stats
+                    .iter()
+                    .find(|s| s.0 == va)
+                    .expect("override stat entry present")
+                    .clone();
+                if expect_hits {
+                    assert_eq!(fast, expected_fast, "{mode_label} {name} (0x{va:08x}) fast_hits");
+                    assert_eq!(fb, expected_fb, "{mode_label} {name} (0x{va:08x}) orig_fallbacks");
+                } else if expect_fbs {
+                    assert_eq!(fast, 0, "{mode_label} {name} (0x{va:08x}) fast_hits must be 0");
+                    assert_eq!(fb, expected_fast + expected_fb, "{mode_label} {name} (0x{va:08x}) force_orig fallbacks");
+                } else {
+                    assert_eq!(fast, 0, "{mode_label} {name} (0x{va:08x}) disabled fast_hits");
+                    assert_eq!(fb, 0, "{mode_label} {name} (0x{va:08x}) disabled orig_fallbacks");
+                }
+            }
+        };
+
+        // Mode A: C overrides ENABLED
+        lib.set_overrides_enabled_live(true);
+        overrides_set_force_orig(false);
+        run_all_cases("Mode A (C overrides)", true, false);
+
+        // Mode B: `force_orig` -> CALL_ORIG()
+        overrides_set_force_orig(true);
+        run_all_cases("Mode B (CALL_ORIG)", false, true);
+
+        // Mode C: `--no-c-overrides`
+        overrides_set_force_orig(false);
+        lib.set_overrides_enabled_live(false);
+        run_all_cases("Mode C (--no-c-overrides)", false, false);
+
+        lib.set_overrides_enabled_live(true);
         unsafe { lib.destroy_thread(handle) };
     }
 }

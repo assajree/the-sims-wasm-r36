@@ -10,3 +10,13 @@
 
 # Milestone 1 sample override: cdecl `uint32_t StringHash(const char* s)`
 0x005b8dba = sims_override_string_hash
+
+# Milestone 2A: 0x004b7xxx Sprite/Cutout Cluster
+0x004b6f85 = sims_override_sprite_shaded_unclipped
+0x004b738d = sims_override_sprite_shaded_clipped
+0x004b7808 = sims_override_spr2_shaded_unclipped
+
+# Milestone 2B: Secondary hot VAs (Pal16 sprites + IsoZSpan)
+0x0049f7a1 = sims_override_sprite_pal16_unclipped
+0x0049fac2 = sims_override_sprite_pal16_clipped
+0x004bcef1 = sims_override_iso_zspan

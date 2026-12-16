@@ -46,6 +46,16 @@ pub struct SimsSampleOverrideStats {
     pub orig_fallbacks: u64,
 }
 
+/// Exact C ABI mirror of `overrides/include/sims_types.h::sims_override_stat_entry_t`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SimsOverrideStatEntry {
+    pub va: u32,
+    pub name: *const c_char,
+    pub fast_hits: u64,
+    pub orig_fallbacks: u64,
+}
+
 /// Exact C ABI mirror of `overrides/runtime/wasm2c_glue.c::sims_host_callbacks_t`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -68,9 +78,18 @@ extern "C" {
     fn sims_host_overrides_table(out_count: *mut usize) -> *const SimsOverrideEntry;
     #[allow(dead_code)]
     fn sims_sample_override_set_force_orig(force_orig: c_int);
+    #[allow(dead_code)]
     fn sims_sample_override_get_stats(out: *mut SimsSampleOverrideStats);
     #[allow(dead_code)]
     fn sims_sample_override_reset_stats();
+    fn sims_overrides_count() -> usize;
+    fn sims_overrides_get_stat(idx: usize, out: *mut SimsOverrideStatEntry) -> c_int;
+    #[allow(dead_code)]
+    fn sims_overrides_reset_stats();
+    #[allow(dead_code)]
+    fn sims_overrides_set_force_orig(force_orig: c_int);
+    #[allow(dead_code)]
+    fn sims_overrides_set_force_orig_va(va: u32, force_orig: c_int);
 }
 
 #[allow(dead_code)]
@@ -83,6 +102,7 @@ pub fn sample_override_set_force_orig(force_orig: bool) {
     let _ = force_orig;
 }
 
+#[allow(dead_code)]
 pub fn sample_override_stats() -> SimsSampleOverrideStats {
     let mut out = SimsSampleOverrideStats::default();
     #[cfg(target_os = "linux")]
@@ -98,6 +118,60 @@ pub fn sample_override_reset_stats() {
     unsafe {
         sims_sample_override_reset_stats();
     }
+}
+
+pub fn overrides_stats() -> Vec<(u32, String, u64, u64)> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let count = sims_overrides_count();
+        out.reserve(count);
+        for i in 0..count {
+            let mut entry = SimsOverrideStatEntry {
+                va: 0,
+                name: std::ptr::null(),
+                fast_hits: 0,
+                orig_fallbacks: 0,
+            };
+            if sims_overrides_get_stat(i, &mut entry) != 0 {
+                let name = if entry.name.is_null() {
+                    "<unnamed>".to_string()
+                } else {
+                    CStr::from_ptr(entry.name).to_string_lossy().into_owned()
+                };
+                out.push((entry.va, name, entry.fast_hits, entry.orig_fallbacks));
+            }
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn overrides_reset_stats() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        sims_overrides_reset_stats();
+    }
+}
+
+#[allow(dead_code)]
+pub fn overrides_set_force_orig(force_orig: bool) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        sims_overrides_set_force_orig(if force_orig { 1 } else { 0 });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = force_orig;
+}
+
+#[allow(dead_code)]
+pub fn overrides_set_force_orig_va(va: u32, force_orig: bool) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        sims_overrides_set_force_orig_va(va, if force_orig { 1 } else { 0 });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (va, force_orig);
 }
 
 type FnAbiVersion = unsafe extern "C" fn() -> u32;
