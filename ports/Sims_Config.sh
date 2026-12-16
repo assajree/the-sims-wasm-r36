@@ -169,6 +169,7 @@ SIMS_FONT_BOOST="0"
 SIMS_SHOW_FPS="0"
 SIMS_FPS_CAP="30"
 SIMS_FPS_CAP_MODE="guest"
+SIMS_COLD_BOOT_MODE="fast"
 SIMS_PAN_MODE="smooth"
 SIMS_PAN_SPEED="320"
 SIMS_PAN_INVERT="1"
@@ -210,6 +211,7 @@ SIMS_FONT_BOOST="${SIMS_FONT_BOOST}"
 SIMS_SHOW_FPS="${SIMS_SHOW_FPS}"
 SIMS_FPS_CAP="${SIMS_FPS_CAP}"
 SIMS_FPS_CAP_MODE="${SIMS_FPS_CAP_MODE}"
+SIMS_COLD_BOOT_MODE="${SIMS_COLD_BOOT_MODE}"
 SIMS_PAN_MODE="${SIMS_PAN_MODE}"
 SIMS_PAN_SPEED="${SIMS_PAN_SPEED}"
 SIMS_PAN_INVERT="${SIMS_PAN_INVERT}"
@@ -470,6 +472,7 @@ menu_settings() {
             "FPS"     "Show FPS Overlay  : $fps_label" \
             "FPSCAP"  "FPS Cap           : ${SIMS_FPS_CAP} FPS" \
             "FPSMODE" "FPS Cap Mode      : $fps_mode_label" \
+            "COLDBOOT" "Cold Boot Mode    : $SIMS_COLD_BOOT_MODE" \
             "FILTER"  "Scaling Filter    : $SIMS_FILTER" \
             "FONT"    "Thai Font Boost   : +$SIMS_FONT_BOOST px" \
             "SPLASH"  "Splash Delay      : ${SIMS_SPLASH_SECONDS}s"; then
@@ -568,6 +571,16 @@ menu_settings() {
                     show_msg "Saved" "  SIMS_SPLASH_SECONDS set to ${SIMS_SPLASH_SECONDS}s."
                 fi
                 ;;
+            COLDBOOT)
+                if run_menu "Cold Boot Mode" "\nLoading screen smoothness vs boot speed (when no warmboot.snap):" "$SIMS_COLD_BOOT_MODE" \
+                    "fast"     "Fast (Fastest cold boot, ~10-15 FPS loading)" \
+                    "balanced" "Balanced (~15-20+ FPS, loads slightly slower)" \
+                    "smooth"   "Smooth (~20-30+ FPS, loads slightly slower)"; then
+                    SIMS_COLD_BOOT_MODE="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_COLD_BOOT_MODE set to $SIMS_COLD_BOOT_MODE."
+                fi
+                ;;
         esac
     done
 }
@@ -612,6 +625,7 @@ menu_maintenance() {
                 SIMS_SHOW_FPS="0"
                 SIMS_FPS_CAP="30"
                 SIMS_FPS_CAP_MODE="guest"
+                SIMS_COLD_BOOT_MODE="fast"
                 SIMS_PAN_MODE="smooth"
                 SIMS_PAN_SPEED="320"
                 SIMS_PAN_INVERT="1"

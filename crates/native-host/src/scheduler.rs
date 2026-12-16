@@ -49,7 +49,60 @@ use wasmtime::{
 
 /// Cooperative execution slice for main thread before polling host services (audio/events).
 const SLICE_MS: u64 = 8;
+/// Post-boot slice for background worker threads (`tid > 1`).
+const POST_BOOT_BG_SLICE_MS: u64 = 50;
 const WAIT_POLL_MS: u64 = 5;
+
+/// Cold-boot cooperative scheduling preset controlling loading-screen smoothness vs boot speed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColdBootMode {
+    /// Fastest cold boot (`main=8 ms`, `bg=50 ms`).
+    #[default]
+    Fast,
+    /// Balanced (`main=12 ms`, `bg=20 ms`).
+    Balanced,
+    /// Smooth loading screen (`main=16 ms`, `bg=8 ms`, ~20-30+ FPS; loads slightly slower).
+    Smooth,
+}
+
+impl ColdBootMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "smooth" => Self::Smooth,
+            "balanced" => Self::Balanced,
+            _ => Self::Fast,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Smooth => "smooth",
+        }
+    }
+
+    #[inline]
+    pub const fn slices(self) -> (u64, u64) {
+        match self {
+            Self::Fast => (SLICE_MS, POST_BOOT_BG_SLICE_MS),
+            Self::Balanced => (12, 20),
+            Self::Smooth => (16, 8),
+        }
+    }
+}
+
+#[inline]
+fn thread_slice_ms(tid: u32, loader_finished: bool, mode: ColdBootMode) -> u64 {
+    if !loader_finished {
+        let (main_ms, bg_ms) = mode.slices();
+        if tid > 1 { bg_ms } else { main_ms }
+    } else if tid > 1 {
+        POST_BOOT_BG_SLICE_MS
+    } else {
+        SLICE_MS
+    }
+}
 
 /// Global `gWinMgr` pointer in `Sims.exe` (Complete Collection v1.9.1.0).
 /// Inside `gWinMgr::DoModal` (`0x5daa44`), active modal windows — BOTH top-level neighborhood
@@ -278,6 +331,7 @@ pub struct SharedHost {
     pub profiler: Arc<BootProfiler>,
     pub snapshot_cfg: Option<SnapshotConfig>,
     fps_cap_interval: Option<Duration>,
+    cold_boot_mode: ColdBootMode,
     mono_offset_ms: f64,
     start_instant: Instant,
     aborted: AtomicBool,
@@ -318,6 +372,7 @@ impl SharedHost {
         profiler: Arc<BootProfiler>,
         snapshot_cfg: Option<SnapshotConfig>,
         fps_cap_hz: Option<u32>,
+        cold_boot_mode: ColdBootMode,
         mono_offset_ms: f64,
         already_restored: bool,
     ) -> Arc<Self> {
@@ -341,6 +396,7 @@ impl SharedHost {
             profiler,
             snapshot_cfg,
             fps_cap_interval,
+            cold_boot_mode,
             mono_offset_ms,
             start_instant: Instant::now(),
             aborted: AtomicBool::new(false),
@@ -1835,7 +1891,8 @@ fn handle_checkpoint<C: GuestThreadCtx>(ctx: &mut C, guest_va: u32) -> ExecResul
         }
     }
 
-    let slice_ms = if tid > 1 { 50 } else { SLICE_MS };
+    let loader_finished = host.loader_finished.load(Ordering::Acquire);
+    let slice_ms = thread_slice_ms(tid, loader_finished, host.cold_boot_mode);
     ctx.set_slice_deadline(Instant::now() + Duration::from_millis(slice_ms));
     Ok(())
 }
@@ -3354,5 +3411,25 @@ mod frame_pacer_tests {
         // Next 20 ms advances cleanly from 10_500 -> 10_520.
         let t4 = advance_virtual_clock_ms(offset, 2_320.0, pause, &mut last);
         assert_eq!(t4, 10_520.0);
+    }
+
+    #[test]
+    fn cold_boot_slice_tuning_preserves_post_boot_defaults() {
+        assert_eq!(ColdBootMode::parse("smooth"), ColdBootMode::Smooth);
+        assert_eq!(ColdBootMode::parse("BALANCED"), ColdBootMode::Balanced);
+        assert_eq!(ColdBootMode::parse("fast"), ColdBootMode::Fast);
+        assert_eq!(ColdBootMode::parse("unknown"), ColdBootMode::Fast);
+
+        assert_eq!(thread_slice_ms(1, false, ColdBootMode::Fast), SLICE_MS);
+        assert_eq!(thread_slice_ms(2, false, ColdBootMode::Fast), POST_BOOT_BG_SLICE_MS);
+        assert_eq!(thread_slice_ms(1, false, ColdBootMode::Balanced), 12);
+        assert_eq!(thread_slice_ms(2, false, ColdBootMode::Balanced), 20);
+        assert_eq!(thread_slice_ms(1, false, ColdBootMode::Smooth), 16);
+        assert_eq!(thread_slice_ms(2, false, ColdBootMode::Smooth), 8);
+
+        for mode in [ColdBootMode::Fast, ColdBootMode::Balanced, ColdBootMode::Smooth] {
+            assert_eq!(thread_slice_ms(1, true, mode), SLICE_MS);
+            assert_eq!(thread_slice_ms(2, true, mode), POST_BOOT_BG_SLICE_MS);
+        }
     }
 }

@@ -40,8 +40,8 @@ use crate::linker::{
 };
 use crate::profiler::BootProfiler;
 use crate::scheduler::{
-    run_main_thread, run_resumed_main_thread, GuestBackend, SharedHost, SnapshotConfig,
-    SNAP_OSD_ERR, SNAP_OSD_OK, SNAP_OSD_SAVING,
+    run_main_thread, run_resumed_main_thread, ColdBootMode, GuestBackend, SharedHost,
+    SnapshotConfig, SNAP_OSD_ERR, SNAP_OSD_OK, SNAP_OSD_SAVING,
 };
 use crate::wasm2c_backend::Wasm2cGuestLib;
 use crate::sdl2_ffi::{SdlLib, SDL_INIT_AUDIO, SDL_INIT_EVENTS, SDL_INIT_JOYSTICK, SDL_INIT_VIDEO};
@@ -203,6 +203,10 @@ struct Args {
     /// FPS cap scope: `guest` (cap guest FPS, keep 60 Hz cursor/OSK) or `both` (cap guest + GPU display).
     #[arg(long, default_value = "guest")]
     fps_cap_mode: String,
+
+    /// Cold-boot loading screen scheduling preset (`fast`, `balanced`, or `smooth`; `smooth` loads slightly slower).
+    #[arg(long, default_value = "fast")]
+    cold_boot_mode: String,
 
     /// Disable host-side C overrides (`overrides/src/*.c`) when running a `wasm2c` `.so` guest.
     #[arg(long, default_value_t = false)]
@@ -644,10 +648,12 @@ fn main() -> Result<()> {
     } else {
         Some(fps_cap)
     };
+    let cold_boot_mode = ColdBootMode::parse(&args.cold_boot_mode);
     println!(
-        "[boot] fps_cap={} mode={}",
+        "[boot] fps_cap={} mode={} cold_boot_mode={}",
         fps_cap,
-        fps_cap_mode.as_str()
+        fps_cap_mode.as_str(),
+        cold_boot_mode.as_str()
     );
 
     let headless_audio = audio_ring_opt.clone();
@@ -667,6 +673,7 @@ fn main() -> Result<()> {
         Arc::clone(&profiler),
         snapshot_cfg,
         guest_fps_cap,
+        cold_boot_mode,
         mono_offset_ms,
         already_restored,
     );

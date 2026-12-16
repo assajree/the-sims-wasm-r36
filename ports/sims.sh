@@ -61,6 +61,7 @@ SIMS_SWAP_AB="auto"
 SIMS_SHOW_FPS="0"
 SIMS_FPS_CAP="20"
 SIMS_FPS_CAP_MODE="guest"
+SIMS_COLD_BOOT_MODE="fast"
 SIMS_PROFILE="0"
 SIMS_SPLASH_SECONDS="30"
 SIMS_FONT_BOOST="0"
@@ -136,6 +137,7 @@ echo "Launching The Sims 1 (R36H Native ARM64, guest=$(basename "$GUEST_BIN"))..
     --pan-lod "$SIMS_PAN_LOD" \
     --fps-cap "$SIMS_FPS_CAP" \
     --fps-cap-mode "$SIMS_FPS_CAP_MODE" \
+    --cold-boot-mode "$SIMS_COLD_BOOT_MODE" \
     --controls-cfg "$GAMEDIR/controls.cfg" \
     "${EXTRA_ARGS[@]}" \
     >> "$LOG_FILE" 2>&1
