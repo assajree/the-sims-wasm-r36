@@ -26,6 +26,39 @@ static inline void sims_ptr_write_s32(void* p, int32_t v) {
     memcpy(p, &v, sizeof(v));
 }
 
+/* Exact replica of `0x005db3b0` (`std::vector<RECT>::erase`) on dominated slots in `[0..limit)`. */
+static inline void sims_dirty_rect_erase_dominated(
+    uint8_t* vec,
+    uint32_t* io_count,
+    uint32_t limit,
+    int32_t rl,
+    int32_t rt,
+    int32_t rr,
+    int32_t rb
+) {
+    uint32_t cur_count = *io_count;
+    uint32_t cur_limit = limit;
+    uint32_t i = 0u;
+    while (i < cur_limit) {
+        uint8_t* ep = vec + (size_t)i * 16u;
+        int32_t el = sims_ptr_read_s32(ep + 0u);
+        int32_t et = sims_ptr_read_s32(ep + 4u);
+        int32_t er = sims_ptr_read_s32(ep + 8u);
+        int32_t eb = sims_ptr_read_s32(ep + 12u);
+        if (rl <= el && rr >= er && rt <= et && rb >= eb) {
+            uint32_t tail = cur_count - i - 1u;
+            if (tail > 0u) {
+                memmove(ep, ep + 16u, (size_t)tail * 16u);
+            }
+            cur_count--;
+            cur_limit--;
+        } else {
+            i++;
+        }
+    }
+    *io_count = cur_count;
+}
+
 /* __thiscall: ECX=this, [esp+4]=const RECT* rect, ret 4, returns bool in AL */
 SIMS_OVERRIDE_FN(sims_override_dirty_rect_add) {
     uint32_t esp = REG_ESP(ctx);
@@ -124,26 +157,9 @@ SIMS_OVERRIDE_FN(sims_override_dirty_rect_add) {
 
     if (contained) {
         if (erased_count > 0u) {
-            /* Compact elements before `contained_at` and shift `[contained_at..count)` left. */
-            uint32_t dst_i = 0u;
-            for (uint32_t i = 0u; i < contained_at; ++i) {
-                const uint8_t* ep = vec + (size_t)i * 16u;
-                int32_t el = sims_ptr_read_s32(ep + 0u);
-                int32_t et = sims_ptr_read_s32(ep + 4u);
-                int32_t er = sims_ptr_read_s32(ep + 8u);
-                int32_t eb = sims_ptr_read_s32(ep + 12u);
-                if (!(rl <= el && rr >= er && rt <= et && rb >= eb)) {
-                    if (dst_i != i) {
-                        memcpy(vec + (size_t)dst_i * 16u, ep, 16u);
-                    }
-                    dst_i++;
-                }
-            }
-            uint32_t tail = count - contained_at;
-            if (tail > 0u && dst_i != contained_at) {
-                memmove(vec + (size_t)dst_i * 16u, vec + (size_t)contained_at * 16u, (size_t)tail * 16u);
-            }
-            uint32_t new_end = vec_begin + (dst_i + tail) * 16u;
+            uint32_t cur_count = count;
+            sims_dirty_rect_erase_dominated(vec, &cur_count, contained_at, rl, rt, rr, rb);
+            uint32_t new_end = vec_begin + cur_count * 16u;
             MEM_SET_U32(ctx, this_va + 4u, new_end);
         }
         SIMS_OV_HIT(SIMS_OV_DIRTY_RECT_ADD);
@@ -158,9 +174,11 @@ SIMS_OVERRIDE_FN(sims_override_dirty_rect_add) {
     int32_t next_pending = (int32_t)((uint32_t)new_pending + 1u);
     uint64_t new_end_64 = (uint64_t)vec_begin + (uint64_t)new_count * 16u;
 
-    /* Must have room in vector without reallocating AND must not trigger `0x005cce97` Optimize. */
+    /* Must have room for a full 16-byte RECT without reallocating AND must not trigger `0x005cce97` Optimize. */
     if (vec_begin == 0u
-        || new_end_64 >= (uint64_t)vec_cap
+        || vec_cap < vec_begin
+        || ((vec_cap - vec_begin) & 0xfu) != 0u
+        || new_end_64 + 16u > (uint64_t)vec_cap
         || next_pending > 8
         || new_end_64 + 16u > (uint64_t)SIMS_MEM_LEN(ctx)
         || !sims_disjoint_fixed((uint32_t)new_end_64, 16u, this_va, 0x14u)) {
@@ -170,20 +188,8 @@ SIMS_OVERRIDE_FN(sims_override_dirty_rect_add) {
     }
 
     if (erased_count > 0u) {
-        uint32_t dst_i = 0u;
-        for (uint32_t i = 0u; i < count; ++i) {
-            const uint8_t* ep = vec + (size_t)i * 16u;
-            int32_t el = sims_ptr_read_s32(ep + 0u);
-            int32_t et = sims_ptr_read_s32(ep + 4u);
-            int32_t er = sims_ptr_read_s32(ep + 8u);
-            int32_t eb = sims_ptr_read_s32(ep + 12u);
-            if (!(rl <= el && rr >= er && rt <= et && rb >= eb)) {
-                if (dst_i != i) {
-                    memcpy(vec + (size_t)dst_i * 16u, ep, 16u);
-                }
-                dst_i++;
-            }
-        }
+        uint32_t cur_count = count;
+        sims_dirty_rect_erase_dominated(vec, &cur_count, count, rl, rt, rr, rb);
     }
 
     uint32_t new_end = (uint32_t)new_end_64;

@@ -7106,14 +7106,15 @@ mod wasm2c_differential_tests {
             let (t_wt, a_wt) = setup_dirty_rect(&wt_mem, &[(0, 0, 100, 100)], 2, 8, (10, 10, 50, 50));
             let (t_w2c, a_w2c) = setup_dirty_rect(&w2c_mem, &[(0, 0, 100, 100)], 2, 8, (10, 10, 50, 50));
             assert_eq!(run_w2c_fn_ext(0x005c_ddcf, &a_w2c, t_w2c, 0, 0), run_wt_fn_ext(0x005c_ddcf, &a_wt, t_wt, 0, 0), "{mode_label}: 0x005cddcf contained");
-            // 9d: dominates earlier rect AND contained by later rect
-            let (t_wt, a_wt) = setup_dirty_rect(&wt_mem, &[(20, 20, 40, 40), (0, 0, 100, 100)], 2, 8, (12, 12, 60, 60));
-            let (t_w2c, a_w2c) = setup_dirty_rect(&w2c_mem, &[(20, 20, 40, 40), (0, 0, 100, 100)], 2, 8, (12, 12, 60, 60));
-            assert_eq!(run_w2c_fn_ext(0x005c_ddcf, &a_w2c, t_w2c, 0, 0), run_wt_fn_ext(0x005c_ddcf, &a_wt, t_wt, 0, 0), "{mode_label}: 0x005cddcf dom+contained");
-            // 9e: dominates existing + appends
-            let (t_wt, a_wt) = setup_dirty_rect(&wt_mem, &[(16, 16, 32, 32), (80, 80, 96, 96)], 2, 8, (8, 8, 40, 40));
-            let (t_w2c, a_w2c) = setup_dirty_rect(&w2c_mem, &[(16, 16, 32, 32), (80, 80, 96, 96)], 2, 8, (8, 8, 40, 40));
-            assert_eq!(run_w2c_fn_ext(0x005c_ddcf, &a_w2c, t_w2c, 0, 0), run_wt_fn_ext(0x005c_ddcf, &a_wt, t_wt, 0, 0), "{mode_label}: 0x005cddcf dom+append");
+            // 9d: dominates 2 earlier rects (interleaved with a kept rect) AND contained by later rect
+            // Verifies exact `0x5db3b0` sequential-erase parity even on vacated tail slots.
+            let (t_wt, a_wt) = setup_dirty_rect(&wt_mem, &[(20, 20, 40, 40), (200, 200, 220, 220), (30, 30, 50, 50), (0, 0, 100, 100)], 2, 8, (12, 12, 60, 60));
+            let (t_w2c, a_w2c) = setup_dirty_rect(&w2c_mem, &[(20, 20, 40, 40), (200, 200, 220, 220), (30, 30, 50, 50), (0, 0, 100, 100)], 2, 8, (12, 12, 60, 60));
+            assert_eq!(run_w2c_fn_ext(0x005c_ddcf, &a_w2c, t_w2c, 0, 0), run_wt_fn_ext(0x005c_ddcf, &a_wt, t_wt, 0, 0), "{mode_label}: 0x005cddcf multi-dom+contained");
+            // 9e: dominates 3 existing rects + appends
+            let (t_wt, a_wt) = setup_dirty_rect(&wt_mem, &[(16, 16, 32, 32), (20, 20, 28, 28), (12, 12, 24, 24), (80, 80, 96, 96)], 2, 8, (8, 8, 40, 40));
+            let (t_w2c, a_w2c) = setup_dirty_rect(&w2c_mem, &[(16, 16, 32, 32), (20, 20, 28, 28), (12, 12, 24, 24), (80, 80, 96, 96)], 2, 8, (8, 8, 40, 40));
+            assert_eq!(run_w2c_fn_ext(0x005c_ddcf, &a_w2c, t_w2c, 0, 0), run_wt_fn_ext(0x005c_ddcf, &a_wt, t_wt, 0, 0), "{mode_label}: 0x005cddcf multi-dom+append");
             // 9f: DF=1 fallback
             let (t_wt, a_wt) = setup_dirty_rect(&wt_mem, &[(0, 0, 16, 16)], 2, 8, (20, 10, 36, 40));
             let (t_w2c, a_w2c) = setup_dirty_rect(&w2c_mem, &[(0, 0, 16, 16)], 2, 8, (20, 10, 36, 40));
@@ -7228,6 +7229,20 @@ mod wasm2c_differential_tests {
                 run_wt_fn!(0x004b_d781, &a_fl_df_wt, 0x400),
                 "{mode_label}: 0x004bd781 DF=1 fallback"
             );
+            // Adversarial inverted horizontal clip rect (`clip_l + clip_r > spr_w` => `vis < 0`):
+            // must fall back cleanly without Phase 1 / Phase 2 `edi` divergence.
+            let a_fl_inv_wt = setup_zspr_flip(&wt_mem);
+            let a_fl_inv_w2c = setup_zspr_flip(&w2c_mem);
+            let inv_clip_va = a_fl_inv_wt[6];
+            put_u32(&wt_mem, inv_clip_va, 16);
+            put_u32(&wt_mem, inv_clip_va + 8, 16);
+            put_u32(&w2c_mem, inv_clip_va, 16);
+            put_u32(&w2c_mem, inv_clip_va + 8, 16);
+            assert_eq!(
+                run_w2c_fn(0x004b_d781, &a_fl_inv_w2c),
+                run_wt_fn!(0x004b_d781, &a_fl_inv_wt),
+                "{mode_label}: 0x004bd781 inverted clip (vis<0) fallback"
+            );
 
             let stats = overrides_stats();
             for &(va, expected_fast, expected_fb, expected_force_orig_fb) in &[
@@ -7237,12 +7252,12 @@ mod wasm2c_differential_tests {
                 (0x0049_f7a1u32, 1u64, 1u64, 2u64),
                 (0x0049_fac2u32, 1u64, 1u64, 2u64),
                 // In Mode A, `0x004bd781` ok dispatches directly to C helpers; in Mode B (`CALL_ORIG`),
-                // both `0x004bd781` cases run original wasm2c and invoke `0x004bcef1` and `0x004bd1e9`.
+                // `0x004bd781` ok + DF=1 run original wasm2c and invoke `0x004bcef1` and `0x004bd1e9`.
                 (0x004b_cef1u32, 8u64, 5u64, 14u64),
                 (0x004b_d1e9u32, 5u64, 1u64, 7u64),
                 (0x0049_911au32, 5u64, 1u64, 6u64),
                 (0x005c_ddcfu32, 5u64, 1u64, 6u64),
-                (0x004b_d781u32, 1u64, 1u64, 2u64),
+                (0x004b_d781u32, 1u64, 2u64, 3u64),
             ] {
                 let (_, name, fast, fb) = stats
                     .iter()

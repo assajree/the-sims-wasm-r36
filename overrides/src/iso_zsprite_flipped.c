@@ -213,6 +213,11 @@ SIMS_OVERRIDE_FN(sims_override_iso_zsprite_flipped_clipped) {
                     cur_z -= hb;
                     edi += hb;
                 }
+                if (vis < 0) {
+                    SIMS_OV_FALLBACK(SIMS_OV_ISO_ZSPRITE_FLIP_CLIP);
+                    CALL_ORIG();
+                    return;
+                }
                 if (vis >= 16) {
                     if (vis > 160) {
                         SIMS_OV_FALLBACK(SIMS_OV_ISO_ZSPRITE_FLIP_CLIP);
@@ -310,6 +315,11 @@ SIMS_OVERRIDE_FN(sims_override_iso_zsprite_flipped_clipped) {
                     cur_z -= hb;
                     edi += (uint32_t)head_skip * 3u;
                 }
+                if (vis < 0) {
+                    SIMS_OV_FALLBACK(SIMS_OV_ISO_ZSPRITE_FLIP_CLIP);
+                    CALL_ORIG();
+                    return;
+                }
                 if (vis >= 16) {
                     if (vis > 4096) {
                         SIMS_OV_FALLBACK(SIMS_OV_ISO_ZSPRITE_FLIP_CLIP);
@@ -389,6 +399,10 @@ SIMS_OVERRIDE_FN(sims_override_iso_zsprite_flipped_clipped) {
             || !sims_range_disjoint_fixed(&rle_range, ISO_ZALPHA_SCRATCH_BASE, ISO_ZALPHA_SCRATCH_SIZE)
             || !sims_disjoint_fixed(ISO_ZALPHA_SCRATCH_BASE, ISO_ZALPHA_SCRATCH_SIZE, pal_va, 512u)
             || !sims_disjoint_fixed(ISO_ZALPHA_SCRATCH_BASE, ISO_ZALPHA_SCRATCH_SIZE, z_lut_va, 512u)
+            || !sims_disjoint_fixed(ISO_ZALPHA_SCRATCH_BASE, ISO_ZALPHA_SCRATCH_SIZE, clip_rect, 16u)
+            || !sims_disjoint_fixed(ISO_ZALPHA_SCRATCH_BASE, ISO_ZALPHA_SCRATCH_SIZE, spr_hdr, 0x10u)
+            || !sims_disjoint_fixed(ISO_ZALPHA_SCRATCH_BASE, ISO_ZALPHA_SCRATCH_SIZE, dst_c_surf, 8u)
+            || !sims_disjoint_fixed(ISO_ZALPHA_SCRATCH_BASE, ISO_ZALPHA_SCRATCH_SIZE, dst_z_surf, 8u)
             || !sims_disjoint_fixed(ISO_ZALPHA_SCRATCH_BASE, ISO_ZALPHA_SCRATCH_SIZE, SIMS_ALPHA_LUT_BASE, SIMS_ALPHA_LUT_SIZE)) {
             SIMS_OV_FALLBACK(SIMS_OV_ISO_ZSPRITE_FLIP_CLIP);
             CALL_ORIG();
@@ -400,7 +414,11 @@ SIMS_OVERRIDE_FN(sims_override_iso_zsprite_flipped_clipped) {
             || !sims_range_disjoint_fixed(&dst_z_range, ISO_ZSPAN_SCRATCH_BASE, ISO_ZSPAN_SCRATCH_SIZE)
             || !sims_range_disjoint_fixed(&rle_range, ISO_ZSPAN_SCRATCH_BASE, ISO_ZSPAN_SCRATCH_SIZE)
             || !sims_disjoint_fixed(ISO_ZSPAN_SCRATCH_BASE, ISO_ZSPAN_SCRATCH_SIZE, pal_va, 512u)
-            || !sims_disjoint_fixed(ISO_ZSPAN_SCRATCH_BASE, ISO_ZSPAN_SCRATCH_SIZE, z_lut_va, 512u)) {
+            || !sims_disjoint_fixed(ISO_ZSPAN_SCRATCH_BASE, ISO_ZSPAN_SCRATCH_SIZE, z_lut_va, 512u)
+            || !sims_disjoint_fixed(ISO_ZSPAN_SCRATCH_BASE, ISO_ZSPAN_SCRATCH_SIZE, clip_rect, 16u)
+            || !sims_disjoint_fixed(ISO_ZSPAN_SCRATCH_BASE, ISO_ZSPAN_SCRATCH_SIZE, spr_hdr, 0x10u)
+            || !sims_disjoint_fixed(ISO_ZSPAN_SCRATCH_BASE, ISO_ZSPAN_SCRATCH_SIZE, dst_c_surf, 8u)
+            || !sims_disjoint_fixed(ISO_ZSPAN_SCRATCH_BASE, ISO_ZSPAN_SCRATCH_SIZE, dst_z_surf, 8u)) {
             SIMS_OV_FALLBACK(SIMS_OV_ISO_ZSPRITE_FLIP_CLIP);
             CALL_ORIG();
             return;
