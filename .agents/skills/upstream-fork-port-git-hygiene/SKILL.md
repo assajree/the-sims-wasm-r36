@@ -20,6 +20,7 @@ description: >-
   git checkout -b r36h-port
   ```
 - Keep `main` clean for `git fetch upstream && git merge upstream/main`; commit all port work on the dedicated branch (`r36h-port`).
+- **Archiving Rejected Prototypes**: Before reverting a failed/inconclusive experiment from the active port branch (`r36h-port`), branch off (`git checkout -b exp/<name>`), stage **only** the experiment files (leaving unrelated unstaged doc edits untouched), audit staged extensions, commit & push to `origin`, then `git checkout r36h-port` to revert cleanly while preserving unstaged docs and summarizing empirical findings in `KNOWLEDGE.md`.
 
 ## 2. Protecting Copyrighted & >100 MB Game Artifacts
 - **Never commit or push** retail game assets, compiled guest binaries derived from copyrighted executables (`.wasm`, `.cwasm`, `sims_guest.json`), or save data (`gamedata/`, `saves/`).

@@ -204,3 +204,16 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
 * **Wasmtime 51 `parallel-compilation` (`crates/native-host/Cargo.toml`, `compile_guest.rs`)**: Enabling `"wasmtime/parallel-compilation"` under the host-only `jit` feature + `config.parallel_compilation(true)` cut 8-core ARM64 `.cwasm` AOT (`89.33 MiB`) to **`38.39s`** (`46.47s` total) with **bit-exact** output (`0` Cranelift in `--no-default-features`).
 * **Docker `lld` Linker (`docker/Dockerfile.aarch64`, `docker/build-aarch64.sh`)**: Symlinks `aarch64-linux-gnu-ld.lld` & `/usr/aarch64-linux-gnu/bin/ld.lld -> /usr/bin/ld.lld`, passes `-C link-arg=-fuse-ld=lld` via Docker `ENV` (never `.cargo/config.toml`), producing **`6.9 MiB`** stripped `sims-r36h.aarch64` (`GLIBC <= 2.34`, `0` Cranelift).
 * **Fast Profile (`[profile.release-fast]`, `lto = false`, `codegen-units = 16`)**: Cuts `cargo test --profile release-fast --features jit` compile from `4m 03s` → `26.37s` and `compile_guest` to `3.42s`, keeping `--release` (`lto = "thin"`) intact for R36H benchmarks and releases.
+
+---
+
+## 8. True Parallel Cold-Boot Prototype Findings (Archived on `exp/parallel-cold-boot`)
+
+* **Experiment Scope (`exp/parallel-cold-boot`, commit `9d15d67`)**: Prototyped running `tid=1` (loading UI/marquee) and `tid>1` (`.far`/asset loader) concurrently on separate CPU cores during `!loader_finished` behind `--parallel-cold-boot` / `SIMS_PARALLEL_COLD_BOOT="0"`, using `core_lock: Mutex<()>` around host dispatches, `16 ms` main-thread pacing, and a quiesce barrier (`parallel_unparked_guests == 0`) to hand off back to cooperative `TurnScheduler` + `cs_mirror` before entering Neighborhood 1 / saving `warmboot.snap`.
+* **Empirical A/B Results (`sims_guest.{x86_64,aarch64}.so`, `--cold-boot-mode fast`, `--no-audio`)**:
+  * **x86_64 Headless (warm cache)**: Cooperative reached Neighborhood 1 at **`15.98s`** (`~7 FPS` loading) vs Parallel at **`20.07s`** (`~52 FPS` loading, `0` traps, clean `warmboot.snap` save & `497.8 ms` restore).
+  * **Real R36H (`RK3326`, `--headless-seconds 110`)**: Cooperative reached Neighborhood 1 at **`83.93s`** (`~12.8 FPS` loading, RSS `387.6 -> 235.9 MiB`) vs Parallel **`~58 FPS`** loading (`6,195 frames`, `0` traps) **but did not finish within `110s`** (projected `~150s`, `~1.85×` slower).
+* **Root Cause & ARM64 Risks**:
+  * **DDR3L Bandwidth & `core_lock` Contention**: `tid=1` blitting `Surface_Blt` at `~58 FPS` contends heavily with `tid=3` on both `core_lock` and RK3326 DDR3L memory bandwidth, nearly doubling total cold-boot time.
+  * **ARM64 Weak Memory Model**: Inline `Interlocked*` shims in `crates/compiler/src/translate/program/shims.rs` emit non-atomic `i32.load`/`i32.store` in precompiled `.so`/`.cwasm` artifacts without `dmb ish` barriers.
+* **Decision**: Reverted from `r36h-port` and archived on `origin/exp/parallel-cold-boot`. Cooperative time-slice tuning (`SIMS_COLD_BOOT_MODE="fast"|"balanced"|"smooth"`) already delivers `28–33 FPS` loading at only `+4.1s` (`83.06s` vs `78.98s`) with zero concurrency overhead or ARM64 memory-ordering risk. Future re-attempts should test `50–66 ms` (`15–20 FPS`) pacing first before investing in splitting `ddraw` locks or atomicizing inline shims.
