@@ -164,7 +164,7 @@ SIMS_AUDIO_RATE="44100"
 SIMS_CURSOR_SCALE="1.0"
 SIMS_CURSOR_SPEED="480"
 SIMS_SWAP_AB="auto"
-SIMS_SPLASH_SECONDS="30"
+SIMS_SPLASH_SECONDS="10"
 SIMS_FONT_BOOST="0"
 SIMS_SHOW_FPS="0"
 SIMS_FPS_CAP="30"
@@ -564,6 +564,7 @@ menu_settings() {
                 if run_menu "Nostalgic Splash Delay" "\nWarm-start splash screen duration (Start skips anytime):" "$SIMS_SPLASH_SECONDS" \
                     "0"  "0s (Instant entry to Neighborhood)" \
                     "5"  "5 seconds" \
+                    "10" "10 seconds (Default)" \
                     "15" "15 seconds" \
                     "30" "30 seconds (Classic)"; then
                     SIMS_SPLASH_SECONDS="$PICK"
@@ -619,7 +620,7 @@ menu_maintenance() {
                 SIMS_CURSOR_SCALE="1.0"
                 SIMS_CURSOR_SPEED="480"
                 SIMS_SWAP_AB="auto"
-                SIMS_SPLASH_SECONDS="30"
+                SIMS_SPLASH_SECONDS="10"
                 SIMS_FONT_BOOST="0"
                 SIMS_SHOW_FPS="0"
                 SIMS_FPS_CAP="30"

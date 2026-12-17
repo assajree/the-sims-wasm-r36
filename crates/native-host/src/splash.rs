@@ -315,8 +315,21 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
         'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
         'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         '*' => [0x00, 0x15, 0x0E, 0x1F, 0x0E, 0x15, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
         '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
         ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
         _ => [0x00; 7],
@@ -486,8 +499,18 @@ fn blit_strip_window(
     }
 }
 
-/// Display the nostalgic Makin' Magic splash screen + `loadloop.wav` music + smooth marquee
-/// for `seconds` seconds, or until the user presses `Start` (returns `true` if user requested quit).
+fn splash_env_ms(name: &str, default_ms: u64, min_ms: u64, max_ms: u64) -> f64 {
+    let ms = std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default_ms)
+        .clamp(min_ms, max_ms);
+    ms as f64 / 1000.0
+}
+
+/// Display the nostalgic Makin' Magic splash screen + `loadloop.wav` music + cold-boot-style
+/// centered marquee (`slide-in -> hold -> slide-out & handoff`) for `seconds` seconds, or until
+/// the user presses `Start` (returns `true` if user requested quit).
 #[allow(clippy::too_many_arguments)]
 pub fn run_nostalgic_splash(
     disp: &mut SdlGlesDisplay,
@@ -498,6 +521,7 @@ pub fn run_nostalgic_splash(
     save_dir: &Path,
     font_dir: Option<&Path>,
     lang: &str,
+    backend_tag: &str,
     seconds: u64,
 ) -> bool {
     if seconds == 0 {
@@ -515,18 +539,25 @@ pub fn run_nostalgic_splash(
         None
     };
 
-    let (marquee_strip, hint_strip) = if let Some(ref tr) = thai_renderer {
-        let joined = format!("{}     •", PHRASES_TH.join("     •     "));
+    let ver_text = format!("v{} ({backend_tag})", env!("CARGO_PKG_VERSION"));
+    // Always use the ASCII 5x7 bitmap font for the version badge because
+    // NotoLoopedThai-Regular.ttf is Thai-only and renders Latin/digits as `.notdef` boxes.
+    let ver_strip = render_bitmap_strip(&ver_text, 2);
+    let (phrase_strips, hint_strip) = if let Some(ref tr) = thai_renderer {
+        let strips: Vec<AlphaStrip> = PHRASES_TH
+            .iter()
+            .map(|p| render_ttf_strip(tr, p, 16, false, 0))
+            .collect();
         (
-            render_ttf_strip(tr, &joined, 22, false, 56),
-            render_ttf_strip(tr, "กดปุ่ม สตาร์ท เพื่อข้าม", 15, false, 0),
+            strips,
+            render_ttf_strip(tr, "กดปุ่ม สตาร์ท เพื่อข้าม", 14, false, 0),
         )
     } else {
-        let joined = format!("{}     *     ", PHRASES_EN.join("     *     "));
-        (
-            render_bitmap_strip(&joined, 2),
-            render_bitmap_strip("[START] Skip", 1),
-        )
+        let strips: Vec<AlphaStrip> = PHRASES_EN
+            .iter()
+            .map(|p| render_bitmap_strip(p, 2))
+            .collect();
+        (strips, render_bitmap_strip("[START] Skip", 1))
     };
 
     let mut wav = WavLoop::load(game_dir);
@@ -543,18 +574,58 @@ pub fn run_nostalgic_splash(
         cam: FrameCameraMeta::default(),
     };
 
+    // Draw static overlays once onto `frame.pixels`:
+    // 1) Centered skip hint at cold-boot copyright Y position.
+    let hint_y = if thai_renderer.is_some() { 534 } else { 538 };
+    let hint_x = 800usize.saturating_sub(hint_strip.width) / 2;
+    blit_strip_window(
+        &mut frame.pixels,
+        &hint_strip,
+        0,
+        hint_x,
+        (hint_x + hint_strip.width + 2).min(800),
+        hint_y,
+        (195, 208, 238),
+        (10, 14, 40),
+        0,
+        false,
+    );
+
+    // 2) Top-left version + backend badge (14px bitmap font).
+    let ver_y = 14usize;
+    let ver_x = 16usize;
+    blit_strip_window(
+        &mut frame.pixels,
+        &ver_strip,
+        0,
+        ver_x,
+        (ver_x + ver_strip.width + 2).min(800),
+        ver_y,
+        (195, 208, 238),
+        (10, 14, 40),
+        0,
+        false,
+    );
+
     // Clear any stale Start press from playfe launcher button release.
     let _ = input_state.take_start_pressed();
 
     let total_dur = Duration::from_secs(seconds);
+    let slide_s = splash_env_ms("SIMS_SPLASH_SLIDE_MS", 1800, 100, 5000);
+    let hold_s = splash_env_ms("SIMS_SPLASH_HOLD_MS", 1500, 0, 10000);
     let t0 = Instant::now();
-    let band_y0 = 532usize;
+    let marquee_y: usize = if thai_renderer.is_some() { 570 } else { 572 };
+    let band_y0 = marquee_y.saturating_sub(4);
     let band_byte_start = band_y0 * 800 * 2;
-    let marquee_y = if thai_renderer.is_some() { 540 } else { 548 };
-    let hint_y = if thai_renderer.is_some() { 574 } else { 580 };
-    let hint_x = 788usize.saturating_sub(hint_strip.width);
+    let win_x0 = 24usize;
+    let win_x1 = 776usize;
+    let center_x = ((win_x0 + win_x1) / 2) as f64;
+    let n_phrases = phrase_strips.len();
 
-    println!("[splash] showing nostalgic splash for {seconds}s (press Start to skip)");
+    println!(
+        "[splash] showing nostalgic splash for {seconds}s (slide={:.2}s, hold={:.2}s, press Start to skip)",
+        slide_s, hold_s
+    );
 
     loop {
         let elapsed = t0.elapsed();
@@ -593,37 +664,61 @@ pub fn run_nostalgic_splash(
             }
         }
 
-        // Restore only the bottom marquee band (y = 532..600) instead of all 960 KiB.
+        // Restore only the bottom marquee band (below centered hint) instead of all 960 KiB.
         frame.pixels[band_byte_start..].copy_from_slice(&base_pixels[band_byte_start..]);
 
-        // Smooth right-to-left scrolling marquee (~110 px/s) starting from right edge.
-        let scroll_x = (elapsed.as_secs_f64() * 110.0) as i32 - 680;
-        blit_strip_window(
-            &mut frame.pixels,
-            &marquee_strip,
-            scroll_x,
-            24,
-            776,
-            marquee_y,
-            (255, 255, 255),
-            (12, 16, 48),
-            24,
-            true,
-        );
-
-        // Subtle bottom-right skip hint.
-        blit_strip_window(
-            &mut frame.pixels,
-            &hint_strip,
-            0,
-            hint_x,
-            792,
-            hint_y,
-            (185, 200, 235),
-            (10, 14, 40),
-            0,
-            false,
-        );
+        // Cold-boot-style marquee: slide in from right -> hold centered -> slide out left as next enters.
+        if n_phrases > 0 {
+            let es = elapsed.as_secs_f64();
+            let cycle = hold_s + slide_s;
+            let draw_at_x = |buf: &mut [u8], strip: &AlphaStrip, dst_x: f64| {
+                let scroll_x = (win_x0 as i32) - (dst_x.round() as i32);
+                blit_strip_window(
+                    buf,
+                    strip,
+                    scroll_x,
+                    win_x0,
+                    win_x1,
+                    marquee_y,
+                    (255, 255, 255),
+                    (12, 16, 48),
+                    24,
+                    false,
+                );
+            };
+            if es < slide_s {
+                let p = (es / slide_s).clamp(0.0, 1.0);
+                let s0 = &phrase_strips[0];
+                let x_in = win_x1 as f64;
+                let x_center = center_x - (s0.width as f64) * 0.5;
+                draw_at_x(&mut frame.pixels, s0, x_in + (x_center - x_in) * p);
+            } else if cycle > 0.0 {
+                let t = es - slide_s;
+                let idx = ((t / cycle) as usize) % n_phrases;
+                let phase_t = t - ((t / cycle).floor() * cycle);
+                let curr = &phrase_strips[idx];
+                let curr_center = center_x - (curr.width as f64) * 0.5;
+                if phase_t < hold_s {
+                    draw_at_x(&mut frame.pixels, curr, curr_center);
+                } else {
+                    let p = ((phase_t - hold_s) / slide_s).clamp(0.0, 1.0);
+                    let curr_out = (win_x0 as f64) - (curr.width as f64);
+                    draw_at_x(
+                        &mut frame.pixels,
+                        curr,
+                        curr_center + (curr_out - curr_center) * p,
+                    );
+                    let next = &phrase_strips[(idx + 1) % n_phrases];
+                    let x_in = win_x1 as f64;
+                    let next_center = center_x - (next.width as f64) * 0.5;
+                    draw_at_x(
+                        &mut frame.pixels,
+                        next,
+                        x_in + (next_center - x_in) * p,
+                    );
+                }
+            }
+        }
 
         frame.seq += 1;
         disp.present(&frame, [0.0, 0.0, 1.0, 1.0], GpuPanParams::default(), None, None);

@@ -12,6 +12,8 @@ Entries are written in plain, player-friendly English for use in release notes.
 - Replaced the horizontal `y=500` GPU Smooth Pan split with True Curved-HUD separation (`op=46` clean World capture, `op=47` atomic frame publish, ARM64 NEON pixel-exact HUD mask + 3×3 hole-fill, and single-pass 3-texture Mali-G31 GLES2 compositing) supporting Full and Compact HUDs across Live/Buy/Build/Options (kept opt-in with `SIMS_GPU_SMOOTH_PAN="0"` default).
 - Aligned `ports/sims.sh` fallback `SIMS_FPS_CAP="20"` with `sims.cfg` and updated CI/install docs for dual-backend (`.so` / `.cwasm`) support.
 - Added configurable `SIMS_COLD_BOOT_MODE` (`smooth` `12/20 ms` default, `fast` `8/50 ms`) in `sims.cfg`, `sims.sh`, `Sims_Config.sh`, and `--cold-boot-mode`, and honored `SIMS_FPS_CAP` during cold-boot loading while yielding idle time to the background loader.
+- Redesigned the nostalgic warm-start splash screen (`splash.rs`) to match cold-boot styling: 16px caption font without bullet separators, slide-in/hold/slide-out handoff marquee (`SIMS_SPLASH_SLIDE_MS=1800` / `SIMS_SPLASH_HOLD_MS=1500` tunable in `sims.cfg`), centered skip hint, and a top-left version/backend badge (`v<version> (so|cwasm)`).
+- Added `10s (Default)` option to `Sims_Config.sh` (`SPLASH`) and changed the default `SIMS_SPLASH_SECONDS` from `30` to `10` across `sims.cfg`, `sims.sh`, and `Sims_Config.sh`.
 
 ## [0.4.0] - 2026-12-16
 

@@ -63,7 +63,9 @@ SIMS_FPS_CAP="20"
 SIMS_FPS_CAP_MODE="guest"
 SIMS_COLD_BOOT_MODE="smooth"
 SIMS_PROFILE="0"
-SIMS_SPLASH_SECONDS="30"
+SIMS_SPLASH_SECONDS="10"
+SIMS_SPLASH_SLIDE_MS="1800"
+SIMS_SPLASH_HOLD_MS="1500"
 SIMS_FONT_BOOST="0"
 SIMS_PAN_MODE="smooth"
 SIMS_PAN_SPEED="320"
@@ -76,6 +78,7 @@ if [ -f "$GAMEDIR/sims.cfg" ]; then
     # shellcheck disable=SC1091
     source "$GAMEDIR/sims.cfg"
 fi
+export SIMS_SPLASH_SLIDE_MS SIMS_SPLASH_HOLD_MS
 
 # Select guest backend binary:
 #   "auto"     -> prefer sims_guest.aarch64.so (wasm2c native) if present, else sims_guest.aarch64.cwasm

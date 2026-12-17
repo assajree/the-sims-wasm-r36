@@ -616,6 +616,13 @@ fn main() -> Result<()> {
 
     // Optional nostalgic Makin' Magic splash + loadloop.wav when warm-starting from snapshot.
     if already_restored && args.splash_seconds > 0 {
+        let backend_tag = if is_wasm2c_backend {
+            "so"
+        } else if guest_ext == "wasm" {
+            "wasm"
+        } else {
+            "cwasm"
+        };
         if let (Some(disp), Some(inp)) = (display_opt.as_mut(), sdl_input_state.as_mut()) {
             let user_quit = splash::run_nostalgic_splash(
                 disp,
@@ -626,6 +633,7 @@ fn main() -> Result<()> {
                 &args.save_dir,
                 args.font_dir.as_deref(),
                 &args.lang,
+                backend_tag,
                 args.splash_seconds,
             );
             if user_quit {
