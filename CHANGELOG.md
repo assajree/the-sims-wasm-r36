@@ -6,9 +6,12 @@ Entries are written in plain, player-friendly English for use in release notes.
 ## [Unreleased]
 
 ### Added
+- Thai Kedmanee 13-column layout in the On-Screen Keyboard (`osk.rs`) with `NotoLoopedThai-Regular.ttf` keycap rendering, `CP874` `WM_CHAR` injection, `Select` / `TH/EN` language toggle, and a Dark Blue The Sims 1 visual theme.
 - Built-in sharded `wasm2c` + C-override patcher (`wasm2c_builder.rs`) inside `sims-builder` (`--backend auto|wasm2c|cwasm|both`), enabling Windows Drag & Drop and Linux single-command `sims_guest.aarch64.so` builds with a portable `toolchain/` kit (no Docker or Python required).
 
 ### Improved
+- Changed `L1`/`R1` (`SpeedDown`/`SpeedUp`) to wrap cleanly across speeds `1 ↔ 2 ↔ 3` (`1→2→3→1` / `3→2→1→3`, skipping Pause `P`, which remains on `Start`).
+- Reorganized gamepad mappings and `Select` hotkeys: removed Build/Buy mode button mappings (`X` = Floor Up/Down, `Y` = Hold Cursor Slow precision at constant `SIMS_SLOW_MOUSE_SPEED="224"` px/s with `CURSOR SLOW` OSD, `L3` = permanent 2-tier `NORMAL`/`FAST` cursor speed toggle persisted to `sims.cfg`), `Select + Y` = 1:1 Pixel Zoom with OSD (without cursor speed slowdown), and `Select + R3` = runtime FPS overlay toggle.
 - Replaced the horizontal `y=500` GPU Smooth Pan split with True Curved-HUD separation (`op=46` clean World capture, `op=47` atomic frame publish, ARM64 NEON pixel-exact HUD mask + 3×3 hole-fill, and single-pass 3-texture Mali-G31 GLES2 compositing) supporting Full and Compact HUDs across Live/Buy/Build/Options (kept opt-in with `SIMS_GPU_SMOOTH_PAN="0"` default).
 - Aligned `ports/sims.sh` fallback `SIMS_FPS_CAP="20"` with `sims.cfg` and updated CI/install docs for dual-backend (`.so` / `.cwasm`) support.
 - Added configurable `SIMS_COLD_BOOT_MODE` (`smooth` `12/20 ms` default, `fast` `8/50 ms`) in `sims.cfg`, `sims.sh`, `Sims_Config.sh`, and `--cold-boot-mode`, and honored `SIMS_FPS_CAP` during cold-boot loading while yielding idle time to the background loader.

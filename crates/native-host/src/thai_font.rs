@@ -313,6 +313,71 @@ impl ThaiTextRenderer {
         (glyphs, pen_x)
     }
 
+    /// Rasterize a single Unicode glyph centered inside `(box_x, box_y, box_w, box_h)`
+    /// on an RGBA8 buffer (used for Thai keycap labels on the OSK).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_centered_glyph(
+        &self,
+        ch: char,
+        px_size: f32,
+        dst: &mut [u8],
+        buf_w: usize,
+        buf_h: usize,
+        box_x: usize,
+        box_y: usize,
+        box_w: usize,
+        box_h: usize,
+        fg: [u8; 4],
+    ) -> bool {
+        let (face, used_bold) = self.face(false);
+        let Some(gid) = face.glyph_index(ch) else {
+            return false;
+        };
+        if gid.0 == 0 {
+            return false;
+        }
+        let upem = face.units_per_em().max(1) as f32;
+        let scale = px_size / upem;
+        let glyph = self.rasterize_glyph(&face, used_bold, gid.0, px_size, scale);
+        if glyph.width == 0 || glyph.height == 0 {
+            return false;
+        }
+        let gw = glyph.width as usize;
+        let gh = glyph.height as usize;
+        let ox = box_x + box_w.saturating_sub(gw) / 2;
+        let oy = box_y + box_h.saturating_sub(gh) / 2;
+        let fg_a = fg[3] as u32;
+        for gy in 0..gh {
+            let py = oy + gy;
+            if py >= buf_h {
+                break;
+            }
+            for gx in 0..gw {
+                let px = ox + gx;
+                if px >= buf_w {
+                    break;
+                }
+                let a = (glyph.alpha[gy * gw + gx] as u32 * fg_a + 127) / 255;
+                if a == 0 {
+                    continue;
+                }
+                let off = (py * buf_w + px) * 4;
+                if a >= 255 {
+                    dst[off..off + 4].copy_from_slice(&[fg[0], fg[1], fg[2], 255]);
+                } else {
+                    let inv = 255 - a;
+                    dst[off] = ((fg[0] as u32 * a + dst[off] as u32 * inv + 127) / 255) as u8;
+                    dst[off + 1] =
+                        ((fg[1] as u32 * a + dst[off + 1] as u32 * inv + 127) / 255) as u8;
+                    dst[off + 2] =
+                        ((fg[2] as u32 * a + dst[off + 2] as u32 * inv + 127) / 255) as u8;
+                    dst[off + 3] = 255;
+                }
+            }
+        }
+        true
+    }
+
     fn measure_width(&self, face: &Face<'_>, text: &str, scale: f32) -> f32 {
         if text.is_empty() {
             return 0.0;

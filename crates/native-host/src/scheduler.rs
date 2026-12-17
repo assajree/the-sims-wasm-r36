@@ -622,6 +622,9 @@ impl SharedHost {
                 InputEvent::Key { vk, down, repeat } => {
                     let _ = core.kernel.key_input(vk, down, repeat);
                 }
+                InputEvent::Char { ch } => {
+                    let _ = core.kernel.char_input(ch);
+                }
             }
         }
 

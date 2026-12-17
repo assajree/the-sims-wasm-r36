@@ -57,6 +57,9 @@ SIMS_FILTER="linear"
 SIMS_AUDIO_RATE="44100"
 SIMS_CURSOR_SCALE="1.0"
 SIMS_CURSOR_SPEED="480"
+SIMS_CURSOR_SPEED_NORMAL="480"
+SIMS_CURSOR_SPEED_FAST="640"
+SIMS_SLOW_MOUSE_SPEED="224"
 SIMS_SWAP_AB="auto"
 SIMS_SHOW_FPS="0"
 SIMS_FPS_CAP="20"
@@ -133,6 +136,9 @@ echo "Launching The Sims 1 (R36H Native ARM64, guest=$(basename "$GUEST_BIN"))..
     --audio-rate "$SIMS_AUDIO_RATE" \
     --cursor-scale "$SIMS_CURSOR_SCALE" \
     --cursor-speed "$SIMS_CURSOR_SPEED" \
+    --cursor-speed-normal "$SIMS_CURSOR_SPEED_NORMAL" \
+    --cursor-speed-fast "$SIMS_CURSOR_SPEED_FAST" \
+    --slow-mouse-speed "$SIMS_SLOW_MOUSE_SPEED" \
     --swap-ab "$SIMS_SWAP_AB" \
     --pan-mode "$SIMS_PAN_MODE" \
     --pan-speed "$SIMS_PAN_SPEED" \
@@ -142,6 +148,7 @@ echo "Launching The Sims 1 (R36H Native ARM64, guest=$(basename "$GUEST_BIN"))..
     --fps-cap-mode "$SIMS_FPS_CAP_MODE" \
     --cold-boot-mode "$SIMS_COLD_BOOT_MODE" \
     --controls-cfg "$GAMEDIR/controls.cfg" \
+    --sims-cfg "$GAMEDIR/sims.cfg" \
     "${EXTRA_ARGS[@]}" \
     >> "$LOG_FILE" 2>&1
 

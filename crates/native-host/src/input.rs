@@ -5,21 +5,24 @@
 //! - Right Stick (`a2/a3`)    -> Camera Pan (Arrow Keys: Up/Down/Left/Right)
 //! - `b1` = A (East  / 305)   -> Left Mouse Click (hold to drag)
 //! - `b0` = B (South / 304)   -> Right Mouse Click / Cancel
-//! - `b2` = X (North / 307)   -> Toggle Build Mode (`F3` <-> `F1` Live)
-//! - `b3` = Y (West  / 308)   -> Toggle Buy Mode (`F2` <-> `F1` Live)
-//! - `b4` = L1 / `b5` = R1    -> Game Speed Down (`3->2->1->P`) / Up (`P->1->2->3`)
+//! - `b2` = X (North / 307)   -> Floor Up/Down toggle (`PageUp` / `PageDown`)
+//! - `b3` = Y (West  / 308)   -> Slow Mouse (Hold for precision + OSD)
+//! - `b4` = L1 / `b5` = R1    -> Game Speed Down (`3->2->1->3`) / Up (`1->2->3->1`)
 //! - `b6` = L2 / `b7` = R2    -> Wall Mode Up (`Home`) / Down (`End`)
 //! - `b8..b11` = D-Pad        -> Camera Panel (Up/Down = Zoom `+`/`-`, Left/Right = Rotate `,`/`.`)
 //! - `b12` = Select           -> `Space` (Switch Sim / Rotate Object)
 //! - `b13` = Start            -> `P` (Pause / Resume) & Skip Nostalgic Splash
 //! - `Select + Start`         -> Clean Quit
 //! - `Select + L2`            -> Manual Warm-Start Snapshot (`warmboot.snap`)
-//! - `b14` = L3               -> Floor Up/Down toggle (`PageUp` / `PageDown`)
-//! - `b15` = R3               -> Toggle On-Screen Keyboard (`Select + R3` = 1:1 Pixel Zoom)
+//! - `Select + Y`             -> Toggle 1:1 Pixel Zoom + OSD
+//! - `Select + R3`            -> Toggle Guest FPS Overlay
+//! - `b14` = L3               -> Permanent Cursor Speed Toggle (`NORMAL` / `FAST`, persisted to `sims.cfg`)
+//! - `b15` = R3               -> Toggle On-Screen Keyboard
 
 use crate::osk::{OskOverlay, OskPressAction, OskState, VK_BACK, VK_RETURN, VK_SHIFT};
 use crate::sdl2_ffi::*;
 use crate::smooth_pan::SmoothPanState;
+use crate::thai_font::ThaiTextRenderer;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -38,8 +41,6 @@ const VK_2: u32 = 0x32;
 const VK_3: u32 = 0x33;
 const VK_P: u32 = 0x50;
 const VK_F1: u32 = 0x70;
-const VK_F2: u32 = 0x71;
-const VK_F3: u32 = 0x72;
 const VK_OEM_PLUS: u32 = 0xBB; // Zoom In
 const VK_OEM_COMMA: u32 = 0xBC; // Rotate Left
 const VK_OEM_MINUS: u32 = 0xBD; // Zoom Out
@@ -52,9 +53,8 @@ const HAT_LEFT: u8 = 0x08;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PadAction {
-    BuildMode,
-    BuyMode,
-    ModeCycle,
+    SlowMouse,
+    CursorSpeedCycle,
     SpeedDown,
     SpeedUp,
     WallDown,
@@ -75,9 +75,8 @@ pub enum PadAction {
 impl PadAction {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "build_mode" => Some(Self::BuildMode),
-            "buy_mode" => Some(Self::BuyMode),
-            "mode_cycle" => Some(Self::ModeCycle),
+            "slow_mouse" | "precision" => Some(Self::SlowMouse),
+            "cursor_speed" | "speed_cycle" => Some(Self::CursorSpeedCycle),
             "speed_down" => Some(Self::SpeedDown),
             "speed_up" => Some(Self::SpeedUp),
             "wall_down" => Some(Self::WallDown),
@@ -115,13 +114,13 @@ pub struct PadBindings {
 impl Default for PadBindings {
     fn default() -> Self {
         Self {
-            x: PadAction::BuildMode,
-            y: PadAction::BuyMode,
+            x: PadAction::FloorToggle,
+            y: PadAction::SlowMouse,
             l1: PadAction::SpeedDown,
             r1: PadAction::SpeedUp,
             l2: PadAction::WallUp,
             r2: PadAction::WallDown,
-            l3: PadAction::FloorToggle,
+            l3: PadAction::CursorSpeedCycle,
             r3: PadAction::OnScreenKeyboard,
             select: PadAction::SwitchSim,
             start: PadAction::PlayPause,
@@ -208,6 +207,7 @@ impl PadBindings {
 pub enum InputEvent {
     Mouse { x: i32, y: i32, buttons: u32 },
     Key { vk: u32, down: bool, repeat: bool },
+    Char { ch: u32 },
 }
 
 pub struct InputQueue {
@@ -259,6 +259,11 @@ pub struct SdlInputState {
     cursor_x: f32,
     cursor_y: f32,
     cursor_speed: f32,
+    cursor_speeds: [f32; 2],
+    cursor_speed_tier: usize,
+    slow_mouse_speed: f32,
+    slow_mouse_held: bool,
+    sims_cfg_path: Option<std::path::PathBuf>,
     stick_lx: f32,
     stick_ly: f32,
     stick_rx: f32,
@@ -278,8 +283,10 @@ pub struct SdlInputState {
     btn_start: bool,
     select_combo_used: bool,
     start_combo_used: bool,
+    combo_suppressed_mask: u16,
     start_just_pressed: bool,
     manual_snap_requested: bool,
+    pending_status_osd: Option<String>,
     /// `0=Pause, 1=Speed1, 2=Speed2, 3=Speed3`
     game_speed: u8,
     /// Last non-paused play speed (`1`, `2`, or `3`) restored when resuming via Start.
@@ -302,6 +309,36 @@ pub struct SdlInputState {
     osk_nav_timer: f32,
     pub zoom_1x1: bool,
     pub linear_filter: bool,
+    pub show_fps: bool,
+}
+
+const CURSOR_TIER_LABELS: [&str; 2] = ["NORMAL", "FAST"];
+
+#[inline]
+fn clamp_cursor_presets(presets: [f32; 2]) -> [f32; 2] {
+    [
+        presets[0].clamp(120.0, 1200.0),
+        presets[1].clamp(120.0, 1200.0),
+    ]
+}
+
+fn resolve_initial_cursor_speed(initial: f32, presets: [f32; 2]) -> (f32, usize) {
+    let clamped = initial.clamp(120.0, 1200.0);
+    if let Some((idx, _)) = presets
+        .iter()
+        .enumerate()
+        .find(|(_, p)| (*p - clamped).abs() <= 1.0)
+    {
+        return (presets[idx], idx);
+    }
+    // Custom initial speed: keep it active and toggle to FAST (1) on first L3 press.
+    (clamped, 0)
+}
+
+#[inline]
+fn next_cursor_speed_tier(tier: usize, presets: [f32; 2]) -> (usize, f32, &'static str) {
+    let next = (tier + 1) % 2;
+    (next, presets[next], CURSOR_TIER_LABELS[next])
 }
 
 /// Resolve whether `B` (`b0`) or `A` (`b1`) acts as OK / Left Mouse Click.
@@ -381,6 +418,12 @@ impl SdlInputState {
         sdl: Arc<SdlLib>,
         linear_filter: bool,
         cursor_speed: f32,
+        cursor_presets: [f32; 2],
+        slow_mouse_speed: f32,
+        sims_cfg_path: Option<&std::path::Path>,
+        show_fps: bool,
+        initial_thai_osk: bool,
+        thai_font: Option<Arc<ThaiTextRenderer>>,
         swap_ab_mode: &str,
         controls_cfg: Option<&std::path::Path>,
         smooth_pan: Arc<SmoothPanState>,
@@ -414,6 +457,9 @@ impl SdlInputState {
                 }
             }
         }
+        let cursor_speeds = clamp_cursor_presets(cursor_presets);
+        let (active_cursor_speed, cursor_speed_tier) =
+            resolve_initial_cursor_speed(cursor_speed, cursor_speeds);
         Self {
             sdl,
             joystick,
@@ -421,7 +467,12 @@ impl SdlInputState {
             guest_h: 600.0,
             cursor_x: 400.0,
             cursor_y: 300.0,
-            cursor_speed: cursor_speed.clamp(120.0, 1200.0),
+            cursor_speed: active_cursor_speed,
+            cursor_speeds,
+            cursor_speed_tier,
+            slow_mouse_speed: slow_mouse_speed.clamp(60.0, 1200.0),
+            slow_mouse_held: false,
+            sims_cfg_path: sims_cfg_path.map(std::path::Path::to_path_buf),
             stick_lx: 0.0,
             stick_ly: 0.0,
             stick_rx: 0.0,
@@ -440,15 +491,17 @@ impl SdlInputState {
             btn_start: false,
             select_combo_used: false,
             start_combo_used: false,
+            combo_suppressed_mask: 0,
             start_just_pressed: false,
             manual_snap_requested: false,
+            pending_status_osd: None,
             game_speed: 1,
             last_play_speed: 1,
             ui_mode: 0,
             upper_floor: false,
             bindings,
             pending_keys: Vec::with_capacity(8),
-            osk: OskState::new(),
+            osk: OskState::new(initial_thai_osk, thai_font),
             osk_dpad_mask: 0,
             osk_stick_dx: 0,
             osk_stick_dy: 0,
@@ -457,6 +510,7 @@ impl SdlInputState {
             osk_nav_timer: 0.0,
             zoom_1x1: false,
             linear_filter,
+            show_fps,
         }
     }
 
@@ -626,6 +680,9 @@ impl SdlInputState {
                 OskPressAction::Tap { vk, with_shift } => {
                     self.schedule_osk_tap(vk, with_shift, queue);
                 }
+                OskPressAction::Char { ch } => {
+                    queue.push(InputEvent::Char { ch });
+                }
                 OskPressAction::TapAndClose { vk } => {
                     self.schedule_osk_tap(vk, false, queue);
                 }
@@ -714,6 +771,17 @@ impl SdlInputState {
                     });
                 }
             }
+            PadAction::SlowMouse => {
+                let held = down && !is_tap;
+                if self.slow_mouse_held != held {
+                    self.slow_mouse_held = held;
+                    self.pending_status_osd = Some(if held {
+                        "CURSOR SLOW".to_string()
+                    } else {
+                        String::new()
+                    });
+                }
+            }
             PadAction::WallUp => {
                 if is_tap {
                     self.schedule_tap(VK_HOME, 0.0, 0.08, queue);
@@ -730,48 +798,18 @@ impl SdlInputState {
                     return;
                 }
                 match action {
-                    PadAction::BuildMode => {
-                        if self.ui_mode == 2 {
-                            self.ui_mode = 0;
-                            self.schedule_tap(VK_F1, 0.0, 0.08, queue);
-                        } else {
-                            self.ui_mode = 2;
-                            self.schedule_tap(VK_F3, 0.0, 0.08, queue);
-                        }
-                    }
-                    PadAction::BuyMode => {
-                        if self.ui_mode == 1 {
-                            self.ui_mode = 0;
-                            self.schedule_tap(VK_F1, 0.0, 0.08, queue);
-                        } else {
-                            self.ui_mode = 1;
-                            self.schedule_tap(VK_F2, 0.0, 0.08, queue);
-                        }
-                    }
-                    PadAction::ModeCycle => {
-                        self.ui_mode = (self.ui_mode + 1) % 3;
-                        let vk = match self.ui_mode {
-                            0 => VK_F1,
-                            1 => VK_F2,
-                            _ => VK_F3,
-                        };
-                        self.schedule_tap(vk, 0.0, 0.08, queue);
+                    PadAction::CursorSpeedCycle => {
+                        self.cycle_cursor_speed();
                     }
                     PadAction::SpeedDown => {
-                        if self.game_speed > 0 {
-                            self.game_speed -= 1;
-                            if self.game_speed >= 1 {
-                                self.last_play_speed = self.game_speed;
-                            }
-                            self.emit_game_speed(0.0, queue);
-                        }
+                        self.game_speed = next_game_speed_down(self.game_speed);
+                        self.last_play_speed = self.game_speed;
+                        self.emit_game_speed(0.0, queue);
                     }
                     PadAction::SpeedUp => {
-                        if self.game_speed < 3 {
-                            self.game_speed += 1;
-                            self.last_play_speed = self.game_speed;
-                            self.emit_game_speed(0.0, queue);
-                        }
+                        self.game_speed = next_game_speed_up(self.game_speed);
+                        self.last_play_speed = self.game_speed;
+                        self.emit_game_speed(0.0, queue);
                     }
                     PadAction::FloorToggle => {
                         self.upper_floor = !self.upper_floor;
@@ -822,6 +860,46 @@ impl SdlInputState {
     /// Consume a pending manual snapshot hotkey request (`Select + L2`).
     pub fn take_manual_snap_request(&mut self) -> bool {
         std::mem::take(&mut self.manual_snap_requested)
+    }
+
+    /// Consume a pending top-left status OSD message triggered by an input hotkey.
+    pub fn take_status_osd(&mut self) -> Option<String> {
+        self.pending_status_osd.take()
+    }
+
+    fn cycle_cursor_speed(&mut self) {
+        let (tier, speed, label) =
+            next_cursor_speed_tier(self.cursor_speed_tier, self.cursor_speeds);
+        self.cursor_speed_tier = tier;
+        self.cursor_speed = speed;
+        self.pending_status_osd = Some(format!("CURSOR {label}"));
+        if let Some(ref cfg_path) = self.sims_cfg_path {
+            if let Err(e) = persist_cursor_speed_in_cfg(cfg_path, speed) {
+                eprintln!("[input] failed to persist SIMS_CURSOR_SPEED: {e}");
+            }
+        }
+    }
+
+    /// Handle a button (`btn < 16`) that has a `Select + btn` hotkey combo, suppressing
+    /// its normal press/release action while the combo is active.
+    fn handle_select_combo_btn(
+        &mut self,
+        btn: u8,
+        down: bool,
+        fallback_action: PadAction,
+        queue: &InputQueue,
+        on_combo: impl FnOnce(&mut Self),
+    ) {
+        let bit = 1u16 << btn;
+        if down && self.btn_select {
+            self.select_combo_used = true;
+            self.combo_suppressed_mask |= bit;
+            on_combo(self);
+        } else if !down && (self.combo_suppressed_mask & bit) != 0 {
+            self.combo_suppressed_mask &= !bit;
+        } else if !self.btn_select {
+            self.trigger_action(fallback_action, down, false, queue);
+        }
     }
 
     /// Drain SDL2 events while a warm-start snapshot is being written:
@@ -1021,7 +1099,7 @@ impl SdlInputState {
                         if self.osk.is_visible() {
                             match btn {
                                 12 => {
-                                    // Keep Select+Start clean quit active while OSK is open.
+                                    // Keep Select+Start clean quit active; single Select toggles TH/EN.
                                     if down {
                                         self.btn_select = true;
                                         if self.btn_start {
@@ -1031,6 +1109,9 @@ impl SdlInputState {
                                         }
                                     } else {
                                         self.btn_select = false;
+                                        if !self.select_combo_used {
+                                            self.osk.toggle_language();
+                                        }
                                         self.select_combo_used = false;
                                     }
                                 }
@@ -1076,7 +1157,19 @@ impl SdlInputState {
                                     mouse_dirty = true;
                                 }
                                 2 => self.trigger_action(self.bindings.x, down, false, queue),
-                                3 => self.trigger_action(self.bindings.y, down, false, queue),
+                                3 => self.handle_select_combo_btn(
+                                    3,
+                                    down,
+                                    self.bindings.y,
+                                    queue,
+                                    |s| {
+                                        s.zoom_1x1 = !s.zoom_1x1;
+                                        s.pending_status_osd = Some(
+                                            if s.zoom_1x1 { "ZOOM 1:1" } else { "ZOOM FIT" }
+                                                .to_string(),
+                                        );
+                                    },
+                                ),
                                 4 => self.trigger_action(self.bindings.l1, down, false, queue),
                                 5 => self.trigger_action(self.bindings.r1, down, false, queue),
                                 6 => {
@@ -1157,15 +1250,15 @@ impl SdlInputState {
                                     }
                                 }
                                 14 => self.trigger_action(self.bindings.l3, down, false, queue),
-                                15 => {
-                                    // Select + R3 toggles 1:1 Pixel Zoom without opening OSK or firing Select action.
-                                    if down && self.btn_select {
-                                        self.select_combo_used = true;
-                                        self.zoom_1x1 = !self.zoom_1x1;
-                                    } else {
-                                        self.trigger_action(self.bindings.r3, down, false, queue);
-                                    }
-                                }
+                                15 => self.handle_select_combo_btn(
+                                    15,
+                                    down,
+                                    self.bindings.r3,
+                                    queue,
+                                    |s| {
+                                        s.show_fps = !s.show_fps;
+                                    },
+                                ),
                                 _ => {}
                             }
                         }
@@ -1249,8 +1342,12 @@ impl SdlInputState {
             let clamped = mag.min(1.0);
             let t = ((clamped - 0.14) / 0.86).clamp(0.0, 1.0);
             let gain = 0.25 * t + 0.75 * t * t;
-            let zoom_scale = if self.zoom_1x1 { 0.70 } else { 1.0 };
-            let step = self.cursor_speed * gain * zoom_scale * dt_secs;
+            let base_speed = if self.slow_mouse_held {
+                self.slow_mouse_speed
+            } else {
+                self.cursor_speed
+            };
+            let step = base_speed * gain * dt_secs;
             let nx = self.stick_lx / mag;
             let ny = self.stick_ly / mag;
             let max_x = (self.guest_w - 1.0).max(0.0);
@@ -1368,6 +1465,54 @@ pub(crate) fn apply_pan_axis_invert(rx: f32, ry: f32, invert: bool) -> (f32, f32
     }
 }
 
+#[inline]
+fn next_game_speed_up(cur: u8) -> u8 {
+    match cur {
+        1 => 2,
+        2 => 3,
+        _ => 1, // 3, 0 (Paused), or out-of-range -> 1
+    }
+}
+
+#[inline]
+fn next_game_speed_down(cur: u8) -> u8 {
+    match cur {
+        3 => 2,
+        2 => 1,
+        _ => 3, // 1, 0 (Paused), or out-of-range -> 3
+    }
+}
+
+/// Update `SIMS_CURSOR_SPEED="..."` in-place in `sims.cfg`, preserving all other lines.
+fn persist_cursor_speed_in_cfg(path: &std::path::Path, speed: f32) -> std::io::Result<()> {
+    let val = speed.round() as u32;
+    let new_line = format!("SIMS_CURSOR_SPEED=\"{val}\"");
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return std::fs::write(path, format!("{new_line}\n"));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut replaced = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("SIMS_CURSOR_SPEED=") {
+            out_lines.push(new_line.clone());
+            replaced = true;
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        out_lines.push(new_line);
+    }
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    std::fs::write(path, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1389,5 +1534,60 @@ mod tests {
             Some(PadAction::OnScreenKeyboard)
         );
         assert_eq!(PadAction::parse("vkbd"), Some(PadAction::OnScreenKeyboard));
+    }
+
+    #[test]
+    fn cursor_speed_presets_clamp_resolve_and_cycle_two_tiers() {
+        let presets = clamp_cursor_presets([50.0, 2000.0]);
+        assert_eq!(presets, [120.0, 1200.0]);
+
+        let custom = clamp_cursor_presets([450.0, 720.0]);
+        assert_eq!(resolve_initial_cursor_speed(450.0, custom), (450.0, 0));
+        assert_eq!(resolve_initial_cursor_speed(500.0, custom), (500.0, 0));
+
+        let (t1, s1, l1) = next_cursor_speed_tier(0, custom);
+        assert_eq!((t1, s1, l1), (1, 720.0, "FAST"));
+        let (t0, s0, l0) = next_cursor_speed_tier(t1, custom);
+        assert_eq!((t0, s0, l0), (0, 450.0, "NORMAL"));
+    }
+
+    #[test]
+    fn default_bindings_and_persist_cursor_speed_work() {
+        let def = PadBindings::default();
+        assert_eq!(def.x, PadAction::FloorToggle);
+        assert_eq!(def.y, PadAction::SlowMouse);
+        assert_eq!(def.l3, PadAction::CursorSpeedCycle);
+        assert_eq!(PadAction::parse("build_mode"), None);
+        assert_eq!(PadAction::parse("buy_mode"), None);
+        assert_eq!(PadAction::parse("mode_cycle"), None);
+        assert_eq!(PadAction::parse("slow_mouse"), Some(PadAction::SlowMouse));
+        assert_eq!(
+            PadAction::parse("cursor_speed"),
+            Some(PadAction::CursorSpeedCycle)
+        );
+
+        let tmp = std::env::temp_dir().join("sims_test_persist_cursor_speed.cfg");
+        let _ = std::fs::write(&tmp, "# header\nSIMS_LANG=\"Thai\"\nSIMS_CURSOR_SPEED=\"480\"\n");
+        persist_cursor_speed_in_cfg(&tmp, 640.0).expect("persist speed");
+        let saved = std::fs::read_to_string(&tmp).expect("read cfg");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(saved.contains("SIMS_LANG=\"Thai\""));
+        assert!(saved.contains("SIMS_CURSOR_SPEED=\"640\""));
+        assert!(!saved.contains("SIMS_CURSOR_SPEED=\"480\""));
+    }
+
+    #[test]
+    fn game_speed_cycles_1_2_3_without_pause() {
+        // Up: 1 -> 2 -> 3 -> 1, and Paused (0) -> 1
+        assert_eq!(next_game_speed_up(0), 1);
+        assert_eq!(next_game_speed_up(1), 2);
+        assert_eq!(next_game_speed_up(2), 3);
+        assert_eq!(next_game_speed_up(3), 1);
+
+        // Down: 3 -> 2 -> 1 -> 3, and Paused (0) -> 3
+        assert_eq!(next_game_speed_down(0), 3);
+        assert_eq!(next_game_speed_down(3), 2);
+        assert_eq!(next_game_speed_down(2), 1);
+        assert_eq!(next_game_speed_down(1), 3);
     }
 }

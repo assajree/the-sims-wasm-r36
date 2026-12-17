@@ -163,6 +163,9 @@ SIMS_FILTER="linear"
 SIMS_AUDIO_RATE="44100"
 SIMS_CURSOR_SCALE="1.0"
 SIMS_CURSOR_SPEED="480"
+SIMS_CURSOR_SPEED_NORMAL="480"
+SIMS_CURSOR_SPEED_FAST="640"
+SIMS_SLOW_MOUSE_SPEED="224"
 SIMS_SWAP_AB="auto"
 SIMS_SPLASH_SECONDS="10"
 SIMS_FONT_BOOST="0"
@@ -178,13 +181,13 @@ SIMS_PAN_LOD="auto"
 SIMS_ISO_CULL="1"
 
 CTRL_PRESET="R36H_Default"
-BTN_X="build_mode"
-BTN_Y="buy_mode"
+BTN_X="floor_toggle"
+BTN_Y="slow_mouse"
 BTN_L1="speed_down"
 BTN_R1="speed_up"
 BTN_L2="wall_up"
 BTN_R2="wall_down"
-BTN_L3="floor_toggle"
+BTN_L3="cursor_speed"
 BTN_R3="osk"
 BTN_SELECT="switch_sim"
 BTN_START="play_pause"
@@ -205,6 +208,9 @@ SIMS_FILTER="${SIMS_FILTER}"
 SIMS_AUDIO_RATE="${SIMS_AUDIO_RATE}"
 SIMS_CURSOR_SCALE="${SIMS_CURSOR_SCALE}"
 SIMS_CURSOR_SPEED="${SIMS_CURSOR_SPEED}"
+SIMS_CURSOR_SPEED_NORMAL="${SIMS_CURSOR_SPEED_NORMAL}"
+SIMS_CURSOR_SPEED_FAST="${SIMS_CURSOR_SPEED_FAST}"
+SIMS_SLOW_MOUSE_SPEED="${SIMS_SLOW_MOUSE_SPEED}"
 SIMS_SWAP_AB="${SIMS_SWAP_AB}"
 SIMS_SPLASH_SECONDS="${SIMS_SPLASH_SECONDS}"
 SIMS_FONT_BOOST="${SIMS_FONT_BOOST}"
@@ -264,9 +270,8 @@ EOF
 
 action_label() {
     case "$1" in
-        build_mode)   echo "Build Mode (F3/F1)" ;;
-        buy_mode)     echo "Buy Mode (F2/F1)" ;;
-        mode_cycle)   echo "Cycle Live/Buy/Build" ;;
+        slow_mouse)   echo "Cursor Slow (Hold)" ;;
+        cursor_speed) echo "Cycle Cursor Speed" ;;
         speed_down)   echo "Game Speed Down" ;;
         speed_up)     echo "Game Speed Up" ;;
         wall_down)    echo "Walls Down (End)" ;;
@@ -331,13 +336,13 @@ menu_presets() {
         case "$PICK" in
             1)
                 CTRL_PRESET="R36H_Default"
-                BTN_X="build_mode"
-                BTN_Y="buy_mode"
+                BTN_X="floor_toggle"
+                BTN_Y="slow_mouse"
                 BTN_L1="speed_down"
                 BTN_R1="speed_up"
                 BTN_L2="wall_up"
                 BTN_R2="wall_down"
-                BTN_L3="floor_toggle"
+                BTN_L3="cursor_speed"
                 BTN_R3="osk"
                 BTN_SELECT="switch_sim"
                 BTN_START="play_pause"
@@ -346,13 +351,13 @@ menu_presets() {
                 ;;
             2)
                 CTRL_PRESET="Classic_Zoom_Y"
-                BTN_X="mode_cycle"
+                BTN_X="floor_toggle"
                 BTN_Y="zoom_1x1"
                 BTN_L1="speed_down"
                 BTN_R1="speed_up"
                 BTN_L2="wall_up"
                 BTN_R2="wall_down"
-                BTN_L3="floor_toggle"
+                BTN_L3="cursor_speed"
                 BTN_R3="escape"
                 BTN_SELECT="switch_sim"
                 BTN_START="play_pause"
@@ -385,9 +390,8 @@ pick_action_for_button() {
     local btn_name="$1"
     local cur_val="$2"
     if ! run_menu "Remap Button: $btn_name" "\nChoose action for $btn_name (current: $(action_label "$cur_val")):" "$cur_val" \
-        "build_mode"   "Toggle Build Mode (F3 <-> F1)" \
-        "buy_mode"     "Toggle Buy Mode (F2 <-> F1)" \
-        "mode_cycle"   "Cycle Live -> Buy -> Build" \
+        "slow_mouse"   "Cursor Slow Precision (Hold)" \
+        "cursor_speed" "Toggle Cursor Speed (NORMAL/FAST)" \
         "speed_down"   "Game Speed Down (3 -> 2 -> 1 -> P)" \
         "speed_up"     "Game Speed Up (P -> 1 -> 2 -> 3)" \
         "wall_down"    "Walls Down (End)" \
@@ -600,13 +604,13 @@ menu_maintenance() {
         case "$PICK" in
             1)
                 CTRL_PRESET="R36H_Default"
-                BTN_X="build_mode"
-                BTN_Y="buy_mode"
+                BTN_X="floor_toggle"
+                BTN_Y="slow_mouse"
                 BTN_L1="speed_down"
                 BTN_R1="speed_up"
                 BTN_L2="wall_up"
                 BTN_R2="wall_down"
-                BTN_L3="floor_toggle"
+                BTN_L3="cursor_speed"
                 BTN_R3="osk"
                 BTN_SELECT="switch_sim"
                 BTN_START="play_pause"
@@ -619,6 +623,9 @@ menu_maintenance() {
                 SIMS_AUDIO_RATE="44100"
                 SIMS_CURSOR_SCALE="1.0"
                 SIMS_CURSOR_SPEED="480"
+SIMS_CURSOR_SPEED_NORMAL="480"
+SIMS_CURSOR_SPEED_FAST="640"
+SIMS_SLOW_MOUSE_SPEED="224"
                 SIMS_SWAP_AB="auto"
                 SIMS_SPLASH_SECONDS="10"
                 SIMS_FONT_BOOST="0"

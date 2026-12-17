@@ -252,6 +252,9 @@ impl Kernel {
     pub fn key_input(&mut self, key: u32, down: bool, repeat: bool) -> Result<()> {
         self.user.key_input(key, down, repeat)
     }
+    pub fn char_input(&mut self, ch: u32) -> Result<()> {
+        self.user.char_input(ch)
+    }
 
     pub fn add_file(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
         self.files.add_file(path, bytes)

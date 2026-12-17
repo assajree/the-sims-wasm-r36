@@ -147,6 +147,21 @@ impl User {
         }
         Ok(())
     }
+    /// Enqueue a direct `WM_CHAR` (`0x0102`) character code (e.g. CP874 Thai byte) to the focused window.
+    pub(crate) fn char_input(&mut self, ch: u32) -> Result<()> {
+        if let Some(hwnd) = self.focus {
+            if self.messages.len() == MAX_MESSAGES {
+                return Err(Error::Host("window message queue capacity exceeded".into()));
+            }
+            self.enqueue(Message {
+                input: false,
+                x: self.input.cursor[0] as u32,
+                y: self.input.cursor[1] as u32,
+                ..Message::new(hwnd, 0x0102, ch, 1)
+            })?;
+        }
+        Ok(())
+    }
     pub(super) fn key_state(&mut self, vk: u32, asynchronous: bool) -> Result<u32> {
         if vk >= 256 {
             return Ok(0);

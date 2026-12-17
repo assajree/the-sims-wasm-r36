@@ -1,13 +1,17 @@
 //! On-Screen Virtual Keyboard (OSK) for R36H / R36S handheld text entry.
 //!
 //! Modeled after NFSU2's `vkbd` (`ports/r36s/d3d9_gles/vkbd.h`):
-//! - 5-row EN QWERTY + digits + symbols layout (`1..0`, `q..p`, `a..l -`, `z..m . _ '`,
-//!   `ABC/abc` | `SPACE` | `DEL` | `OK`).
+//! - Supports dual-language EN QWERTY (10-col) + Thai Kedmanee (13-col) layouts,
+//!   toggled via `Select` or the `TH/EN` key, with CP874 `WM_CHAR` injection and
+//!   Dark Blue The Sims 1 styling.
 //! - Software-rasterized into a cached `600x234` RGBA8 buffer only when state changes
 //!   (key selection, Shift, dock position, or A/B mapping), then uploaded once per change
 //!   and composited as a single GLES2 quad in `display.rs` (near-zero CPU overhead).
 //! - Docks at bottom (`y = 236..470` in virtual `640x480`) by default; `L1`/`R1` toggles
 //!   bottom <-> top (`y = 10..244`) if a game text field sits near the bottom.
+
+use crate::thai_font::ThaiTextRenderer;
+use std::sync::Arc;
 
 pub const OSK_PANEL_W: u32 = 600;
 pub const OSK_PANEL_H: u32 = 234;
@@ -21,12 +25,30 @@ const VK_OEM_PERIOD: u32 = 0xBE;
 const VK_OEM_7: u32 = 0xDE; // '\''
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OskLang {
+    En,
+    Th,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OskSpecial {
     Normal,
     Shift,
+    LangToggle,
     Space,
     Delete,
     Enter,
+}
+
+/// Convert Unicode char (ASCII printable or Thai U+0E01..=U+0E5B) to Windows-874 (CP874) byte.
+pub fn unicode_to_cp874(ch: char) -> Option<u8> {
+    let cp = ch as u32;
+    match cp {
+        0x20..=0x7E => Some(cp as u8),
+        0x0E01..=0x0E3A => Some((cp - 0x0E01 + 0xA1) as u8),
+        0x0E3F..=0x0E5B => Some((cp - 0x0E3F + 0xDF) as u8),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,21 +139,98 @@ const ROW_3: &[OskKey] = &[
 
 const ROW_4: &[OskKey] = &[
     OskKey::special(VK_SHIFT, 2, OskSpecial::Shift),
-    OskKey::special(VK_SPACE, 4, OskSpecial::Space),
+    OskKey::special(0, 2, OskSpecial::LangToggle),
+    OskKey::special(VK_SPACE, 2, OskSpecial::Space),
     OskKey::special(VK_BACK, 2, OskSpecial::Delete),
     OskKey::special(VK_RETURN, 2, OskSpecial::Enter),
 ];
 
 pub const OSK_ROWS: &[&[OskKey]] = &[ROW_0, ROW_1, ROW_2, ROW_3, ROW_4];
 
+const TH_ROW_0: &[OskKey] = &[
+    OskKey::normal('ๅ', '+', 0, false),
+    OskKey::normal('/', '๑', 0, false),
+    OskKey::normal('-', '๒', 0, false),
+    OskKey::normal('ภ', '๓', 0, false),
+    OskKey::normal('ถ', '๔', 0, false),
+    OskKey::normal('ุ', 'ู', 0, false),
+    OskKey::normal('ึ', '฿', 0, false),
+    OskKey::normal('ค', '๕', 0, false),
+    OskKey::normal('ต', '๖', 0, false),
+    OskKey::normal('จ', '๗', 0, false),
+    OskKey::normal('ข', '๘', 0, false),
+    OskKey::normal('ช', '๙', 0, false),
+    OskKey::normal('ๆ', '๐', 0, false),
+];
+
+const TH_ROW_1: &[OskKey] = &[
+    OskKey::normal('ไ', '"', 0, false),
+    OskKey::normal('ำ', 'ฎ', 0, false),
+    OskKey::normal('พ', 'ฑ', 0, false),
+    OskKey::normal('ะ', 'ธ', 0, false),
+    OskKey::normal('ั', 'ํ', 0, false),
+    OskKey::normal('ี', '๊', 0, false),
+    OskKey::normal('ร', 'ณ', 0, false),
+    OskKey::normal('น', 'ฯ', 0, false),
+    OskKey::normal('ย', 'ญ', 0, false),
+    OskKey::normal('บ', 'ฐ', 0, false),
+    OskKey::normal('ล', ',', 0, false),
+    OskKey::normal('ฃ', 'ฅ', 0, false),
+    OskKey::normal('_', '(', 0, false),
+];
+
+const TH_ROW_2: &[OskKey] = &[
+    OskKey::normal('ฟ', 'ฤ', 0, false),
+    OskKey::normal('ห', 'ฆ', 0, false),
+    OskKey::normal('ก', 'ฏ', 0, false),
+    OskKey::normal('ด', 'โ', 0, false),
+    OskKey::normal('เ', 'ฌ', 0, false),
+    OskKey::normal('้', '็', 0, false),
+    OskKey::normal('่', '๋', 0, false),
+    OskKey::normal('า', 'ษ', 0, false),
+    OskKey::normal('ส', 'ศ', 0, false),
+    OskKey::normal('ว', 'ซ', 0, false),
+    OskKey::normal('ง', '.', 0, false),
+    OskKey::normal('ฮ', ')', 0, false),
+    OskKey::normal('แ', 'ฉ', 0, false),
+];
+
+const TH_ROW_3: &[OskKey] = &[
+    OskKey::normal('ผ', 'ฮ', 0, false),
+    OskKey::normal('ป', 'ฯ', 0, false),
+    OskKey::normal('แ', 'ฉ', 0, false),
+    OskKey::normal('อ', 'ฮ', 0, false),
+    OskKey::normal('ิ', 'ฺ', 0, false),
+    OskKey::normal('ื', '์', 0, false),
+    OskKey::normal('ท', '?', 0, false),
+    OskKey::normal('ม', 'ฒ', 0, false),
+    OskKey::normal('ใ', 'ฬ', 0, false),
+    OskKey::normal('ฝ', 'ฦ', 0, false),
+    OskKey::normal('.', ',', 0, false),
+    OskKey::normal('-', '+', 0, false),
+    OskKey::normal('+', '*', 0, false),
+];
+
+const TH_ROW_4: &[OskKey] = &[
+    OskKey::special(VK_SHIFT, 2, OskSpecial::Shift),
+    OskKey::special(0, 2, OskSpecial::LangToggle),
+    OskKey::special(VK_SPACE, 5, OskSpecial::Space),
+    OskKey::special(VK_BACK, 2, OskSpecial::Delete),
+    OskKey::special(VK_RETURN, 2, OskSpecial::Enter),
+];
+
+pub const OSK_TH_ROWS: &[&[OskKey]] = &[TH_ROW_0, TH_ROW_1, TH_ROW_2, TH_ROW_3, TH_ROW_4];
+
 /// Result of activating the currently highlighted key on the OSK.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OskPressAction {
     /// Emit a timed Win32 virtual key tap (with optional Shift wrapper).
     Tap { vk: u32, with_shift: bool },
+    /// Emit a direct `WM_CHAR` (CP874 byte) to the focused window.
+    Char { ch: u32 },
     /// Emit a timed Win32 virtual key tap (`VK_RETURN`) and close the OSK.
     TapAndClose { vk: u32 },
-    /// Internal state change only (e.g. Shift toggled); no guest key emitted.
+    /// Internal state change only (e.g. Shift or Lang toggled); no guest key emitted.
     None,
 }
 
@@ -147,6 +246,7 @@ pub struct OskOverlay<'a> {
 pub struct OskState {
     visible: bool,
     top_docked: bool,
+    lang: OskLang,
     row: usize,
     col: usize,
     shift: bool,
@@ -154,27 +254,41 @@ pub struct OskState {
     dirty: bool,
     last_ok_is_b: bool,
     rgba: Vec<u8>,
+    thai_font: Option<Arc<ThaiTextRenderer>>,
 }
 
 impl Default for OskState {
     fn default() -> Self {
-        Self::new()
+        Self::new(false, None)
     }
 }
 
 impl OskState {
-    pub fn new() -> Self {
+    pub fn new(initial_thai: bool, thai_font: Option<Arc<ThaiTextRenderer>>) -> Self {
         Self {
             visible: false,
             top_docked: false,
-            row: 1, // Start on 'Q' (matching NFSU2)
+            lang: if initial_thai { OskLang::Th } else { OskLang::En },
+            row: 1, // Start on 'Q' / 'ไ'
             col: 0,
-            shift: true, // Start in uppercase for names (matching NFSU2)
+            shift: !initial_thai, // EN starts uppercase for names; TH starts unshifted
             version: 0,
             dirty: true,
             last_ok_is_b: true,
             rgba: Vec::new(),
+            thai_font,
         }
+    }
+
+    fn active_rows(&self) -> &'static [&'static [OskKey]] {
+        match self.lang {
+            OskLang::En => OSK_ROWS,
+            OskLang::Th => OSK_TH_ROWS,
+        }
+    }
+
+    pub fn lang(&self) -> OskLang {
+        self.lang
     }
 
     pub fn is_visible(&self) -> bool {
@@ -192,7 +306,10 @@ impl OskState {
     }
 
     pub fn current_key(&self) -> OskKey {
-        OSK_ROWS[self.row][self.col]
+        let rows = self.active_rows();
+        let r = self.row.min(rows.len() - 1);
+        let c = self.col.min(rows[r].len() - 1);
+        rows[r][c]
     }
 
     fn mark_dirty(&mut self) {
@@ -222,6 +339,18 @@ impl OskState {
         self.mark_dirty();
     }
 
+    pub fn toggle_language(&mut self) {
+        self.lang = match self.lang {
+            OskLang::En => OskLang::Th,
+            OskLang::Th => OskLang::En,
+        };
+        let rows = self.active_rows();
+        self.row = self.row.min(rows.len() - 1);
+        self.col = self.col.min(rows[self.row].len() - 1);
+        self.shift = false;
+        self.mark_dirty();
+    }
+
     pub fn toggle_dock_position(&mut self) {
         self.top_docked = !self.top_docked;
         self.mark_dirty();
@@ -229,8 +358,8 @@ impl OskState {
 
     /// Horizontal center of a key in grid units, preserving column alignment across rows
     /// with different key widths (matching NFSU2 `vkbd::keyCenter`).
-    fn key_center(row: usize, col: usize) -> f32 {
-        let r = OSK_ROWS[row];
+    fn key_center(rows: &[&[OskKey]], row: usize, col: usize) -> f32 {
+        let r = rows[row];
         let mut x = 0.0f32;
         for k in &r[..col] {
             x += f32::from(k.width);
@@ -239,17 +368,18 @@ impl OskState {
     }
 
     pub fn move_cursor(&mut self, dx: i32, dy: i32) {
-        let mut row = self.row;
-        let mut col = self.col;
-        let row_count = OSK_ROWS.len() as i32;
+        let rows = self.active_rows();
+        let mut row = self.row.min(rows.len() - 1);
+        let mut col = self.col.min(rows[row].len() - 1);
+        let row_count = rows.len() as i32;
 
         if dy != 0 {
-            let cx = Self::key_center(row, col);
+            let cx = Self::key_center(rows, row, col);
             row = (row as i32 + dy).rem_euclid(row_count) as usize;
             let mut best = 0usize;
             let mut best_dist = f32::MAX;
-            for i in 0..OSK_ROWS[row].len() {
-                let d = (Self::key_center(row, i) - cx).abs();
+            for i in 0..rows[row].len() {
+                let d = (Self::key_center(rows, row, i) - cx).abs();
                 if d < best_dist {
                     best_dist = d;
                     best = i;
@@ -258,7 +388,7 @@ impl OskState {
             col = best;
         }
         if dx != 0 {
-            let n = OSK_ROWS[row].len() as i32;
+            let n = rows[row].len() as i32;
             col = (col as i32 + dx).rem_euclid(n) as usize;
         }
 
@@ -277,6 +407,10 @@ impl OskState {
                 self.toggle_shift();
                 OskPressAction::None
             }
+            OskSpecial::LangToggle => {
+                self.toggle_language();
+                OskPressAction::None
+            }
             OskSpecial::Space => OskPressAction::Tap {
                 vk: VK_SPACE,
                 with_shift: false,
@@ -290,11 +424,22 @@ impl OskState {
                 OskPressAction::TapAndClose { vk: VK_RETURN }
             }
             OskSpecial::Normal => {
-                let is_letter = k.lower.is_ascii_lowercase();
-                let with_shift = k.needs_shift || (is_letter && self.shift);
-                OskPressAction::Tap {
-                    vk: k.vk,
-                    with_shift,
+                if self.lang == OskLang::Th || k.vk == 0 {
+                    let ch = if self.shift { k.upper } else { k.lower };
+                    if let Some(cp874) = unicode_to_cp874(ch) {
+                        OskPressAction::Char {
+                            ch: u32::from(cp874),
+                        }
+                    } else {
+                        OskPressAction::None
+                    }
+                } else {
+                    let is_letter = k.lower.is_ascii_lowercase();
+                    let with_shift = k.needs_shift || (is_letter && self.shift);
+                    OskPressAction::Tap {
+                        vk: k.vk,
+                        with_shift,
+                    }
                 }
             }
         }
@@ -327,64 +472,68 @@ impl OskState {
         let h = OSK_PANEL_H as usize;
         self.rgba.resize(w * h * 4, 0);
 
-        // Panel backdrop: dark semi-transparent slate (#101820E0).
-        fill_rect(&mut self.rgba, w, h, 0, 0, w, h, [16, 24, 32, 224]);
-        // Subtle 1px outer frame.
-        stroke_rect(&mut self.rgba, w, h, 0, 0, w, h, [64, 86, 102, 255]);
-        // Top accent bar (#9FE04FFF).
-        fill_rect(&mut self.rgba, w, h, 0, 0, w, 2, [159, 224, 79, 255]);
+        // Dark Blue The Sims 1 theme backdrop (#0A1936E6).
+        fill_rect(&mut self.rgba, w, h, 0, 0, w, h, [10, 25, 54, 230]);
+        // Outer frame (#3878C8FF).
+        stroke_rect(&mut self.rgba, w, h, 0, 0, w, h, [56, 120, 200, 255]);
+        // Top accent bar (#3898FFFF).
+        fill_rect(&mut self.rgba, w, h, 0, 0, w, 2, [56, 152, 255, 255]);
 
-        // Hint bar (crisp 2x 5x7 font = 10x14 px per glyph, 12px advance).
+        // Hint bar: 1x 5x7 font when long, or 2x when compact; 1x fits 52 chars = 311px cleanly.
         let hint = if ok_is_b {
-            "B:TYPE Y:DEL X:SHIFT L1:POS START:OK A:CLOSE"
+            "B:TYPE Y:DEL X:SHIFT SEL:TH/EN L1:POS START:OK A:CLOSE"
         } else {
-            "A:TYPE Y:DEL X:SHIFT L1:POS START:OK B:CLOSE"
+            "A:TYPE Y:DEL X:SHIFT SEL:TH/EN L1:POS START:OK B:CLOSE"
         };
-        let hint_w = text_width(hint, 2);
+        let hint_scale = if text_width(hint, 2) <= w - 24 { 2 } else { 1 };
+        let hint_w = text_width(hint, hint_scale);
         let hint_x = w.saturating_sub(hint_w) / 2;
+        let hint_y = if hint_scale == 2 { 10 } else { 13 };
         draw_text(
             &mut self.rgba,
             w,
             h,
             hint_x,
-            10,
+            hint_y,
             hint,
-            2,
-            [216, 232, 208, 255],
+            hint_scale,
+            [200, 224, 255, 255],
         );
 
-        // 5-row key grid (10 units * 58px = 580px, centered with 12px left/right margin).
-        let unit = 58usize;
+        let rows = self.active_rows();
+        let (unit, gap, left) = match self.lang {
+            OskLang::En => (58usize, 4usize, 12usize),
+            OskLang::Th => (44usize, 3usize, 14usize),
+        };
         let key_h = 35usize;
-        let gap = 4usize;
-        let left = 12usize;
         let top = 32usize;
 
-        for (r, keys) in OSK_ROWS.iter().enumerate() {
+        for (r, keys) in rows.iter().enumerate() {
             let mut x = left;
             let y = top + r * (key_h + gap);
             for (c, k) in keys.iter().enumerate() {
                 let kw = usize::from(k.width) * unit - gap;
                 let selected = r == self.row && c == self.col;
-                let active = k.special == OskSpecial::Shift && self.shift;
+                let active = (k.special == OskSpecial::Shift && self.shift)
+                    || (k.special == OskSpecial::LangToggle && self.lang == OskLang::Th);
 
                 let (bg, border, fg) = if selected {
                     (
-                        [159, 224, 79, 255],
-                        [226, 255, 178, 255],
-                        [16, 24, 32, 255],
+                        [56, 152, 255, 255],
+                        [216, 240, 255, 255],
+                        [10, 22, 48, 255],
                     )
                 } else if active {
                     (
-                        [74, 106, 48, 255],
-                        [126, 176, 82, 255],
-                        [242, 246, 240, 255],
+                        [28, 78, 148, 255],
+                        [88, 166, 255, 255],
+                        [255, 255, 255, 255],
                     )
                 } else {
                     (
-                        [44, 52, 64, 255],
-                        [70, 82, 98, 255],
-                        [240, 244, 248, 255],
+                        [20, 43, 88, 255],
+                        [44, 82, 150, 255],
+                        [240, 246, 255, 255],
                     )
                 };
 
@@ -394,12 +543,18 @@ impl OskState {
                 let mut single_buf = [0u8; 4];
                 let label: &str = match k.special {
                     OskSpecial::Shift => {
-                        if self.shift {
+                        if self.lang == OskLang::Th {
+                            "SHIFT"
+                        } else if self.shift {
                             "ABC"
                         } else {
                             "abc"
                         }
                     }
+                    OskSpecial::LangToggle => match self.lang {
+                        OskLang::Th => "TH/EN",
+                        OskLang::En => "EN/TH",
+                    },
                     OskSpecial::Space => "SPACE",
                     OskSpecial::Delete => "DEL",
                     OskSpecial::Enter => "OK",
@@ -409,12 +564,25 @@ impl OskState {
                     }
                 };
 
-                let scale = 2usize;
-                let tw = text_width(label, scale);
-                let th = 7 * scale;
-                let tx = x + kw.saturating_sub(tw) / 2;
-                let ty = y + key_h.saturating_sub(th) / 2;
-                draw_text(&mut self.rgba, w, h, tx, ty, label, scale, fg);
+                let mut drew_thai = false;
+                if k.special == OskSpecial::Normal {
+                    let ch = if self.shift { k.upper } else { k.lower };
+                    if !ch.is_ascii() {
+                        if let Some(ref tf) = self.thai_font {
+                            drew_thai = tf.rasterize_centered_glyph(
+                                ch, 20.0, &mut self.rgba, w, h, x, y, kw, key_h, fg,
+                            );
+                        }
+                    }
+                }
+                if !drew_thai {
+                    let scale = if label.len() > 3 && kw < 70 { 1 } else { 2 };
+                    let tw = text_width(label, scale);
+                    let th = 7 * scale;
+                    let tx = x + kw.saturating_sub(tw) / 2;
+                    let ty = y + key_h.saturating_sub(th) / 2;
+                    draw_text(&mut self.rgba, w, h, tx, ty, label, scale, fg);
+                }
 
                 x += usize::from(k.width) * unit;
             }
@@ -595,7 +763,7 @@ mod tests {
 
     #[test]
     fn osk_navigation_wraps_and_preserves_column_center() {
-        let mut osk = OskState::new();
+        let mut osk = OskState::default();
         assert_eq!(osk.cursor(), (1, 0)); // 'Q'
 
         // Wrap left from col 0 -> col 9 ('P')
@@ -607,14 +775,14 @@ mod tests {
         assert_eq!(osk.cursor(), (1, 0));
 
         // Move to 't' (row 1, col 4, center = 4.5) then down to bottom row (row 4)
-        // SPACE covers units [2..6] (center 4.0) -> must land on SPACE (col 1).
+        // SPACE covers units [4..6] (center 5.0) -> must land on SPACE (col 2).
         osk.move_cursor(4, 0);
         assert_eq!(osk.current_key().lower, 't');
         osk.move_cursor(0, 3);
-        assert_eq!(osk.cursor(), (4, 1));
+        assert_eq!(osk.cursor(), (4, 2));
         assert_eq!(osk.current_key().special, OskSpecial::Space);
 
-        // Move right twice -> Enter ('OK', col 3, center 9.0), wrap down -> row 0 col 8 or 9
+        // Move right twice -> Enter ('OK', col 4, center 9.0), wrap down -> row 0 col 8 or 9
         osk.move_cursor(2, 0);
         assert_eq!(osk.current_key().special, OskSpecial::Enter);
         osk.move_cursor(0, 1);
@@ -624,7 +792,7 @@ mod tests {
 
     #[test]
     fn osk_press_actions_and_shift_handling() {
-        let mut osk = OskState::new();
+        let mut osk = OskState::default();
         osk.set_visible(true);
         assert!(osk.is_visible());
         assert!(osk.is_shift());
@@ -661,7 +829,7 @@ mod tests {
         );
 
         // Enter key closes OSK and returns TapAndClose(VK_RETURN)
-        osk.move_cursor(0, 1); // lands on Enter (col 3)
+        osk.move_cursor(0, 1); // lands on Enter (col 4)
         assert_eq!(osk.current_key().special, OskSpecial::Enter);
         assert_eq!(
             osk.press_selected(),
@@ -671,8 +839,30 @@ mod tests {
     }
 
     #[test]
+    fn osk_thai_cp874_and_language_toggle() {
+        assert_eq!(unicode_to_cp874('ก'), Some(0xA1));
+        assert_eq!(unicode_to_cp874('ฮ'), Some(0xCE));
+        assert_eq!(unicode_to_cp874('เ'), Some(0xE0));
+        assert_eq!(unicode_to_cp874('฿'), Some(0xDF));
+        assert_eq!(unicode_to_cp874('A'), Some(0x41));
+
+        let mut osk = OskState::new(true, None);
+        assert_eq!(osk.lang(), OskLang::Th);
+        assert!(!osk.is_shift());
+
+        // Row 2 Col 2 = 'ก' -> CP874 0xA1
+        osk.move_cursor(2, 1);
+        assert_eq!(osk.current_key().lower, 'ก');
+        assert_eq!(osk.press_selected(), OskPressAction::Char { ch: 0xA1 });
+
+        // Toggle language -> EN
+        osk.toggle_language();
+        assert_eq!(osk.lang(), OskLang::En);
+    }
+
+    #[test]
     fn osk_render_panel_produces_expected_rgba_and_bumps_version() {
-        let mut osk = OskState::new();
+        let mut osk = OskState::default();
         assert!(osk.overlay(true).is_none());
 
         osk.set_visible(true);

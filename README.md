@@ -289,6 +289,17 @@ docker run --rm -v "$PWD":/work -v sims1-cargo-cache:/cargo-cache \
 
 ---
 
+## Known Issues
+
+* **In-Game "Save & Exit" Triggers Cold Boot on Next Launch**: Using the in-game **Save & Exit** (or Quit) menu option updates `UserData` as the process tears down, invalidating `warmboot.snap` and forcing the next launch to perform a full **~235 s Cold Boot**.
+  * **Workaround (Avoid Save & Exit)**: Use the in-game **Save** option (without exiting) — or press **`Select + L2`** to manually update `warmboot.snap` — and then quit the game cleanly using **`Select + Start`**.
+* **Picture-in-Picture (PiP) FPS Drop (`10–12 FPS`)**: While the in-game Picture-in-Picture mini-window is active (e.g., during off-screen Sim events, phone calls, or visitors), Live Play drops from `44–50–58 FPS` to **`10–12 FPS`** because the engine renders two isometric viewports simultaneously on the RK3326 CPU.
+  * **Workaround**: Frame rate recovers immediately once the PiP window closes, or you can disable **Picture-in-Picture** in the in-game **Game Options**.
+* **Dense Lot Camera Panning (`14–18 FPS`)**: Panning across heavily furnished lots with multiple Sims and objects is CPU-bound at **`14–18 FPS`** on the RK3326 Cortex-A35 (even with `SIMS_PAN_LOD="auto"` and `SIMS_ISO_CULL="1"`).
+  * **Workaround**: Optionally enable `SIMS_GPU_SMOOTH_PAN="1"` in `sims.cfg` (or `Sims_Config.sh`) for 60 FPS GPU-interpolated smooth panning.
+
+---
+
 ## Roadmap
 
 See [`PLAN.md`](PLAN.md), [`plans/archive-phase1-4.md`](plans/archive-phase1-4.md), and [`KNOWLEDGE.md`](KNOWLEDGE.md) for full engineering details.
