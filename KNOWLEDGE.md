@@ -217,3 +217,17 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
   * **DDR3L Bandwidth & `core_lock` Contention**: `tid=1` blitting `Surface_Blt` at `~58 FPS` contends heavily with `tid=3` on both `core_lock` and RK3326 DDR3L memory bandwidth, nearly doubling total cold-boot time.
   * **ARM64 Weak Memory Model**: Inline `Interlocked*` shims in `crates/compiler/src/translate/program/shims.rs` emit non-atomic `i32.load`/`i32.store` in precompiled `.so`/`.cwasm` artifacts without `dmb ish` barriers.
 * **Decision**: Reverted from `r36h-port` and archived on `origin/exp/parallel-cold-boot`. Cooperative time-slice tuning (`SIMS_COLD_BOOT_MODE="fast"|"balanced"|"smooth"`) already delivers `28–33 FPS` loading at only `+4.1s` (`83.06s` vs `78.98s`) with zero concurrency overhead or ARM64 memory-ordering risk. Future re-attempts should test `50–66 ms` (`15–20 FPS`) pacing first before investing in splitting `ddraw` locks or atomicizing inline shims.
+
+---
+
+## 9. Multi-Core 2D Isometric Kernels Experiment (Archived on `exp/parallel-iso`)
+
+* **Experiment Scope (`exp/parallel-iso`, commits `bf10cc8`, `bd8a598`)**: Prototyped opt-in 4-band horizontal parallelism (`--parallel-iso` / `SIMS_PARALLEL_ISO="0"`, 3 persistent hybrid-spin workers + calling thread in `iso_parallel.rs`) for `op=43/44` (`IsoFloorTile*`), `op=41` (`IsoZMaskDrawWhole`), and `op=28/29` (`IsoSpriteZBlit*`). Call-sequence audit confirmed deferred batching across guest returns is unsound because 11 C overrides and non-lifted guest code read/write `color_base`/`z_buf` directly and `IsoFloorTile` reuses `this` across tiles; synchronous per-call fork-join passed 100% bit-exact parity (`69/69` runtime-only, `79/79` jit + real `Sims.exe`, and on-device ARM64 NEON tests).
+* **Empirical A/B Results on Physical R36H (`RK3326` @ 1.3 GHz, `performance` governor, 200-frame ABBA)**:
+  * `op=44` `IsoFloorTileClipped` (68/f): `4.913 -> 5.034 ms/f` (**`-2.5%` slower**; vertical-stride DDR3L bandwidth-bound).
+  * `op=43` `IsoFloorTileUnclipped` (4/f): `0.312 -> 0.347 ms/f` (**`-11.1%` slower**).
+  * `op=41` `IsoZMaskDrawWhole` (32/f): `4.144 -> 3.395 ms/f` (**`+18.1%` faster**, run 1 `+31.8%`).
+  * `op=29` `IsoSpriteZBlitClipped` (16/f): `2.099 -> 1.370 ms/f` (**`+34.7%` faster**, run 1 `+42.4%`).
+  * `op=28` `IsoSpriteZBlitWhole` (6/f): `1.267 -> 0.701 ms/f` (**`+44.6%` faster**).
+  * Warmboot Neighborhood 1 (`--profile-boot`): `63.48` vs `63.73 FPS`, peak `RSS = 212.8–212.9 MiB` (`<= 450 MiB`).
+* **Decision (`NO-GO`)**: Archived on `origin/exp/parallel-iso` (not merged into `r36h-port`). Because `op=43/44` (51% of native kernel time) regresses on DDR3L bandwidth, enabling only the winning ops (`op=41 + op=28/29`, `4.01 ms/f` in `r36h_m22_wasm2c_profile.log`) saves only `~1.36 ms/f` (`~9.6%` of native kernels / ~`+0.38 FPS`), below the `>= 15%` Go threshold and not worth 3-core spin power/heat. If revisited later, cherry-pick only `op=28/29` + `op=41` (excluding `op=43/44`) and validate on a dense live Lot.
