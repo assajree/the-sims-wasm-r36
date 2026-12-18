@@ -2,7 +2,7 @@
 
 [package]
 name = "sims-native-host"
-version = "1.0.0"
+version = "1.1.0-dev"
 edition = "2021"
 description = "Native Linux / R36H ARM64 host for The Sims 1 (Complete Collection) built on sims-runtime + Wasmtime"
 
