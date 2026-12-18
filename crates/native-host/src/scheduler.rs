@@ -13,6 +13,7 @@ use crate::cursor::CursorState;
 use crate::dialog_nav::DialogNavShared;
 use crate::display::FrameMailbox;
 use crate::files::SaveStorage;
+use crate::gfx_options::{persist_gfx_options_in_cfg, read_from_guest_memory, GfxOptions};
 use crate::host_memory::{HostMemory, SharedGuestMemory, INITIAL_PAGES, MAX_PAGES};
 use crate::input::{InputEvent, InputQueue};
 use crate::linker::{
@@ -467,6 +468,8 @@ pub struct SharedHost {
     pub audio_ring: Option<Arc<AudioRingBuffer>>,
     pub profiler: Arc<BootProfiler>,
     pub snapshot_cfg: Option<SnapshotConfig>,
+    sims_cfg_path: Option<PathBuf>,
+    synced_gfx: Mutex<GfxOptions>,
     fps_cap_interval: Option<Duration>,
     cold_boot_mode: ColdBootMode,
     mono_offset_ms: f64,
@@ -509,6 +512,8 @@ impl SharedHost {
         audio_ring: Option<Arc<AudioRingBuffer>>,
         profiler: Arc<BootProfiler>,
         snapshot_cfg: Option<SnapshotConfig>,
+        sims_cfg_path: Option<PathBuf>,
+        initial_gfx: GfxOptions,
         fps_cap_hz: Option<u32>,
         cold_boot_mode: ColdBootMode,
         mono_offset_ms: f64,
@@ -534,6 +539,8 @@ impl SharedHost {
             audio_ring,
             profiler,
             snapshot_cfg,
+            sims_cfg_path,
+            synced_gfx: Mutex::new(initial_gfx),
             fps_cap_interval,
             cold_boot_mode,
             mono_offset_ms,
@@ -948,6 +955,42 @@ impl SharedHost {
         }
         let now = self.start_instant.elapsed().as_millis() as u64;
         now.saturating_sub(last) < 500
+    }
+
+    /// Sync any in-game Graphic/PiP option changes to `sims.cfg` immediately when changed.
+    pub fn sync_gfx_options_if_changed(&self) {
+        let committed = self.shared_mem.committed_bytes();
+        if committed < 0x0070_0000 {
+            return;
+        }
+        let mem_slice = unsafe { std::slice::from_raw_parts(self.shared_mem.as_ptr(), committed) };
+        let mut guard = self.synced_gfx.lock().unwrap();
+        let Some(current) = read_from_guest_memory(mem_slice, *guard) else {
+            return;
+        };
+        if current == *guard {
+            return;
+        }
+        *guard = current;
+        drop(guard);
+        if let Some(cfg_path) = self.sims_cfg_path.as_deref() {
+            match persist_gfx_options_in_cfg(cfg_path, current) {
+                Ok(()) => println!(
+                    "[gfx] synced in-game options to {}: {}",
+                    cfg_path.display(),
+                    current.signature()
+                ),
+                Err(e) => eprintln!(
+                    "[gfx] warning: failed to sync options to {}: {e}",
+                    cfg_path.display()
+                ),
+            }
+        }
+    }
+
+    /// Current canonical graphic/PiP signature for `SnapshotHeader`.
+    pub fn current_gfx_signature(&self) -> String {
+        self.synced_gfx.lock().unwrap().signature()
     }
 
     /// Wait briefly for worker threads to unwind and compact/flush save storage.
@@ -2595,6 +2638,7 @@ fn finish_call<C: GuestThreadCtx>(
         if api.storage {
             match core.storage.flush_files(&mut core.kernel) {
                 Ok(n) if n > 0 => {
+                    host.sync_gfx_options_if_changed();
                     if host.snapshot_saved.load(Ordering::Acquire) {
                         host.dirty_since_snap.store(true, Ordering::Release);
                         *host.last_write_instant.lock().unwrap() = Some(Instant::now());
@@ -2784,6 +2828,8 @@ fn finish_call<C: GuestThreadCtx>(
                 unsafe {
                     let core = host.core_mut();
                     let _ = core.storage.compact_if_large(&mut core.kernel);
+                    host.sync_gfx_options_if_changed();
+                    let snap_gfx_sig = host.current_gfx_signature();
                     let _ = core.kernel.sync_graphics_surfaces(&core.process);
                     core.kernel.sync_cs_from_guest(&core.process);
                     let mono_ms = host.monotonic_ms_locked();
@@ -2795,7 +2841,7 @@ fn finish_call<C: GuestThreadCtx>(
                         &cfg.path,
                         &cfg.save_dir,
                         &cfg.lang,
-                        &cfg.gfx_signature,
+                        &snap_gfx_sig,
                         host.metadata.entry,
                         host.metadata.func_count,
                         cfg.blocks_crc32,

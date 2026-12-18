@@ -176,6 +176,44 @@ pub fn read_from_guest_memory(mem: &[u8], fallback: GfxOptions) -> Option<GfxOpt
     })
 }
 
+/// Write Graphic Options & Live PiP state directly into `Sims.exe` guest memory
+/// (used right after restoring `warmboot.snap` so config changes take effect without cold boot).
+pub fn write_to_guest_memory(mem: &mut [u8], opts: GfxOptions) {
+    if let Some(b) = mem.get_mut(VA_SHADOWS) {
+        *b = u8::from(opts.shadows);
+    }
+    if let Some(b) = mem.get_mut(VA_LIGHTING) {
+        *b = u8::from(opts.lighting);
+    }
+    if let Some(b) = mem.get_mut(VA_OPTIONS_MGR_TRANS_UI) {
+        *b = u8::from(opts.trans_ui);
+    }
+    if let Some(b) = mem.get_mut(VA_OPTIONS_MGR_LIVE_PIP) {
+        *b = u8::from(opts.live_pip);
+    }
+    if let Some(dst) = mem.get_mut(VA_CHAR_DETAIL..VA_CHAR_DETAIL + 4) {
+        dst.copy_from_slice(&(opts.character as u32).to_le_bytes());
+    }
+    if let Some(terrain_mgr) = (|| -> Option<usize> {
+        let app = read_u32(mem, VA_G_P_APP)? as usize;
+        if app == 0 {
+            return None;
+        }
+        let lot_view = read_u32(mem, app.checked_add(0x20)?)? as usize;
+        if lot_view == 0 {
+            return None;
+        }
+        let tm = read_u32(mem, lot_view.checked_add(0x18)?)? as usize;
+        (tm != 0).then_some(tm)
+    })() {
+        if let Some(off) = terrain_mgr.checked_add(0xcc) {
+            if let Some(dst) = mem.get_mut(off..off + 4) {
+                dst.copy_from_slice(&(opts.terrain as u32).to_le_bytes());
+            }
+        }
+    }
+}
+
 /// Update `SIMS_GFX_*` keys in-place in `sims.cfg`, preserving all comments and other keys.
 pub fn persist_gfx_options_in_cfg(path: &Path, opts: GfxOptions) -> io::Result<()> {
     let bit = |b: bool| if b { "1" } else { "0" };
@@ -290,6 +328,18 @@ mod tests {
         assert!(parsed.live_pip);
         assert_eq!(parsed.character, DetailLevel::High);
         assert_eq!(parsed.terrain, DetailLevel::High);
+
+        let new_opts = GfxOptions {
+            shadows: false,
+            lighting: true,
+            trans_ui: false,
+            terrain: DetailLevel::Low,
+            character: DetailLevel::Med,
+            live_pip: false,
+        };
+        write_to_guest_memory(&mut mem, new_opts);
+        let roundtrip = read_from_guest_memory(&mem, GfxOptions::default()).unwrap();
+        assert_eq!(roundtrip, new_opts);
     }
 
     #[test]

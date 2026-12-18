@@ -481,14 +481,13 @@ pub fn try_load_warm_snapshot(
         journal_is_compatible(save_dir, header.save_journal_len, header.save_journal_crc32, 8_192);
     if header.version != SNAP_VERSION
         || header.lang != lang
-        || header.gfx_signature != gfx_signature
         || header.entry != entry
         || header.func_count != func_count
         || header.blocks_crc32 != blocks_crc32
         || !journal_compatible
     {
         println!(
-            "[snapshot] stale snapshot {} (ver={}/{}, blocks={:#x}/{:#x}, lang={}/{}, gfx={}/{}, journal={}B:{:#x}/{}B:{:#x}) — falling back to cold boot",
+            "[snapshot] stale snapshot {} (ver={}/{}, blocks={:#x}/{:#x}, lang={}/{}, journal={}B:{:#x}/{}B:{:#x}) — falling back to cold boot",
             path.display(),
             header.version,
             SNAP_VERSION,
@@ -496,8 +495,6 @@ pub fn try_load_warm_snapshot(
             blocks_crc32,
             header.lang,
             lang,
-            header.gfx_signature,
-            gfx_signature,
             header.save_journal_len,
             header.save_journal_crc32,
             cur_jlen,
@@ -719,8 +716,17 @@ mod tests {
         .unwrap();
         assert!(stale.is_none());
 
-        // 1b. Mismatched gfx_signature cleanly invalidates snapshot -> Ok(None).
-        let stale_gfx = try_load_warm_snapshot(
+        // 1b. Mismatched gfx_signature does NOT invalidate warmboot.snap (host patches RAM on restore).
+        let mem_gfx = SharedGuestMemory::new(32 * 1024 * 1024).unwrap();
+        mem_gfx.ensure_bytes(16 * 1024 * 1024).unwrap();
+        let mut proc_gfx = Process::new(
+            HostMemory::new(Arc::clone(&mem_gfx)),
+            ALLOCATION_START,
+            ADDRESS_LIMIT,
+        )
+        .unwrap();
+        let mut kern_gfx = Kernel::default();
+        let restored_with_diff_gfx = try_load_warm_snapshot(
             &snap_path,
             &dir,
             "USEnglish",
@@ -728,12 +734,12 @@ mod tests {
             0x0063_8274,
             25530,
             0x1234_abcd,
-            &shared_mem,
-            &mut process,
-            &mut kernel,
+            &mem_gfx,
+            &mut proc_gfx,
+            &mut kern_gfx,
         )
         .unwrap();
-        assert!(stale_gfx.is_none());
+        assert!(restored_with_diff_gfx.is_some());
 
         // 2. Matching blocks_crc32 restores normal RAM AND zeroes IDX_CACHE_ADDR!
         let mem2 = SharedGuestMemory::new(32 * 1024 * 1024).unwrap();

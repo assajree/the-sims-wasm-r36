@@ -34,9 +34,7 @@ use crate::cursor::CursorState;
 use crate::dialog_nav::DialogNavShared;
 use crate::display::{run_headless_loop, CursorOverlay, FrameMailbox, SdlGlesDisplay};
 use crate::files::{mount_game_dir, SaveStorage};
-use crate::gfx_options::{
-    persist_gfx_options_in_cfg, read_from_guest_memory, DetailLevel, GfxOptions,
-};
+use crate::gfx_options::{write_to_guest_memory, DetailLevel, GfxOptions};
 use crate::host_memory::{current_rss_mib, HostMemory, SharedGuestMemory, SharedMemoryCreator};
 use crate::input::{InputQueue, SdlInputState};
 use crate::linker::{
@@ -544,6 +542,7 @@ fn main() -> Result<()> {
         live_pip: GfxOptions::parse_bool_flag(&args.gfx_pip),
     };
     let gfx_sig = gfx_opts.signature();
+    println!("[gfx] startup options: {gfx_sig}");
     let command_line = if args.no_thread_init {
         format!(
             "C:\\Sims\\Sims.exe -skip_intro -skip_verify -r800x600 -no_thread_init {}",
@@ -623,6 +622,14 @@ fn main() -> Result<()> {
                 &mut kernel,
             ) {
                 Ok(Some(loaded)) => {
+                    let committed = shared_mem.committed_bytes();
+                    if committed >= 0x0070_0000 {
+                        let mem_slice = unsafe {
+                            std::slice::from_raw_parts_mut(shared_mem.as_ptr(), committed)
+                        };
+                        write_to_guest_memory(mem_slice, gfx_opts);
+                        println!("[gfx] applied warm-boot options: {gfx_sig}");
+                    }
                     let rmap = Arc::new(ResumeMap::load(&blocks_path)?);
                     cursor_state.restore_snapshot(&loaded.cursor);
                     mono_offset_ms = loaded.mono_ms;
@@ -782,6 +789,8 @@ fn main() -> Result<()> {
         audio_ring_opt,
         Arc::clone(&profiler),
         snapshot_cfg,
+        args.sims_cfg.clone(),
+        gfx_opts,
         guest_fps_cap,
         cold_boot_mode,
         mono_offset_ms,
@@ -1065,27 +1074,7 @@ fn main() -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("guest main thread panicked"))?;
 
-    if let Some(cfg_path) = args.sims_cfg.as_deref() {
-        let committed = shared_mem.committed_bytes();
-        if committed >= 0x0070_0000 {
-            let mem_slice = unsafe { std::slice::from_raw_parts(shared_mem.as_ptr(), committed) };
-            if let Some(current_gfx) = read_from_guest_memory(mem_slice, gfx_opts) {
-                if current_gfx != gfx_opts {
-                    match persist_gfx_options_in_cfg(cfg_path, current_gfx) {
-                        Ok(()) => println!(
-                            "[gfx] synced in-game options to {}: {}",
-                            cfg_path.display(),
-                            current_gfx.signature()
-                        ),
-                        Err(e) => eprintln!(
-                            "[gfx] warning: failed to sync options to {}: {e}",
-                            cfg_path.display()
-                        ),
-                    }
-                }
-            }
-        }
-    }
+    host.sync_gfx_options_if_changed();
 
     drop(display_opt);
     drop(_audio_dev_opt);

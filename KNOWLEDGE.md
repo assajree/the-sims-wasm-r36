@@ -249,3 +249,16 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
   * The Bio `TextInput` (`360 <= y < 490`, `x ≈ 400`) has a larger horizontal offset from `PersonalityBar` (`x ≈ 260`) than `Done`/`Confirm` (`x ≈ 200, y ≈ 550`), so generic 2D cone scoring skips Bio unless explicit vertical routing is applied.
 * **OSK Docking vs. Text Fields (`640×480` virtual)**:
   * The `600×234` OSK panel docks cleanly at bottom (`y = 236..470`) for top-half fields (`y < 100`, Family/Sim Name) and at top (`y = 10..244`) for bottom-half fields (Bio `y ≈ 445`), selected automatically via `cursor_y >= guest_h * 0.5`.
+
+---
+
+## 11. `cOptionsMgr` CLI Flags & In-Game Graphic/PiP Addresses (`Sims.exe` v1.9.1.0)
+
+* **Command-Line Override (`0x4e69a6`)**: `cOptionsMgr::DoRecon` (`0x4e64a0`) loads `UserData*/Options.iff` (`Optn` chunk) first, then immediately invokes `cOptionsMgr::ParseCommandLine` (`0x4e652e -> 0x4e69a6`), which accepts:
+  * `-shadows on|off`, `-lighting on|off`, `-transui on|off`, `-terrdtl low|med|high`, `-chardtl low|med|high`, `-livepip on|off`
+* **Verified Guest Memory Locations** (used by `crates/native-host/src/gfx_options.rs` to sync in-game changes back to `sims.cfg` on clean exit):
+  * Shadows (`u8`): `0x006f0138` (`0` = off, `1` = on)
+  * Lighting (`u8`): `0x006f013a` (`0` = off, `1` = on)
+  * `cOptionsMgr` static singleton (`0x4e609e`): `0x006f25d8` (`+0x1` = `transui` `u8`, `+0x4` = `livepip` `u8`)
+  * Character Detail (`u32`): `0x006d6360` (`0` = low, `1` = med, `2` = high)
+  * Terrain Detail (`u32`): `[[[0x006e486c] + 0x20] + 0x18] + 0xcc` (`0` = low, `1` = med, `2` = high; via `0x4e6141 -> 0x4c4472 -> 0x49c484`)
