@@ -26,6 +26,9 @@ Detailed runbook extracted from [SKILL.md](../SKILL.md) §8 covering boot I/O op
 - **Modal-Exit Settle Timer Reset (Prevent OSD flashing on closing modal)**:
   - **Pitfall**: If `last_write_instant` ages past the `1200 ms` settle threshold while a transient modal (Create/Select-A-Family) is still open, auto-refresh triggers on the very first `PeekMessageA` after modal close — **before** Neighborhood renders a single frame — painting `SAVING...` over the last modal frame.
   - **Fix**: Whenever `dirty_since_snap` is set and `is_transient_modal_open()` is `true`, continuously reset `last_write_instant = Some(Instant::now())`. Once the modal closes, the parent screen always renders cleanly for the full `1200 ms` settle window before snapshot capture begins.
+- **Compact-Before-Snapshot & Clean-Snapshot Shutdown Guard (Never invalidate `warmboot.snap` on exit)**:
+  - **Pitfall**: Calling `compact_if_large()` inside `shutdown_and_flush()` *after* `save_warm_snapshot()` (e.g., exit-snapshot or `Select + L2`) shrinks `save_journal.sms1` on disk after `SnapshotHeader` already stamped the pre-compaction `(journal_len, journal_crc32)`, causing `try_load_warm_snapshot()` to reject `warmboot.snap` as stale on next launch (`[snapshot] stale snapshot ... journal=<hdr>/<cur>` in `/roms/ports/sims/sims.log`).
+  - **Fix**: Run `compact_if_large()` **before** `save_warm_snapshot()` so the snapshot stamps the compacted journal, and in `shutdown_and_flush()` skip `compact_if_large()` (run only `flush_files()` + `flush_registry()`) whenever `snapshot_saved && !dirty_since_snap`.
 
 ## 4. KMSDRM Quiet Snapshot Pause, Input Lock & Minimalist Status OSD
 - **Manual Snapshot Hotkey (`Select + L2`)**: Combine `Select` (`b12`) + `L2` (`b6`), setting `select_combo_used = true` so releasing `Select` or `L2` never fires their standalone bindings. Wake `pace_guest_frame()` immediately when triggered.
