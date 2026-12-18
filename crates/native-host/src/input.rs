@@ -371,7 +371,7 @@ impl DialogNavTracker {
         }
         let len = snap.buttons.len() as isize;
         let cur = self.active_btn_idx.min(snap.buttons.len() - 1) as isize;
-        let next = (cur + delta).rem_euclid(len) as usize;
+        let next = (cur + delta).clamp(0, len - 1) as usize;
         self.active_btn_idx = next;
         let max_x = (guest_w - 1.0).max(0.0);
         let max_y = (guest_h - 1.0).max(0.0);
@@ -1732,7 +1732,7 @@ mod tests {
     }
 
     #[test]
-    fn dialog_nav_tracker_snaps_wraps_and_restores_cursor() {
+    fn dialog_nav_tracker_snaps_clamps_and_restores_cursor() {
         let mut tracker = DialogNavTracker::default();
         let mut cx = 123.0;
         let mut cy = 456.0;
@@ -1748,17 +1748,17 @@ mod tests {
         // Same dialog stays put on subsequent poll.
         assert!(!tracker.sync_dialog(&snap, &mut cx, &mut cy, 800.0, 600.0));
 
-        // D-Pad Left wraps from 0 -> 2.
+        // D-Pad Left at index 0 clamps at 0.
         assert!(tracker.step_button(&snap, -1, &mut cx, &mut cy, 800.0, 600.0));
-        assert_eq!((cx, cy), (550.0, 400.0));
-
-        // D-Pad Right wraps from 2 -> 0.
-        assert!(tracker.step_button(&snap, 1, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (300.0, 400.0));
 
-        // D-Pad Right moves 0 -> 1.
+        // D-Pad Right moves 0 -> 1 -> 2, then clamps at 2.
         assert!(tracker.step_button(&snap, 1, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (450.0, 400.0));
+        assert!(tracker.step_button(&snap, 1, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (550.0, 400.0));
+        assert!(tracker.step_button(&snap, 1, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (550.0, 400.0));
 
         // Closing dialog restores original cursor position (123, 456).
         let closed = DialogNavState::default();

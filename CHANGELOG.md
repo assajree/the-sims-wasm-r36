@@ -6,7 +6,7 @@ Entries are written in plain, player-friendly English for use in release notes.
 ## [Unreleased]
 
 ### Added
-- Opt-in popup dialog auto-mouse (`SIMS_AUTO_DIALOG_MOUSE="0"` default in `sims.cfg`, `--auto-dialog-mouse`, and `Auto Dialog Mouse` toggle in `Sims_Config.sh`) that snaps the cursor to the first button when a popup dialog opens, cycles buttons with D-Pad Left/Right (wrapping around), and restores the previous cursor position when the dialog closes.
+- Opt-in popup dialog auto-mouse (`SIMS_AUTO_DIALOG_MOUSE="0"` default in `sims.cfg`, `--auto-dialog-mouse`, and `Auto Dialog Mouse` toggle in `Sims_Config.sh`) that snaps the cursor to the first button when a popup dialog opens, cycles buttons with D-Pad Left/Right (clamping at the first/last button), and restores the previous cursor position when the dialog closes.
 - Thai Kedmanee 13-column layout in the On-Screen Keyboard (`osk.rs`) with `NotoLoopedThai-Regular.ttf` keycap rendering, `CP874` `WM_CHAR` injection, `Select` / `TH/EN` language toggle, and a Dark Blue The Sims 1 visual theme.
 - Built-in sharded `wasm2c` + C-override patcher (`wasm2c_builder.rs`) inside `sims-builder` (`--backend auto|wasm2c|cwasm|both`), enabling Windows Drag & Drop and Linux single-command `sims_guest.aarch64.so` builds with a portable `toolchain/` kit (no Docker or Python required).
 
