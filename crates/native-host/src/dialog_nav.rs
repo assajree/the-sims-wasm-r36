@@ -75,8 +75,9 @@ pub enum NavTargetRole {
     TextInput, // Pressing A focuses input and auto-opens OSK
     Confirm,   // Start shortcut target (Done / Move In)
     Cancel,    // B/Cancel shortcut target
-    ListRow,   // Family row in PickFamily (L1/R1 steps up/down)
-    HeadPrev,  // L1 shortcut in DesignCharacter
+    ListRow,     // Family row in PickFamily (L1/R1 steps up/down)
+    SimPortrait, // Sim portrait inside a PickFamily row (focused after clicking family)
+    HeadPrev,    // L1 shortcut in DesignCharacter
     HeadNext,  // R1 shortcut in DesignCharacter
     BodyPrev,  // L2 shortcut in DesignCharacter
     BodyNext,  // R2 shortcut in DesignCharacter
@@ -490,14 +491,15 @@ fn build_targets(kind: NavScreenKind, rects: &[Rect]) -> Vec<NavTarget> {
             for r in rects {
                 let (x, y) = r.center();
                 if (40..=720).contains(&x) && (60..=460).contains(&y) {
-                    // Skip individual Sim portrait buttons inside family rows; keep only full-row widgets.
-                    if r.width() < 200 {
-                        continue;
-                    }
+                    let role = if r.width() < 200 {
+                        NavTargetRole::SimPortrait
+                    } else {
+                        NavTargetRole::ListRow
+                    };
                     targets.push(NavTarget {
                         x,
                         y,
-                        role: NavTargetRole::ListRow,
+                        role,
                         is_initial: false,
                     });
                 } else {

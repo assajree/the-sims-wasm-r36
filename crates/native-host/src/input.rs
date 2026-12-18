@@ -321,6 +321,7 @@ struct DialogNavTracker {
     active_ptr: u32,
     active_btn_idx: usize,
     saved_cursor_pos: Option<(f32, f32)>,
+    sim_focus_row_y: Option<i32>,
 }
 
 impl DialogNavTracker {
@@ -345,6 +346,7 @@ impl DialogNavTracker {
                     };
                 }
                 self.active_ptr = snap.modal_ptr;
+                self.sim_focus_row_y = None;
                 let init_idx = snap.initial_index();
                 self.active_btn_idx = init_idx;
                 let target = &snap.targets[init_idx];
@@ -355,6 +357,7 @@ impl DialogNavTracker {
         } else if self.active_ptr != 0 {
             self.active_ptr = 0;
             self.active_btn_idx = 0;
+            self.sim_focus_row_y = None;
             let saved = self.saved_cursor_pos.take();
             if restore_cursor {
                 if let Some((sx, sy)) = saved {
@@ -399,11 +402,81 @@ impl DialogNavTracker {
             return true;
         }
 
+        if snap.screen_kind == NavScreenKind::PickFamily {
+            if let Some(row_y) = self.sim_focus_row_y {
+                if dy == 0 && dx != 0 {
+                    let mut row_sims: Vec<(usize, i32)> = snap
+                        .targets
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| {
+                            t.role == NavTargetRole::SimPortrait && (t.y - row_y).abs() <= 30
+                        })
+                        .map(|(i, t)| (i, t.x))
+                        .collect();
+                    if !row_sims.is_empty() {
+                        row_sims.sort_by_key(|&(_, x)| x);
+                        let cur_pos = row_sims
+                            .iter()
+                            .position(|&(i, _)| i == self.active_btn_idx)
+                            .unwrap_or(0);
+                        let next_pos = if dx < 0 {
+                            cur_pos.saturating_sub(1)
+                        } else {
+                            (cur_pos + 1).min(row_sims.len() - 1)
+                        };
+                        let next_idx = row_sims[next_pos].0;
+                        self.active_btn_idx = next_idx;
+                        let target = &snap.targets[next_idx];
+                        *cursor_x = (target.x as f32).clamp(0.0, max_x);
+                        *cursor_y = (target.y as f32).clamp(0.0, max_y);
+                        return true;
+                    }
+                } else if dy != 0 {
+                    // Leaving Sim portrait focus on Up/Down steps directly to the adjacent ListRow.
+                    self.sim_focus_row_y = None;
+                    let mut rows: Vec<(usize, i32)> = snap
+                        .targets
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.role == NavTargetRole::ListRow)
+                        .map(|(i, t)| (i, t.y))
+                        .collect();
+                    rows.sort_by_key(|&(_, y)| y);
+                    if let Some(cur_row_pos) = rows
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, &(_, y))| (y - row_y).abs())
+                        .map(|(pos, _)| pos)
+                    {
+                        let next_pos = if dy < 0 {
+                            cur_row_pos.checked_sub(1)
+                        } else if cur_row_pos + 1 < rows.len() {
+                            Some(cur_row_pos + 1)
+                        } else {
+                            None
+                        };
+                        if let Some(np) = next_pos {
+                            let next_idx = rows[np].0;
+                            self.active_btn_idx = next_idx;
+                            let target = &snap.targets[next_idx];
+                            *cursor_x = (target.x as f32).clamp(0.0, max_x);
+                            *cursor_y = (target.y as f32).clamp(0.0, max_y);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
         let ox = cursor_x.round() as i32;
         let oy = cursor_y.round() as i32;
         let find_best = |require_cone: bool| -> Option<(f32, usize)> {
             let mut best: Option<(f32, usize)> = None;
             for (idx, target) in snap.targets.iter().enumerate() {
+                if target.role == NavTargetRole::SimPortrait {
+                    continue;
+                }
                 let vx = target.x - ox;
                 let vy = target.y - oy;
                 let primary = vx * dx + vy * dy;
@@ -411,8 +484,11 @@ impl DialogNavTracker {
                     continue;
                 }
                 let cross = (vx * dy - vy * dx).abs();
-                if require_cone && cross > primary * 2 {
-                    continue;
+                if require_cone {
+                    let max_cross = if dy == 0 { primary / 2 } else { primary * 2 };
+                    if cross > max_cross {
+                        continue;
+                    }
                 }
                 let score = (primary as f32) + 2.5 * (cross as f32);
                 if best.map_or(true, |(best_score, _)| score < best_score) {
@@ -430,6 +506,52 @@ impl DialogNavTracker {
             return true;
         }
         false
+    }
+
+    fn focus_first_sim_in_clicked_row(
+        &mut self,
+        snap: &DialogNavState,
+        cursor_x: &mut f32,
+        cursor_y: &mut f32,
+        guest_w: f32,
+        guest_h: f32,
+    ) -> bool {
+        if snap.modal_ptr == 0 || snap.screen_kind != NavScreenKind::PickFamily {
+            return false;
+        }
+        let cx = cursor_x.round() as i32;
+        let cy = cursor_y.round() as i32;
+        let Some(row_y) = snap
+            .targets
+            .iter()
+            .filter(|t| t.role == NavTargetRole::ListRow)
+            .min_by_key(|t| (t.x - cx).abs() + (t.y - cy).abs())
+            .filter(|t| (t.x - cx).abs() <= 40 && (t.y - cy).abs() <= 28)
+            .map(|t| t.y)
+        else {
+            return false;
+        };
+
+        let mut row_sims: Vec<(usize, i32)> = snap
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.role == NavTargetRole::SimPortrait && (t.y - row_y).abs() <= 30)
+            .map(|(i, t)| (i, t.x))
+            .collect();
+        if row_sims.is_empty() {
+            return false;
+        }
+        row_sims.sort_by_key(|&(_, x)| x);
+        let first_idx = row_sims[0].0;
+        self.sim_focus_row_y = Some(row_y);
+        self.active_btn_idx = first_idx;
+        let max_x = (guest_w - 1.0).max(0.0);
+        let max_y = (guest_h - 1.0).max(0.0);
+        let target = &snap.targets[first_idx];
+        *cursor_x = (target.x as f32).clamp(0.0, max_x);
+        *cursor_y = (target.y as f32).clamp(0.0, max_y);
+        true
     }
 
     fn step_list_row(
@@ -1425,6 +1547,21 @@ impl SdlInputState {
                                                 });
                                                 mouse_dirty = false;
                                                 self.toggle_osk(queue);
+                                            } else if self.dialog_nav.is_enabled()
+                                                && self.dialog_tracker.focus_first_sim_in_clicked_row(
+                                                    &dialog_snap,
+                                                    &mut self.cursor_x,
+                                                    &mut self.cursor_y,
+                                                    self.guest_w,
+                                                    self.guest_h,
+                                                )
+                                            {
+                                                queue.push(InputEvent::Mouse {
+                                                    x: self.cursor_x as i32,
+                                                    y: self.cursor_y as i32,
+                                                    buttons: self.mouse_buttons,
+                                                });
+                                                mouse_dirty = false;
                                             }
                                         }
                                     } else if creation_active {
@@ -2090,5 +2227,62 @@ mod tests {
         let closed = DialogNavState::default();
         assert!(tracker.sync_dialog(&closed, true, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (77.0, 88.0));
+    }
+
+    #[test]
+    fn dialog_nav_tracker_pick_family_focuses_sim_after_click() {
+        use crate::dialog_nav::NavTarget;
+        let mut tracker = DialogNavTracker::default();
+        let mut cx = 0.0;
+        let mut cy = 0.0;
+
+        let pick_family = DialogNavState {
+            screen_kind: NavScreenKind::PickFamily,
+            modal_ptr: 0x3_1000,
+            targets: vec![
+                NavTarget { x: 388, y: 96, role: NavTargetRole::ListRow, is_initial: true },
+                NavTarget { x: 173, y: 108, role: NavTargetRole::SimPortrait, is_initial: false },
+                NavTarget { x: 223, y: 108, role: NavTargetRole::SimPortrait, is_initial: false },
+                NavTarget { x: 388, y: 162, role: NavTargetRole::ListRow, is_initial: false },
+            ],
+        };
+        assert!(tracker.sync_dialog(&pick_family, false, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (388.0, 96.0));
+
+        // Before clicking family, Left/Right must NOT jump to SimPortrait.
+        assert!(!tracker.step_dir(&pick_family, -1, 0, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (388.0, 96.0));
+
+        // Clicking row 1 focuses first SimPortrait in row 1.
+        assert!(tracker.focus_first_sim_in_clicked_row(&pick_family, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (173.0, 108.0));
+
+        // Now Right/Left steps across SimPortraits in row 1.
+        assert!(tracker.step_dir(&pick_family, 1, 0, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (223.0, 108.0));
+        assert!(tracker.step_dir(&pick_family, -1, 0, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (173.0, 108.0));
+
+        // Pressing Down exits SimPortrait focus and moves cleanly to Row 2 (not Cancel/Back).
+        let pick_family_with_back = DialogNavState {
+            screen_kind: NavScreenKind::PickFamily,
+            modal_ptr: 0x3_1000,
+            targets: vec![
+                NavTarget { x: 388, y: 96, role: NavTargetRole::ListRow, is_initial: true },
+                NavTarget { x: 173, y: 108, role: NavTargetRole::SimPortrait, is_initial: false },
+                NavTarget { x: 223, y: 108, role: NavTargetRole::SimPortrait, is_initial: false },
+                NavTarget { x: 388, y: 162, role: NavTargetRole::ListRow, is_initial: false },
+                NavTarget { x: 388, y: 426, role: NavTargetRole::ListRow, is_initial: false },
+                NavTarget { x: 200, y: 550, role: NavTargetRole::Cancel, is_initial: false },
+            ],
+        };
+        assert!(tracker.step_dir(&pick_family_with_back, 0, 1, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (388.0, 162.0));
+
+        // Pressing Left from empty Row 6 (388, 426) must NOT jump to Cancel/Back (200, 550).
+        assert!(tracker.step_dir(&pick_family_with_back, 0, 1, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (388.0, 426.0));
+        assert!(!tracker.step_dir(&pick_family_with_back, -1, 0, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (388.0, 426.0));
     }
 }
