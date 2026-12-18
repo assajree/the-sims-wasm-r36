@@ -5,6 +5,8 @@ Entries are written in plain, player-friendly English for use in release notes.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-19
+
 ### Added
 - Configurable in-game Graphic Options (`SIMS_GFX_SHADOWS="0"`, `SIMS_GFX_LIGHTING="0"`, `SIMS_GFX_TRANS_UI="0"`, `SIMS_GFX_TERRAIN="med"`, `SIMS_GFX_CHAR="low"`) and Live Picture-in-Picture toggle (`SIMS_GFX_PIP="0"`) in `sims.cfg`, `sims.sh`, `Sims_Config.sh`, and `sims-native-host`, with automatic `warmboot.snap` rebuild on config change and in-game option sync back to `sims.cfg` on exit.
 - Opt-in popup dialog auto-mouse (`SIMS_AUTO_DIALOG_MOUSE="0"` default in `sims.cfg`, `--auto-dialog-mouse`, and `Auto Dialog Mouse` toggle in `Sims_Config.sh`) that snaps the cursor to the first button when a popup dialog opens, cycles buttons with D-Pad Left/Right (clamping at the first/last button), and restores the previous cursor position when the dialog closes.
