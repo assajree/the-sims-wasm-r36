@@ -63,6 +63,11 @@ Disassembly at `VA 0x4f4858..0x4f4898`:
 * `Sims.exe` natively supports Thai via `SIMS_LANGUAGE=Thai` / `-lThai` (`kRes_LanguageThai = 19` in `UIGraphics/Res_Languages.h`).
 * Unlike Latin languages (which use embedded bitmap fonts via `cTSFont`), Thai uses class `cTSDBFontThai` (RTTI at `0x2d9dd4`), which decodes Windows-874 (`CP874` / TIS-620) strings from `.iff` `STR#` chunks and renders glyphs through Win32 GDI (`CreateFontA` + `CreateDIBSection` + `DrawTextA`).
 
+### 1.6 `gWinMgr` & `cWinBase` Dialog / Button Layout (`Sims.exe` v1.9.1.0)
+* `gWinMgr` (`0x006f_e8f4`): `+0x24` = `modal_cur`, `+0x28` = `modal_root`, `+0x2c` = `root_win` (parent of modeless popups & HUD).
+* `cWinBase`: `+0x0c..+0x1c` = `screen_rect` (`left, top, right, bottom` i32), `+0x38` = children doubly-linked list sentinel (`next=[node+0x00]`, `child=[node+0x08]`), `+0x9c` = `flags` (`0x01`=visible, `0x02`=enabled; e.g. `0x4053` on active buttons — bit `0x80` is NOT required).
+* Buttons & Help Dialog: `cTSWinButton` (`0x0067_5ccc`) and `cWinButton` (`0x0067_3ff4`) share `slot 76` (`0x005e_4f36`), while `cTSWinButton` overrides `slot 57` (`0x005e_435e` != `cWinBase` `0x005d_d76b`, leaving `slot 75` passthrough). The in-lot Help/Tutorial dialog uses `cWinPictureDialog` variant vtable `0x0066_6ddc` (shares init `0x0052_3606` with `0x0066_cd10`).
+
 ---
 
 ## 2. Upstream `the-sims-wasm` Architecture & Host ABI
