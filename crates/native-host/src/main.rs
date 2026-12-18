@@ -11,6 +11,7 @@
 
 mod audio;
 mod cursor;
+mod dialog_nav;
 mod display;
 mod files;
 mod host_memory;
@@ -29,6 +30,7 @@ mod wasm2c_backend;
 
 use crate::audio::{AudioRingBuffer, SdlAudioOutput};
 use crate::cursor::CursorState;
+use crate::dialog_nav::DialogNavShared;
 use crate::display::{run_headless_loop, CursorOverlay, FrameMailbox, SdlGlesDisplay};
 use crate::files::{mount_game_dir, SaveStorage};
 use crate::host_memory::{current_rss_mib, HostMemory, SharedGuestMemory, SharedMemoryCreator};
@@ -203,6 +205,10 @@ struct Args {
     /// Disable E2.1 isometric top-cull (`0x4ad6cc`) and empty-tile fast-skip (`0x4adabb`) for A/B parity checks.
     #[arg(long, default_value_t = false)]
     no_iso_cull: bool,
+
+    /// Auto-snap mouse cursor to popup dialog buttons and navigate with D-Pad Left/Right (`1`/`true` or `0`/`false`).
+    #[arg(long, default_value = "0")]
+    auto_dialog_mouse: String,
 
     /// Dynamic Pan LOD mode: `auto` (defer GC / skip transient ground shadows only during >50 ms Lot pan spikes) or `off`.
     #[arg(long, default_value = "auto")]
@@ -619,6 +625,12 @@ fn main() -> Result<()> {
         (Some(sdl), Some(disp), audio_dev, audio_ring)
     };
 
+    let auto_dialog_mouse = parse_bool_flag(
+        &args.auto_dialog_mouse,
+        false,
+    );
+    let dialog_nav = DialogNavShared::new(auto_dialog_mouse);
+
     let mut sdl_input_state = sdl_opt.as_ref().map(|sdl| {
         let linear = !args.filter.eq_ignore_ascii_case("nearest");
         SdlInputState::new(
@@ -635,6 +647,7 @@ fn main() -> Result<()> {
             args.controls_cfg.as_deref(),
             Arc::clone(&smooth_pan),
             pan_invert,
+            Arc::clone(&dialog_nav),
         )
     });
 
@@ -700,6 +713,7 @@ fn main() -> Result<()> {
         Arc::clone(&mailbox),
         Arc::clone(&input_queue),
         Arc::clone(&cursor_state),
+        Arc::clone(&dialog_nav),
         Arc::clone(&smooth_pan),
         audio_ring_opt,
         Arc::clone(&profiler),

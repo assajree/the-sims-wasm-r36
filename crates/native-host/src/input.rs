@@ -19,6 +19,7 @@
 //! - `b14` = L3               -> Permanent Cursor Speed Toggle (`NORMAL` / `FAST`, persisted to `sims.cfg`)
 //! - `b15` = R3               -> Toggle On-Screen Keyboard
 
+use crate::dialog_nav::{DialogNavShared, DialogNavState};
 use crate::osk::{OskOverlay, OskPressAction, OskState, VK_BACK, VK_RETURN, VK_SHIFT};
 use crate::sdl2_ffi::*;
 use crate::smooth_pan::SmoothPanState;
@@ -270,6 +271,8 @@ pub struct SdlInputState {
     stick_ry: f32,
     pan_invert: bool,
     smooth_pan: Arc<SmoothPanState>,
+    dialog_nav: Arc<DialogNavShared>,
+    dialog_tracker: DialogNavTracker,
     pan_left: bool,
     pan_right: bool,
     pan_up: bool,
@@ -310,6 +313,73 @@ pub struct SdlInputState {
     pub zoom_1x1: bool,
     pub linear_filter: bool,
     pub show_fps: bool,
+}
+
+#[derive(Debug, Default)]
+struct DialogNavTracker {
+    active_ptr: u32,
+    active_btn_idx: usize,
+    saved_cursor_pos: Option<(f32, f32)>,
+}
+
+impl DialogNavTracker {
+    fn sync_dialog(
+        &mut self,
+        snap: &DialogNavState,
+        cursor_x: &mut f32,
+        cursor_y: &mut f32,
+        guest_w: f32,
+        guest_h: f32,
+    ) -> bool {
+        let max_x = (guest_w - 1.0).max(0.0);
+        let max_y = (guest_h - 1.0).max(0.0);
+        if snap.modal_ptr != 0 {
+            if snap.modal_ptr != self.active_ptr && !snap.buttons.is_empty() {
+                if self.active_ptr == 0 {
+                    self.saved_cursor_pos = Some((*cursor_x, *cursor_y));
+                }
+                self.active_ptr = snap.modal_ptr;
+                self.active_btn_idx = 0;
+                let (bx, by) = snap.buttons[0];
+                *cursor_x = (bx as f32).clamp(0.0, max_x);
+                *cursor_y = (by as f32).clamp(0.0, max_y);
+                return true;
+            }
+        } else if self.active_ptr != 0 {
+            self.active_ptr = 0;
+            self.active_btn_idx = 0;
+            if let Some((sx, sy)) = self.saved_cursor_pos.take() {
+                *cursor_x = sx.clamp(0.0, max_x);
+                *cursor_y = sy.clamp(0.0, max_y);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn step_button(
+        &mut self,
+        snap: &DialogNavState,
+        delta: isize,
+        cursor_x: &mut f32,
+        cursor_y: &mut f32,
+        guest_w: f32,
+        guest_h: f32,
+    ) -> bool {
+        if snap.modal_ptr == 0 || snap.buttons.is_empty() {
+            return false;
+        }
+        let len = snap.buttons.len() as isize;
+        let cur = self.active_btn_idx.min(snap.buttons.len() - 1) as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.active_btn_idx = next;
+        let max_x = (guest_w - 1.0).max(0.0);
+        let max_y = (guest_h - 1.0).max(0.0);
+        let (bx, by) = snap.buttons[next];
+        *cursor_x = (bx as f32).clamp(0.0, max_x);
+        *cursor_y = (by as f32).clamp(0.0, max_y);
+        true
+    }
 }
 
 const CURSOR_TIER_LABELS: [&str; 2] = ["NORMAL", "FAST"];
@@ -428,6 +498,7 @@ impl SdlInputState {
         controls_cfg: Option<&std::path::Path>,
         smooth_pan: Arc<SmoothPanState>,
         pan_invert: bool,
+        dialog_nav: Arc<DialogNavShared>,
     ) -> Self {
         let bindings = PadBindings::load(controls_cfg);
         let (ok_is_b, ab_src) = resolve_ok_is_b(swap_ab_mode);
@@ -479,6 +550,8 @@ impl SdlInputState {
             stick_ry: 0.0,
             pan_invert,
             smooth_pan,
+            dialog_nav,
+            dialog_tracker: DialogNavTracker::default(),
             pan_left: false,
             pan_right: false,
             pan_up: false,
@@ -977,6 +1050,18 @@ impl SdlInputState {
         let mut ev = SDL_Event::default();
         let mut quit = false;
         let mut mouse_dirty = false;
+        let dialog_snap = self.dialog_nav.snapshot();
+        if self.dialog_nav.is_enabled()
+            && self.dialog_tracker.sync_dialog(
+                &dialog_snap,
+                &mut self.cursor_x,
+                &mut self.cursor_y,
+                self.guest_w,
+                self.guest_h,
+            )
+        {
+            mouse_dirty = true;
+        }
 
         unsafe {
             while (self.sdl.poll_event)(&mut ev) != 0 {
@@ -1074,6 +1159,9 @@ impl SdlInputState {
                             } else {
                                 let prev = self.last_hat;
                                 self.last_hat = val;
+                                let dialog_dpad_active = self.dialog_nav.is_enabled()
+                                    && dialog_snap.modal_ptr != 0
+                                    && !dialog_snap.buttons.is_empty();
                                 for (bit, vk) in [
                                     (HAT_UP, VK_OEM_PLUS),
                                     (HAT_DOWN, VK_OEM_MINUS),
@@ -1082,6 +1170,22 @@ impl SdlInputState {
                                 ] {
                                     let was = (prev & bit) != 0;
                                     let now = (val & bit) != 0;
+                                    if dialog_dpad_active && (bit == HAT_LEFT || bit == HAT_RIGHT) {
+                                        if !was && now {
+                                            let delta = if bit == HAT_LEFT { -1 } else { 1 };
+                                            if self.dialog_tracker.step_button(
+                                                &dialog_snap,
+                                                delta,
+                                                &mut self.cursor_x,
+                                                &mut self.cursor_y,
+                                                self.guest_w,
+                                                self.guest_h,
+                                            ) {
+                                                mouse_dirty = true;
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     if was != now {
                                         queue.push(InputEvent::Key {
                                             vk,
@@ -1198,18 +1302,54 @@ impl SdlInputState {
                                     });
                                 }
                                 10 => {
-                                    queue.push(InputEvent::Key {
-                                        vk: VK_OEM_COMMA,
-                                        down,
-                                        repeat: false,
-                                    });
+                                    if self.dialog_nav.is_enabled()
+                                        && dialog_snap.modal_ptr != 0
+                                        && !dialog_snap.buttons.is_empty()
+                                    {
+                                        if down
+                                            && self.dialog_tracker.step_button(
+                                                &dialog_snap,
+                                                -1,
+                                                &mut self.cursor_x,
+                                                &mut self.cursor_y,
+                                                self.guest_w,
+                                                self.guest_h,
+                                            )
+                                        {
+                                            mouse_dirty = true;
+                                        }
+                                    } else {
+                                        queue.push(InputEvent::Key {
+                                            vk: VK_OEM_COMMA,
+                                            down,
+                                            repeat: false,
+                                        });
+                                    }
                                 }
                                 11 => {
-                                    queue.push(InputEvent::Key {
-                                        vk: VK_OEM_PERIOD,
-                                        down,
-                                        repeat: false,
-                                    });
+                                    if self.dialog_nav.is_enabled()
+                                        && dialog_snap.modal_ptr != 0
+                                        && !dialog_snap.buttons.is_empty()
+                                    {
+                                        if down
+                                            && self.dialog_tracker.step_button(
+                                                &dialog_snap,
+                                                1,
+                                                &mut self.cursor_x,
+                                                &mut self.cursor_y,
+                                                self.guest_w,
+                                                self.guest_h,
+                                            )
+                                        {
+                                            mouse_dirty = true;
+                                        }
+                                    } else {
+                                        queue.push(InputEvent::Key {
+                                            vk: VK_OEM_PERIOD,
+                                            down,
+                                            repeat: false,
+                                        });
+                                    }
                                 }
                                 12 => {
                                     // Select -> remappable action on release unless combo with Start (Quit) or R3 (1:1 Zoom)
@@ -1589,5 +1729,40 @@ mod tests {
         assert_eq!(next_game_speed_down(3), 2);
         assert_eq!(next_game_speed_down(2), 1);
         assert_eq!(next_game_speed_down(1), 3);
+    }
+
+    #[test]
+    fn dialog_nav_tracker_snaps_wraps_and_restores_cursor() {
+        let mut tracker = DialogNavTracker::default();
+        let mut cx = 123.0;
+        let mut cy = 456.0;
+        let snap = DialogNavState {
+            modal_ptr: 0x1_1000,
+            buttons: vec![(300, 400), (450, 400), (550, 400)],
+        };
+
+        // Opening dialog saves (123, 456) and snaps to button 0.
+        assert!(tracker.sync_dialog(&snap, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (300.0, 400.0));
+
+        // Same dialog stays put on subsequent poll.
+        assert!(!tracker.sync_dialog(&snap, &mut cx, &mut cy, 800.0, 600.0));
+
+        // D-Pad Left wraps from 0 -> 2.
+        assert!(tracker.step_button(&snap, -1, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (550.0, 400.0));
+
+        // D-Pad Right wraps from 2 -> 0.
+        assert!(tracker.step_button(&snap, 1, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (300.0, 400.0));
+
+        // D-Pad Right moves 0 -> 1.
+        assert!(tracker.step_button(&snap, 1, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (450.0, 400.0));
+
+        // Closing dialog restores original cursor position (123, 456).
+        let closed = DialogNavState::default();
+        assert!(tracker.sync_dialog(&closed, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (123.0, 456.0));
     }
 }

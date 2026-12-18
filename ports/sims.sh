@@ -77,6 +77,7 @@ SIMS_GPU_SMOOTH_PAN="0"
 SIMS_PAN_LOD="auto"
 SIMS_ISO_CULL="1"
 SIMS_BACKEND="auto"
+SIMS_AUTO_DIALOG_MOUSE="0"
 if [ -f "$GAMEDIR/sims.cfg" ]; then
     # shellcheck disable=SC1091
     source "$GAMEDIR/sims.cfg"
@@ -147,6 +148,7 @@ echo "Launching The Sims 1 (R36H Native ARM64, guest=$(basename "$GUEST_BIN"))..
     --fps-cap "$SIMS_FPS_CAP" \
     --fps-cap-mode "$SIMS_FPS_CAP_MODE" \
     --cold-boot-mode "$SIMS_COLD_BOOT_MODE" \
+    --auto-dialog-mouse "$SIMS_AUTO_DIALOG_MOUSE" \
     --controls-cfg "$GAMEDIR/controls.cfg" \
     --sims-cfg "$GAMEDIR/sims.cfg" \
     "${EXTRA_ARGS[@]}" \

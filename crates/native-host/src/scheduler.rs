@@ -10,6 +10,7 @@
 
 use crate::audio::{AudioRingBuffer, AUDIO_BLOCK_FRAMES};
 use crate::cursor::CursorState;
+use crate::dialog_nav::DialogNavShared;
 use crate::display::FrameMailbox;
 use crate::files::SaveStorage;
 use crate::host_memory::{HostMemory, SharedGuestMemory, INITIAL_PAGES, MAX_PAGES};
@@ -321,6 +322,7 @@ pub struct SharedHost {
     pub mailbox: Arc<FrameMailbox>,
     pub input: Arc<InputQueue>,
     pub cursor: Arc<CursorState>,
+    pub dialog_nav: Arc<DialogNavShared>,
     pub smooth_pan: Arc<SmoothPanState>,
     pub audio_ring: Option<Arc<AudioRingBuffer>>,
     pub profiler: Arc<BootProfiler>,
@@ -362,6 +364,7 @@ impl SharedHost {
         mailbox: Arc<FrameMailbox>,
         input: Arc<InputQueue>,
         cursor: Arc<CursorState>,
+        dialog_nav: Arc<DialogNavShared>,
         smooth_pan: Arc<SmoothPanState>,
         audio_ring: Option<Arc<AudioRingBuffer>>,
         profiler: Arc<BootProfiler>,
@@ -386,6 +389,7 @@ impl SharedHost {
             mailbox,
             input,
             cursor,
+            dialog_nav,
             smooth_pan,
             audio_ring,
             profiler,
@@ -2522,13 +2526,12 @@ fn finish_call<C: GuestThreadCtx>(
         // Pace at the Win32 idle message-pump boundary (`PeekMessageA` returning 0 = queue empty)
         // rather than mid-draw between dirty-rect `Surface_Blt` calls, so multi-Blt frames never
         // double-sleep (half-speed bug) or expose half-drawn frames while waiting for the deadline.
-        if tid == 1
-            && api.name == "PeekMessageA"
-            && value == 0
-            && core.frame_published_since_pace
-        {
-            core.frame_published_since_pace = false;
-            host.pace_guest_frame(tid)?;
+        if tid == 1 && api.name == "PeekMessageA" && value == 0 {
+            host.dialog_nav.update(&host.shared_mem);
+            if core.frame_published_since_pace {
+                core.frame_published_since_pace = false;
+                host.pace_guest_frame(tid)?;
+            }
         }
     }
 
