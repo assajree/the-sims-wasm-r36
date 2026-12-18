@@ -181,6 +181,7 @@ SIMS_PAN_LOD="auto"
 SIMS_ISO_CULL="1"
 SIMS_BACKEND="auto"
 SIMS_AUTO_DIALOG_MOUSE="0"
+SIMS_DIALOG_MOUSE_RESTORE="0"
 
 CTRL_PRESET="R36H_Default"
 BTN_X="floor_toggle"
@@ -228,6 +229,7 @@ SIMS_PAN_LOD="${SIMS_PAN_LOD}"
 SIMS_ISO_CULL="${SIMS_ISO_CULL}"
 SIMS_BACKEND="${SIMS_BACKEND}"
 SIMS_AUTO_DIALOG_MOUSE="${SIMS_AUTO_DIALOG_MOUSE}"
+SIMS_DIALOG_MOUSE_RESTORE="${SIMS_DIALOG_MOUSE_RESTORE}"
 EOF
 }
 
@@ -475,11 +477,14 @@ menu_settings() {
         [ "$SIMS_FPS_CAP_MODE" = "both" ] && fps_mode_label="Both (Max Battery)"
         local dialog_mouse_label="OFF"
         [ "$SIMS_AUTO_DIALOG_MOUSE" = "1" ] && dialog_mouse_label="ON"
+        local dialog_restore_label="OFF"
+        [ "$SIMS_DIALOG_MOUSE_RESTORE" = "1" ] && dialog_restore_label="ON"
         if ! run_menu "Game Settings (sims.cfg)" "\nSelect a setting to modify:" "$last_opt" \
             "LANG"    "Language          : $SIMS_LANG" \
             "SWAPAB"  "A/B Click Mapping : $SIMS_SWAP_AB" \
             "SPEED"   "Cursor Speed      : $SIMS_CURSOR_SPEED px/s" \
             "DIALOG"  "Auto Dialog Mouse : $dialog_mouse_label" \
+            "DLGRST"  "Dialog Mouse Rest : $dialog_restore_label" \
             "FPS"     "Show FPS Overlay  : $fps_label" \
             "FPSCAP"  "FPS Cap           : ${SIMS_FPS_CAP} FPS" \
             "FPSMODE" "FPS Cap Mode      : $fps_mode_label" \
@@ -522,12 +527,21 @@ menu_settings() {
                 fi
                 ;;
             DIALOG)
-                if run_menu "Auto Dialog Mouse" "\nAuto-snap cursor to popup dialog buttons & D-Pad Left/Right:" "$SIMS_AUTO_DIALOG_MOUSE" \
+                if run_menu "Auto Dialog Mouse" "\nAuto-snap cursor to Popup & Family/Sim Creation screens & D-Pad nav:" "$SIMS_AUTO_DIALOG_MOUSE" \
                     "0" "OFF (Default manual cursor)" \
-                    "1" "ON (Auto-snap & D-Pad Left/Right)"; then
+                    "1" "ON (Auto-snap & D-Pad navigation)"; then
                     SIMS_AUTO_DIALOG_MOUSE="$PICK"
                     save_sims_cfg
                     show_msg "Saved" "  SIMS_AUTO_DIALOG_MOUSE set to $SIMS_AUTO_DIALOG_MOUSE."
+                fi
+                ;;
+            DLGRST)
+                if run_menu "Dialog Mouse Restore" "\nRestore previous cursor position when dialog/screen closes:" "$SIMS_DIALOG_MOUSE_RESTORE" \
+                    "1" "ON (Restore previous cursor position)" \
+                    "0" "OFF (Default — keep cursor at last button)"; then
+                    SIMS_DIALOG_MOUSE_RESTORE="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_DIALOG_MOUSE_RESTORE set to $SIMS_DIALOG_MOUSE_RESTORE."
                 fi
                 ;;
             FPS)
@@ -657,6 +671,7 @@ SIMS_SLOW_MOUSE_SPEED="224"
                 SIMS_ISO_CULL="1"
                 SIMS_BACKEND="auto"
                 SIMS_AUTO_DIALOG_MOUSE="0"
+                SIMS_DIALOG_MOUSE_RESTORE="0"
                 save_sims_cfg
                 show_msg "Reset Complete" "  sims.cfg reset to defaults."
                 ;;

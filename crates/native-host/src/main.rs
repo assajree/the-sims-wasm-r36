@@ -206,9 +206,13 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_iso_cull: bool,
 
-    /// Auto-snap mouse cursor to popup dialog buttons and navigate with D-Pad Left/Right (`1`/`true` or `0`/`false`).
+    /// Auto-snap mouse cursor to dialog/family/CAS buttons and navigate with D-Pad (`1`/`true` or `0`/`false`).
     #[arg(long, default_value = "0")]
     auto_dialog_mouse: String,
+
+    /// Restore previous mouse cursor position when closing a dialog/screen (`1`/`true` or `0`/`false`).
+    #[arg(long, default_value = "0")]
+    dialog_mouse_restore: String,
 
     /// Dynamic Pan LOD mode: `auto` (defer GC / skip transient ground shadows only during >50 ms Lot pan spikes) or `off`.
     #[arg(long, default_value = "auto")]
@@ -629,7 +633,14 @@ fn main() -> Result<()> {
         &args.auto_dialog_mouse,
         false,
     );
-    let dialog_nav = DialogNavShared::new(auto_dialog_mouse);
+    let dialog_mouse_restore = parse_bool_flag(
+        &args.dialog_mouse_restore,
+        false,
+    );
+    let dialog_nav = DialogNavShared::new(
+        auto_dialog_mouse,
+        dialog_mouse_restore,
+    );
 
     let mut sdl_input_state = sdl_opt.as_ref().map(|sdl| {
         let linear = !args.filter.eq_ignore_ascii_case("nearest");
