@@ -42,6 +42,7 @@ const VK_2: u32 = 0x32;
 const VK_3: u32 = 0x33;
 const VK_P: u32 = 0x50;
 const VK_F1: u32 = 0x70;
+const VK_F5: u32 = 0x74;
 const VK_OEM_PLUS: u32 = 0xBB; // Zoom In
 const VK_OEM_COMMA: u32 = 0xBC; // Rotate Left
 const VK_OEM_MINUS: u32 = 0xBD; // Zoom Out
@@ -275,6 +276,8 @@ pub struct SdlInputState {
     dialog_tracker: DialogNavTracker,
     help_scroll_dir: i32,
     help_scroll_timer: f32,
+    slider_stick_dir: i32,
+    slider_stick_timer: f32,
     pan_left: bool,
     pan_right: bool,
     pan_up: bool,
@@ -334,8 +337,10 @@ enum DialogStepAction {
 #[derive(Debug, Default)]
 struct DialogNavTracker {
     active_ptr: u32,
+    active_page_key: u64,
     active_btn_idx: usize,
     saved_cursor_pos: Option<(f32, f32)>,
+    prev_options_cancel_pos: Option<(i32, i32)>,
     sim_focus_row_y: Option<i32>,
     help_user_interacted: bool,
     help_initial_idx: usize,
@@ -368,8 +373,9 @@ impl DialogNavTracker {
     ) -> bool {
         let max_x = (guest_w - 1.0).max(0.0);
         let max_y = (guest_h - 1.0).max(0.0);
+        let page_key = snap.effective_page_key();
         if snap.modal_ptr != 0 {
-            if snap.modal_ptr != self.active_ptr && !snap.targets.is_empty() {
+            if page_key != self.active_page_key && !snap.targets.is_empty() {
                 if self.active_ptr == 0 {
                     self.saved_cursor_pos = if restore_cursor {
                         Some((*cursor_x, *cursor_y))
@@ -378,9 +384,26 @@ impl DialogNavTracker {
                     };
                 }
                 self.active_ptr = snap.modal_ptr;
+                self.active_page_key = page_key;
                 self.sim_focus_row_y = None;
                 self.help_user_interacted = false;
-                let init_idx = snap.initial_index();
+                let mut init_idx = snap.initial_index();
+                if snap.screen_kind == NavScreenKind::OptionsPanel {
+                    if let Some(cancel_pos) = snap.find_role(NavTargetRole::Cancel) {
+                        self.prev_options_cancel_pos = Some(cancel_pos);
+                    } else if let Some((tx, ty)) = self.prev_options_cancel_pos.take() {
+                        if let Some((nearest_idx, _)) = snap
+                            .targets
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, t)| (t.x - tx).abs() + (t.y - ty).abs())
+                        {
+                            init_idx = nearest_idx;
+                        }
+                    }
+                } else {
+                    self.prev_options_cancel_pos = None;
+                }
                 self.help_initial_idx = init_idx;
                 self.active_btn_idx = init_idx;
                 let target = &snap.targets[init_idx];
@@ -401,7 +424,9 @@ impl DialogNavTracker {
             }
         } else if self.active_ptr != 0 {
             self.active_ptr = 0;
+            self.active_page_key = 0;
             self.active_btn_idx = 0;
+            self.prev_options_cancel_pos = None;
             self.sim_focus_row_y = None;
             self.help_user_interacted = false;
             self.help_initial_idx = 0;
@@ -415,6 +440,32 @@ impl DialogNavTracker {
             }
         }
         false
+    }
+
+    fn step_slider(
+        &self,
+        snap: &DialogNavState,
+        dx: i32,
+        cursor_x: f32,
+        cursor_y: f32,
+    ) -> Option<(i32, i32)> {
+        if dx == 0 {
+            return None;
+        }
+        let slider = snap.find_slider_on_row(cursor_x.round() as i32, cursor_y.round() as i32)?;
+        let click_x = if slider.max_val > slider.min_val && slider.right_x > slider.left_x {
+            let range = (slider.max_val - slider.min_val) as f32;
+            let step_val = (range / 10.0).round().max(1.0) as i32;
+            let next_val =
+                (slider.cur_val + dx.signum() * step_val).clamp(slider.min_val, slider.max_val);
+            let ratio = (next_val - slider.min_val) as f32 / range;
+            slider.left_x + ((slider.right_x - slider.left_x) as f32 * ratio).round() as i32
+        } else {
+            let width = (slider.right_x - slider.left_x).max(1);
+            let step_px = (width / 10).max(6);
+            (slider.x + dx.signum() * step_px).clamp(slider.left_x, slider.right_x)
+        };
+        Some((click_x.clamp(slider.left_x, slider.right_x), slider.y))
     }
 
     fn step_dir_action(
@@ -617,12 +668,23 @@ impl DialogNavTracker {
                 }
                 let cross = (vx * dy - vy * dx).abs();
                 if require_cone {
-                    let max_cross = if dy == 0 { primary / 2 } else { primary * 2 };
+                    let max_cross = if dy == 0 {
+                        primary / 2
+                    } else if snap.screen_kind == NavScreenKind::OptionsPanel {
+                        primary * 3
+                    } else {
+                        primary * 2
+                    };
                     if cross > max_cross {
                         continue;
                     }
                 }
-                let score = (primary as f32) + 2.5 * (cross as f32);
+                let cross_weight = if snap.screen_kind == NavScreenKind::OptionsPanel && dy != 0 {
+                    1.2
+                } else {
+                    2.5
+                };
+                let score = (primary as f32) + cross_weight * (cross as f32);
                 if best.map_or(true, |(best_score, _)| score < best_score) {
                     best = Some((score, idx));
                 }
@@ -926,6 +988,8 @@ impl SdlInputState {
             dialog_tracker: DialogNavTracker::default(),
             help_scroll_dir: 0,
             help_scroll_timer: 0.0,
+            slider_stick_dir: 0,
+            slider_stick_timer: 0.0,
             pan_left: false,
             pan_right: false,
             pan_up: false,
@@ -1756,7 +1820,10 @@ impl SdlInputState {
                                 && dialog_snap.screen_kind.is_creation_screen();
                             let cancel_role_active = creation_active
                                 || (self.dialog_nav.is_enabled()
-                                    && dialog_snap.screen_kind == NavScreenKind::HelpDialog);
+                                    && matches!(
+                                        dialog_snap.screen_kind,
+                                        NavScreenKind::HelpDialog | NavScreenKind::OptionsPanel
+                                    ));
                             let ok_btn = if self.ok_is_b { 0 } else { 1 };
                             match btn {
                                 // GO-Super Gamepad: b0=B, b1=A (Left/Right Click follows OS OK/Cancel setting)
@@ -1808,6 +1875,11 @@ impl SdlInputState {
                                                 dialog_snap.find_role(NavTargetRole::Cancel)
                                             {
                                                 self.trigger_synthetic_click(cx, cy, queue);
+                                            } else if dialog_snap.screen_kind
+                                                == NavScreenKind::OptionsPanel
+                                            {
+                                                self.ui_mode = 0;
+                                                self.schedule_tap(VK_F1, 0.0, 0.08, queue);
                                             }
                                         }
                                     } else {
@@ -1819,7 +1891,18 @@ impl SdlInputState {
                                         mouse_dirty = true;
                                     }
                                 }
-                                2 => self.trigger_action(self.bindings.x, down, false, queue),
+                                2 => self.handle_select_combo_btn(
+                                    2,
+                                    down,
+                                    self.bindings.x,
+                                    queue,
+                                    |s| {
+                                        if dialog_snap.screen_kind != NavScreenKind::OptionsPanel {
+                                            s.ui_mode = 4;
+                                            s.schedule_tap(VK_F5, 0.0, 0.08, queue);
+                                        }
+                                    },
+                                ),
                                 3 => self.handle_select_combo_btn(
                                     3,
                                     down,
@@ -2060,9 +2143,42 @@ impl SdlInputState {
             Self::set_pan_key(queue, &mut self.pan_up, false, VK_UP);
             Self::set_pan_key(queue, &mut self.pan_down, false, VK_DOWN);
             self.pan_repeat_accum = 0.0;
+            self.slider_stick_dir = 0;
+            self.slider_stick_timer = 0.0;
+        } else if self.dialog_nav.is_enabled()
+            && dialog_snap.screen_kind == NavScreenKind::OptionsPanel
+            && dialog_snap
+                .find_slider_on_row(
+                    self.cursor_x.round() as i32,
+                    self.cursor_y.round() as i32,
+                )
+                .is_some()
+        {
+            if let Some(dir) = Self::step_repeat_stick(
+                self.stick_rx,
+                dt_secs,
+                &mut self.slider_stick_dir,
+                &mut self.slider_stick_timer,
+            ) {
+                if let Some((nx, ny)) =
+                    self.dialog_tracker
+                        .step_slider(&dialog_snap, dir, self.cursor_x, self.cursor_y)
+                {
+                    self.trigger_synthetic_click(nx, ny, queue);
+                }
+            }
+            Self::set_pan_key(queue, &mut self.pan_left, false, VK_LEFT);
+            Self::set_pan_key(queue, &mut self.pan_right, false, VK_RIGHT);
+            Self::set_pan_key(queue, &mut self.pan_up, false, VK_UP);
+            Self::set_pan_key(queue, &mut self.pan_down, false, VK_DOWN);
+            self.pan_repeat_accum = 0.0;
+            self.help_scroll_dir = 0;
+            self.help_scroll_timer = 0.0;
         } else {
             self.help_scroll_dir = 0;
             self.help_scroll_timer = 0.0;
+            self.slider_stick_dir = 0;
+            self.slider_stick_timer = 0.0;
 
             // Right Stick Camera Pan:
             // - In `smooth` mode inside a Lot: advance continuous 60 Hz target_cam in `SmoothPanState`
@@ -2376,7 +2492,7 @@ mod tests {
                 NavTarget { x: 450, y: 400, role: NavTargetRole::Generic, is_initial: false },
                 NavTarget { x: 550, y: 400, role: NavTargetRole::Generic, is_initial: false },
             ],
-            personality_bounds: Vec::new(),
+            ..DialogNavState::default()
         };
 
         // Opening dialog saves (123, 456) and snaps to button 0.
@@ -2420,7 +2536,7 @@ mod tests {
                 NavTarget { x: 300, y: 300, role: NavTargetRole::Generic, is_initial: false },
                 NavTarget { x: 700, y: 520, role: NavTargetRole::Cancel, is_initial: false },
             ],
-            personality_bounds: Vec::new(),
+            ..DialogNavState::default()
         };
 
         // Open with restore_cursor = false: snaps to (100, 100) without saving (50, 60).
@@ -2462,7 +2578,7 @@ mod tests {
                 NavTarget { x: 380, y: 200, role: NavTargetRole::ListRow, is_initial: false },
                 NavTarget { x: 90, y: 540, role: NavTargetRole::Cancel, is_initial: false },
             ],
-            personality_bounds: Vec::new(),
+            ..DialogNavState::default()
         };
         assert!(tracker.sync_dialog(&pick_family, true, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (380.0, 120.0));
@@ -2481,7 +2597,7 @@ mod tests {
                 NavTarget { x: 315, y: 345, role: NavTargetRole::Generic, is_initial: true },
                 NavTarget { x: 485, y: 345, role: NavTargetRole::Generic, is_initial: false },
             ],
-            personality_bounds: Vec::new(),
+            ..DialogNavState::default()
         };
         assert!(tracker.sync_dialog(&popup, true, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (315.0, 345.0));
@@ -2508,7 +2624,7 @@ mod tests {
                 NavTarget { x: 223, y: 108, role: NavTargetRole::SimPortrait, is_initial: false },
                 NavTarget { x: 388, y: 162, role: NavTargetRole::ListRow, is_initial: false },
             ],
-            personality_bounds: Vec::new(),
+            ..DialogNavState::default()
         };
         assert!(tracker.sync_dialog(&pick_family, false, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (388.0, 96.0));
@@ -2539,7 +2655,7 @@ mod tests {
                 NavTarget { x: 388, y: 426, role: NavTargetRole::ListRow, is_initial: false },
                 NavTarget { x: 200, y: 550, role: NavTargetRole::Cancel, is_initial: false },
             ],
-            personality_bounds: Vec::new(),
+            ..DialogNavState::default()
         };
         assert!(tracker.step_dir(&pick_family_with_back, 0, 1, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (388.0, 162.0));
@@ -2633,5 +2749,108 @@ mod tests {
         let closed = DialogNavState::default();
         assert!(tracker.sync_dialog(&closed, true, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (500.0, 300.0));
+    }
+
+    #[test]
+    fn dialog_nav_tracker_options_panel_subpages_and_slider_control() {
+        use crate::dialog_nav::{NavTarget, SliderBounds};
+        let mut tracker = DialogNavTracker::default();
+        let mut cx = 120.0f32;
+        let mut cy = 220.0f32;
+
+        let main_page = DialogNavState {
+            screen_kind: NavScreenKind::OptionsPanel,
+            modal_ptr: 0x5_1000,
+            page_key: 0x1111,
+            targets: vec![
+                NavTarget { x: 250, y: 500, role: NavTargetRole::Generic, is_initial: true },
+                NavTarget { x: 350, y: 500, role: NavTargetRole::Generic, is_initial: false },
+            ],
+            ..DialogNavState::default()
+        };
+
+        // Opening OptionsPanel saves (120, 220) and snaps to button 0.
+        assert!(tracker.sync_dialog(&main_page, true, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (250.0, 500.0));
+
+        // Switching to Sound subpage (same modal_ptr, different page_key) re-snaps
+        // while preserving original saved_cursor_pos (120, 220).
+        let sound_page = DialogNavState {
+            screen_kind: NavScreenKind::OptionsPanel,
+            modal_ptr: 0x5_1000,
+            page_key: 0x2222,
+            targets: vec![
+                NavTarget { x: 400, y: 480, role: NavTargetRole::Slider, is_initial: true },
+                NavTarget { x: 400, y: 520, role: NavTargetRole::Slider, is_initial: false },
+                NavTarget { x: 210, y: 550, role: NavTargetRole::Cancel, is_initial: false },
+            ],
+            sliders: vec![
+                SliderBounds {
+                    x: 400,
+                    y: 480,
+                    left_x: 340,
+                    right_x: 460,
+                    min_val: 0,
+                    max_val: 100,
+                    cur_val: 50,
+                    horizontal: true,
+                },
+                SliderBounds {
+                    x: 400,
+                    y: 520,
+                    left_x: 340,
+                    right_x: 460,
+                    min_val: 0,
+                    max_val: 100,
+                    cur_val: 50,
+                    horizontal: true,
+                },
+            ],
+            ..DialogNavState::default()
+        };
+        assert!(tracker.sync_dialog(&sound_page, true, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (400.0, 480.0));
+
+        // D-Pad Left/Right moves focus horizontally on OptionsPanel (never adjusts sliders).
+        assert_eq!(
+            tracker.step_dir_action(&sound_page, 1, 0, &mut cx, &mut cy, 800.0, 600.0),
+            DialogStepAction::None
+        );
+        assert_eq!((cx, cy), (400.0, 480.0));
+
+        // Right Stick step_slider computes click position from slider.cur_val without moving cursor.
+        assert_eq!(tracker.step_slider(&sound_page, 1, cx, cy), Some((412, 480)));
+        assert_eq!((cx, cy), (400.0, 480.0));
+
+        // Changing slider cur_val keeps the same page_key, so sync_dialog does not re-snap.
+        assert!(!tracker.sync_dialog(&sound_page, true, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (400.0, 480.0));
+
+        // D-Pad Down moves off the first slider to the second slider row.
+        assert_eq!(
+            tracker.step_dir_action(&sound_page, 0, 1, &mut cx, &mut cy, 800.0, 600.0),
+            DialogStepAction::MoveOnly
+        );
+        assert_eq!((cx, cy), (400.0, 520.0));
+
+        // Pressing Back to main Options page returns focus to the subpage's tab button (210, 550),
+        // not the first button (250, 500).
+        let main_with_tabs = DialogNavState {
+            screen_kind: NavScreenKind::OptionsPanel,
+            modal_ptr: 0x5_1000,
+            page_key: 0x3333,
+            targets: vec![
+                NavTarget { x: 250, y: 500, role: NavTargetRole::Generic, is_initial: true },
+                NavTarget { x: 210, y: 550, role: NavTargetRole::Generic, is_initial: false },
+            ],
+            ..DialogNavState::default()
+        };
+        assert!(tracker.sync_dialog(&main_with_tabs, true, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (210.0, 550.0));
+
+        // Closing OptionsPanel restores original cursor position (120, 220).
+        let closed = DialogNavState::default();
+        assert!(tracker.sync_dialog(&closed, true, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (120.0, 220.0));
     }
 }

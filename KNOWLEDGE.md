@@ -262,3 +262,20 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
   * `cOptionsMgr` static singleton (`0x4e609e`): `0x006f25d8` (`+0x1` = `transui` `u8`, `+0x4` = `livepip` `u8`)
   * Character Detail (`u32`): `0x006d6360` (`0` = low, `1` = med, `2` = high)
   * Terrain Detail (`u32`): `[[[0x006e486c] + 0x20] + 0x18] + 0xcc` (`0` = low, `1` = med, `2` = high; via `0x4e6141 -> 0x4c4472 -> 0x49c484`)
+
+---
+
+## 12. Options Panel (`cWinOptions`) & Slider Auto-Mouse Findings (`Sims.exe` v1.9.1.0)
+
+* **Verified Vtables & Offsets (`cWinOptions` / `cWinTriRadio` / `cTSWinSlider`)**:
+  * `cWinOptions` (`0x0066_c428`, created by `cWinCPanel` `0x0066_ad44` under `gWinMgr + 0x2c` root window):
+    * `+0xdc` (`u32`): `page_id` (`0` = Main Options, `1..=3` = subpages Graphic / Sound / Play; `cWinOptions::SetPage` at `0x517545`).
+    * `+0xec`, `+0xf0`, `+0xf4` (`u32`): tab button pointers for subpages `1`, `2`, `3` (re-clicking the active tab button returns to `page_id = 0`).
+    * `+0x188`, `+0x18c`, `+0x190` (`u32`): subpanel container pointers for subpages `1`, `2`, `3`.
+  * `cWinTriRadio` (`0x0066_eee0`): 3-button container (Low / Med / High) holding 3 child `cTSWinBtn` (`0x0067_3e38`) widgets under `+0x38` — traverse through `cWinTriRadio` rather than treating the container itself as a target.
+  * `cTSWinSlider` (`0x0067_58d4`): `+0xd4` (`u32` orientation, `1` = horizontal), `+0xd8` (`i32` min), `+0xdc` (`i32` max), `+0xe0` (`i32` cur), `+0xe4`/`+0xec` (track start/end), `+0x11c` (`u8` enabled). `OnMouseDown` (`0x5f5fea`) maps click `(x, y)` directly to `SetValue`, so synthetic clicks adjust values without dragging.
+* **Auto-Mouse Pitfalls & Design Rules (`dialog_nav.rs` / `input.rs`)**:
+  1. **Wait for Subpanel Animation & Focus Inside Subpanel**: When entering a subpage (`page_id = 1..=3`), `cWinOptions + 0xdc` updates before the subpanel animates in and exposes visible children, while main-panel buttons (`Save` at top-left) remain visible. Wait until the active subpanel container has `>= 1` visible interactive child before switching `page_key`, and set `is_initial = true` on the first child inside the subpanel (never `Save`).
+  2. **Keep `page_key` Independent of Dynamic Widget Lists**: Never hash widget lists/positions into `page_key` for screens with dynamic toggles (e.g., `Shadows` checkbox) or live sliders; key strictly on `(options_ptr, effective_page_id)` so toggling options never re-snaps the cursor back to the initial button.
+  3. **Preserve Vertical Alignment on Stacked Sliders**: Keep `Slider` `NavTarget.x = rect.center().0` (never live thumb `cur_val` X) so D-Pad Up/Down steps cleanly between stacked rows (`SFX` -> `Music` -> `Voices`) without skipping misaligned rows, while Right Analog Stick reads `cur_val` (`+0xe0`) to compute synthetic click X without displacing the cursor.
+  4. **Restore Tab Focus on Back**: When `Cancel` (`B`) exits a subpage back to `page_id = 0`, restore focus to the subpage's tab button position rather than resetting to `Save`.

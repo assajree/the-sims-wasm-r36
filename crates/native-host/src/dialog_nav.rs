@@ -26,12 +26,30 @@ const RDATA_END: u32 = 0x006c_0000;
 const CWIN_BASE_SLOT0: u32 = 0x005d_c8b5;
 const CWIN_BASE_SLOT57_MOUSEDOWN: u32 = 0x005d_d76b;
 const CWIN_BTN_SLOT76: u32 = 0x005e_4f36;
-const CWIN_BUTTON_VT: u32 = 0x0067_3ff4;
-const CTSWIN_BUTTON_VT: u32 = 0x0067_5ccc;
+const CWIN_BUTTON_VT: u32 = 0x0067_3ff4; // cTSWinCheck
+const CTSWIN_BTN_VT: u32 = 0x0067_3e38; // cTSWinBtn
+const CTSWIN_BUTTON_VT: u32 = 0x0067_5ccc; // cTSSystemButton
+const CCUST_BUTTON_VT: u32 = 0x0066_a4d4; // cCustButton
+const CWIN_TRI_RADIO_VT: u32 = 0x0066_eee0; // cWinTriRadio (3-button container)
+const CTSWIN_SLIDER_VT: u32 = 0x0067_58d4; // cTSWinSlider
 const CWIN_EDIT_DT_LOT_DESC_VT: u32 = 0x0066_b59c;
 const CTSWIN_TEXT_LIST_VT: u32 = 0x0067_5734;
 const CTSWIN_TEXT_LIST_TOP_OFF: u32 = 0xec;
 const CTSWIN_TEXT_LIST_SEL_OFF: u32 = 0xf8;
+
+// `cWinOptions` (`0x0066_c428`) layout offsets verified in Sims.exe (`0x517545`).
+const CWIN_OPTIONS_PAGE_OFF: u32 = 0xdc;
+const CWIN_OPTIONS_TAB_BTNS_OFF: [u32; 3] = [0xec, 0xf0, 0xf4];
+const CWIN_OPTIONS_SUBPANELS_OFF: [u32; 3] = [0x188, 0x18c, 0x190];
+
+// `cTSWinSlider` (`0x0067_58d4`) layout offsets verified in Sims.exe (`0x5f5fea`, `0x5f60e2`, `0x5f634a`).
+const SLIDER_ORIENT_OFF: u32 = 0xd4;
+const SLIDER_MIN_OFF: u32 = 0xd8;
+const SLIDER_MAX_OFF: u32 = 0xdc;
+const SLIDER_CUR_OFF: u32 = 0xe0;
+const SLIDER_TRACK_START_OFF: u32 = 0xe4;
+const SLIDER_TRACK_END_OFF: u32 = 0xec;
+const SLIDER_ENABLED_OFF: u32 = 0x11c;
 
 /// Maximum child/tree nodes walked per update to guard against transient torn pointers.
 const MAX_WALK_NODES: usize = 512;
@@ -54,6 +72,7 @@ pub const PICTURE_DIALOG_VTABLES: &[u32] = &[0x0066_cd10, 0x0066_cd00, 0x0066_6d
 pub const PICK_FAMILY_VTABLES: &[u32] = &[0x0067_0c70, 0x0067_0c40]; // cWinPickFamily
 pub const DESIGN_FAMILY_VTABLES: &[u32] = &[0x0066_fd08, 0x0066_fcd8]; // cWinDesignFamily
 pub const DESIGN_CHARACTER_VTABLES: &[u32] = &[0x0066_fb24, 0x0066_faf4]; // cWinDesignCharacter
+pub const OPTIONS_PANEL_VTABLES: &[u32] = &[0x0066_c428]; // cWinOptions
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NavScreenKind {
@@ -64,6 +83,7 @@ pub enum NavScreenKind {
     PickFamily,      // cWinPickFamily
     DesignFamily,    // cWinDesignFamily
     DesignCharacter, // cWinDesignCharacter
+    OptionsPanel,    // cWinOptions (Main Options + Graphic/Sound/Play subpages)
 }
 
 impl NavScreenKind {
@@ -91,6 +111,19 @@ pub enum NavTargetRole {
     HeadNext,  // R1 shortcut in DesignCharacter
     BodyPrev,  // L2 shortcut in DesignCharacter
     BodyNext,  // R2 shortcut in DesignCharacter
+    Slider,    // cTSWinSlider in OptionsPanel (D-Pad/Right-Stick Left/Right adjusts value)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliderBounds {
+    pub x: i32,
+    pub y: i32,
+    pub left_x: i32,
+    pub right_x: i32,
+    pub min_val: i32,
+    pub max_val: i32,
+    pub cur_val: i32,
+    pub horizontal: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,10 +139,14 @@ pub struct DialogNavState {
     pub screen_kind: NavScreenKind,
     /// Guest pointer of the currently active modal/dialog window (`0` when none).
     pub modal_ptr: u32,
+    /// Page identity key (`modal_ptr` for standard screens, or subpage fingerprint for `OptionsPanel`).
+    pub page_key: u64,
     /// Interactive navigation targets in guest screen space.
     pub targets: Vec<NavTarget>,
     /// `(center_y, dec_x, inc_x)` bounds for `PersonalityBar` widgets in `DesignCharacter`.
     pub personality_bounds: Vec<(i32, i32, i32)>,
+    /// Bounds and live values for `cTSWinSlider` widgets in `OptionsPanel`.
+    pub sliders: Vec<SliderBounds>,
 }
 
 impl DialogNavState {
@@ -118,6 +155,32 @@ impl DialogNavState {
             .iter()
             .find(|t| t.role == role)
             .map(|t| (t.x, t.y))
+    }
+
+    pub fn find_slider(&self, x: i32, y: i32) -> Option<&SliderBounds> {
+        self.sliders.iter().find(|s| {
+            (y - s.y).abs() <= 20
+                && x >= s.left_x.saturating_sub(8)
+                && x <= s.right_x.saturating_add(8)
+        })
+    }
+
+    pub fn find_slider_on_row(&self, x: i32, y: i32) -> Option<&SliderBounds> {
+        self.find_slider(x, y).or_else(|| {
+            if self.screen_kind == NavScreenKind::OptionsPanel {
+                self.sliders.iter().find(|s| (y - s.y).abs() <= 14)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn effective_page_key(&self) -> u64 {
+        if self.page_key != 0 {
+            self.page_key
+        } else {
+            u64::from(self.modal_ptr)
+        }
     }
 
     pub fn initial_index(&self) -> usize {
@@ -259,6 +322,7 @@ fn active_nav_screen(mem: &SharedGuestMemory) -> Option<(NavScreenKind, u32)> {
         .read_u32(win_mgr.wrapping_add(G_WIN_MGR_ROOT_WIN_OFF))
         .unwrap_or(0);
     let mut found_creation: Option<(NavScreenKind, u32)> = None;
+    let mut found_options: Option<u32> = None;
     if root_win != 0 {
         let mut stack = vec![root_win];
         let mut visited = Vec::with_capacity(32);
@@ -282,7 +346,11 @@ fn active_nav_screen(mem: &SharedGuestMemory) -> Option<(NavScreenKind, u32)> {
                     } else if found_creation.is_none() {
                         if let Some(kind) = creation_screen_kind_for_vtable(vt) {
                             found_creation = Some((kind, win_ptr));
+                        } else if found_options.is_none() && OPTIONS_PANEL_VTABLES.contains(&vt) {
+                            found_options = Some(win_ptr);
                         }
+                    } else if found_options.is_none() && OPTIONS_PANEL_VTABLES.contains(&vt) {
+                        found_options = Some(win_ptr);
                     }
                 }
             }
@@ -320,7 +388,14 @@ fn active_nav_screen(mem: &SharedGuestMemory) -> Option<(NavScreenKind, u32)> {
         }
     }
 
-    found_creation
+    found_creation.or_else(|| found_options.map(|ptr| (NavScreenKind::OptionsPanel, ptr)))
+}
+
+fn is_known_button_vtable(vt: u32) -> bool {
+    matches!(
+        vt,
+        CWIN_BUTTON_VT | CTSWIN_BTN_VT | CTSWIN_BUTTON_VT | CCUST_BUTTON_VT
+    )
 }
 
 fn is_interactive_widget(
@@ -333,7 +408,7 @@ fn is_interactive_widget(
         return None;
     }
 
-    let is_known_btn = vt == CWIN_BUTTON_VT || vt == CTSWIN_BUTTON_VT;
+    let is_known_btn = is_known_button_vtable(vt);
     if !is_known_btn {
         let slot0 = mem.read_u32(vt).ok()?;
         if slot0 != CWIN_BASE_SLOT0 {
@@ -751,6 +826,7 @@ fn build_targets(
                 first.is_initial = true;
             }
         }
+        NavScreenKind::OptionsPanel => {}
     }
 
     (targets, personality_bounds)
@@ -999,12 +1075,216 @@ fn try_build_help_dialog_targets(
     Some(targets)
 }
 
+fn read_slider_bounds(mem: &SharedGuestMemory, win_ptr: u32, rect: Rect) -> Option<SliderBounds> {
+    let enabled_byte = mem
+        .read_u32(win_ptr.wrapping_add(SLIDER_ENABLED_OFF))
+        .unwrap_or(1)
+        & 0xff;
+    if enabled_byte == 0 {
+        return None;
+    }
+    let horizontal = mem.read_u32(win_ptr.wrapping_add(SLIDER_ORIENT_OFF)).unwrap_or(1) == 1;
+    let min_val = mem.read_u32(win_ptr.wrapping_add(SLIDER_MIN_OFF)).unwrap_or(0) as i32;
+    let max_val = mem.read_u32(win_ptr.wrapping_add(SLIDER_MAX_OFF)).unwrap_or(100) as i32;
+    let cur_val = mem.read_u32(win_ptr.wrapping_add(SLIDER_CUR_OFF)).unwrap_or(0) as i32;
+    let track_start = mem.read_u32(win_ptr.wrapping_add(SLIDER_TRACK_START_OFF)).unwrap_or(4) as i32;
+    let track_end = mem.read_u32(win_ptr.wrapping_add(SLIDER_TRACK_END_OFF)).unwrap_or(0) as i32;
+
+    let default_left = rect.left.saturating_add(6).min(rect.right);
+    let default_right = rect.right.saturating_sub(6).max(default_left);
+    let (left_x, right_x) = if track_end > track_start + 8
+        && track_start >= 0
+        && track_end <= rect.width()
+    {
+        (
+            rect.left.saturating_add(track_start),
+            rect.left.saturating_add(track_end),
+        )
+    } else {
+        (default_left, default_right)
+    };
+    let (cx, cy) = rect.center();
+
+    Some(SliderBounds {
+        x: cx,
+        y: cy,
+        left_x,
+        right_x,
+        min_val,
+        max_val,
+        cur_val,
+        horizontal,
+    })
+}
+
+fn build_options_state(mem: &SharedGuestMemory, options_ptr: u32, panel_rect: Option<Rect>) -> DialogNavState {
+    let page_id = mem
+        .read_u32(options_ptr.wrapping_add(CWIN_OPTIONS_PAGE_OFF))
+        .unwrap_or(0);
+    let (active_tab_btn, active_subpanel) = if (1..=3).contains(&page_id) {
+        let idx = (page_id - 1) as usize;
+        (
+            mem.read_u32(options_ptr.wrapping_add(CWIN_OPTIONS_TAB_BTNS_OFF[idx]))
+                .unwrap_or(0),
+            mem.read_u32(options_ptr.wrapping_add(CWIN_OPTIONS_SUBPANELS_OFF[idx]))
+                .unwrap_or(0),
+        )
+    } else {
+        (0, 0)
+    };
+
+    let mut stack = vec![(options_ptr, false)];
+    let mut visited = Vec::with_capacity(64);
+    let mut items: Vec<(NavTarget, Option<SliderBounds>, bool)> = Vec::new();
+
+    while let Some((win_ptr, parent_in_sub)) = stack.pop() {
+        if visited.len() >= MAX_WALK_NODES || visited.contains(&win_ptr) {
+            continue;
+        }
+        visited.push(win_ptr);
+
+        let in_subpanel = parent_in_sub || (active_subpanel != 0 && win_ptr == active_subpanel);
+
+        if win_ptr != options_ptr {
+            let flags = mem
+                .read_u32(win_ptr.wrapping_add(CWIN_FLAGS_OFF))
+                .unwrap_or(0);
+            if (flags & CWIN_FLAG_VISIBLE) == 0 {
+                continue;
+            }
+            if let Ok(vt) = mem.read_u32(win_ptr) {
+                if vt == CTSWIN_SLIDER_VT {
+                    if (flags & CWIN_FLAG_ACTIVE_MASK) == CWIN_FLAG_ACTIVE_MASK {
+                        if let Some(rect) = read_rect(mem, win_ptr) {
+                            if rect.width() >= 20 && rect.height() >= 10 {
+                                if let Some(slider) = read_slider_bounds(mem, win_ptr, rect) {
+                                    let pos = (slider.x, slider.y);
+                                    if !items.iter().any(|(t, _, _)| (t.x, t.y) == pos) {
+                                        items.push((
+                                            NavTarget {
+                                                x: slider.x,
+                                                y: slider.y,
+                                                role: NavTargetRole::Slider,
+                                                is_initial: false,
+                                            },
+                                            Some(slider),
+                                            in_subpanel,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if vt != CWIN_TRI_RADIO_VT && (flags & CWIN_FLAG_ACTIVE_MASK) == CWIN_FLAG_ACTIVE_MASK {
+                    let widget_rect = if is_known_button_vtable(vt) {
+                        read_rect(mem, win_ptr).filter(|r| r.width() >= 16 && r.height() >= 14)
+                    } else {
+                        is_interactive_widget(mem, win_ptr, None).filter(|r| {
+                            if let Some(pr) = panel_rect {
+                                let pw = pr.width();
+                                let ph = pr.height();
+                                pw <= 0 || ph <= 0 || (r.width() <= (pw * 9) / 10 && r.height() <= (ph * 85) / 100)
+                            } else {
+                                true
+                            }
+                        })
+                    };
+                    if let Some(rect) = widget_rect {
+                        let (cx, cy) = rect.center();
+                        let role = if active_tab_btn != 0 && win_ptr == active_tab_btn {
+                            NavTargetRole::Cancel
+                        } else {
+                            NavTargetRole::Generic
+                        };
+                        if !items.iter().any(|(t, _, _)| (t.x, t.y) == (cx, cy)) {
+                            items.push((
+                                NavTarget {
+                                    x: cx,
+                                    y: cy,
+                                    role,
+                                    is_initial: false,
+                                },
+                                None,
+                                in_subpanel,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let sentinel = mem
+            .read_u32(win_ptr.wrapping_add(CWIN_CHILDREN_SENTINEL_OFF))
+            .unwrap_or(0);
+        if sentinel == 0 {
+            continue;
+        }
+        let mut node = mem.read_u32(sentinel).unwrap_or(0);
+        let mut steps = 0usize;
+        while node != 0 && node != sentinel && steps < MAX_WALK_NODES {
+            steps += 1;
+            let child = mem.read_u32(node.wrapping_add(8)).unwrap_or(0);
+            if child != 0 && !visited.contains(&child) {
+                stack.push((child, in_subpanel));
+            }
+            node = mem.read_u32(node).unwrap_or(0);
+        }
+    }
+
+    items.sort_by(|(a, _, _), (b, _, _)| {
+        if (a.y - b.y).abs() <= 12 {
+            a.x.cmp(&b.x).then_with(|| a.y.cmp(&b.y))
+        } else {
+            a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x))
+        }
+    });
+
+    // If a subpage (`page_id = 1..=3`) is active, wait until its subpanel container
+    // has at least one visible interactive child before transitioning `page_key` and
+    // snapping focus to the first element inside that subpanel (never to Save).
+    let first_subpanel_idx = items.iter().position(|(_, _, in_sub)| *in_sub);
+    let effective_page_id = if active_subpanel != 0 && first_subpanel_idx.is_none() {
+        0
+    } else {
+        page_id
+    };
+    let initial_idx = first_subpanel_idx.unwrap_or(0);
+
+    // Key solely on `(options_ptr, effective_page_id)` so toggling checkboxes/options
+    // (e.g., Shadows) or adjusting sliders never re-snaps the cursor.
+    let page_key = (u64::from(options_ptr) << 32) | u64::from(effective_page_id) | (1u64 << 63);
+
+    let mut targets = Vec::with_capacity(items.len());
+    let mut sliders = Vec::new();
+    for (idx, (mut target, slider, _)) in items.into_iter().enumerate() {
+        if idx == initial_idx {
+            target.is_initial = true;
+        }
+        if let Some(s) = slider {
+            sliders.push(s);
+        }
+        targets.push(target);
+    }
+
+    DialogNavState {
+        screen_kind: NavScreenKind::OptionsPanel,
+        modal_ptr: options_ptr,
+        page_key,
+        targets,
+        personality_bounds: Vec::new(),
+        sliders,
+    }
+}
+
 /// Scan `gWinMgr` for an active dialog or family/CAS modal screen and return its targets.
 pub fn scan_active_popup_dialog(mem: &SharedGuestMemory) -> DialogNavState {
     let Some((mut screen_kind, modal_ptr)) = active_nav_screen(mem) else {
         return DialogNavState::default();
     };
     let dlg_rect = read_rect(mem, modal_ptr);
+    if screen_kind == NavScreenKind::OptionsPanel {
+        return build_options_state(mem, modal_ptr, dlg_rect);
+    }
     if screen_kind == NavScreenKind::PopupDialog {
         if let Some(dlg) = dlg_rect {
             if let Some(help_targets) = try_build_help_dialog_targets(mem, modal_ptr, dlg) {
@@ -1012,8 +1292,10 @@ pub fn scan_active_popup_dialog(mem: &SharedGuestMemory) -> DialogNavState {
                 return DialogNavState {
                     screen_kind,
                     modal_ptr,
+                    page_key: u64::from(modal_ptr),
                     targets: help_targets,
                     personality_bounds: Vec::new(),
+                    sliders: Vec::new(),
                 };
             }
         }
@@ -1024,8 +1306,10 @@ pub fn scan_active_popup_dialog(mem: &SharedGuestMemory) -> DialogNavState {
     DialogNavState {
         screen_kind,
         modal_ptr,
+        page_key: u64::from(modal_ptr),
         targets,
         personality_bounds,
+        sliders: Vec::new(),
     }
 }
 
@@ -1598,5 +1882,210 @@ mod tests {
         let nav_plain = scan_active_popup_dialog(&mem);
         assert_eq!(nav_plain.screen_kind, NavScreenKind::PopupDialog);
         assert_eq!(nav_plain.targets.len(), 1);
+    }
+
+    #[test]
+    fn options_panel_priority_subpage_triradio_and_slider() {
+        let mem = setup_mock_mem();
+        let win_mgr = 0x2_0000;
+        let root_win = 0x2_0200;
+        let root_sentinel = 0x2_0300;
+        let options = 0x2_0400;
+        let options_sentinel = 0x2_0500;
+        let tab_btn = 0x2_0600;
+        let hidden_sub = 0x2_0700;
+        let hidden_sentinel = 0x2_0780;
+        let hidden_btn = 0x2_07c0;
+        let tri_radio = 0x2_0800;
+        let tri_sentinel = 0x2_0880;
+        let tri_low = 0x2_0900;
+        let tri_med = 0x2_0980;
+        let tri_high = 0x2_0a00;
+        let slider = 0x2_0b00;
+        let popup = 0x2_0c00;
+        let empty_sent = 0x2_0f00;
+
+        mem.write_u32(G_WIN_MGR_PTR, win_mgr).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_ROOT_WIN_OFF, root_win)
+            .unwrap();
+        mem.write_u32(empty_sent, empty_sent).unwrap();
+
+        write_win(
+            &mem,
+            root_win,
+            0x0067_3b40,
+            [0, 0, 800, 600],
+            CWIN_FLAG_VISIBLE,
+            root_sentinel,
+        );
+        write_win(
+            &mem,
+            options,
+            OPTIONS_PANEL_VTABLES[0],
+            [200, 450, 800, 600],
+            CWIN_FLAG_VISIBLE,
+            options_sentinel,
+        );
+        // Subpage 2 (e.g. Sound/Graphic) with active tab button at +0xf0.
+        mem.write_u32(options + CWIN_OPTIONS_PAGE_OFF, 2).unwrap();
+        mem.write_u32(options + CWIN_OPTIONS_TAB_BTNS_OFF[1], tab_btn)
+            .unwrap();
+
+        write_win(
+            &mem,
+            tab_btn,
+            CTSWIN_BUTTON_VT,
+            [210, 500, 260, 540],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        // Hidden container whose child still has VISIBLE set must be skipped.
+        write_win(
+            &mem,
+            hidden_sub,
+            0x0067_3b40,
+            [300, 460, 600, 590],
+            0,
+            hidden_sentinel,
+        );
+        write_win(
+            &mem,
+            hidden_btn,
+            CTSWIN_BUTTON_VT,
+            [310, 470, 350, 500],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        link_children(&mem, hidden_sentinel, 0x2_1100, &[hidden_btn]);
+
+        // cWinTriRadio container + 3 child buttons.
+        write_win(
+            &mem,
+            tri_radio,
+            CWIN_TRI_RADIO_VT,
+            [300, 470, 450, 500],
+            CWIN_FLAG_ACTIVE_MASK,
+            tri_sentinel,
+        );
+        write_win(
+            &mem,
+            tri_low,
+            CTSWIN_BTN_VT,
+            [302, 472, 342, 498],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        write_win(
+            &mem,
+            tri_med,
+            CTSWIN_BTN_VT,
+            [352, 472, 392, 498],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        write_win(
+            &mem,
+            tri_high,
+            CTSWIN_BTN_VT,
+            [402, 472, 442, 498],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        link_children(&mem, tri_sentinel, 0x2_1200, &[tri_low, tri_med, tri_high]);
+
+        // cTSWinSlider (horizontal, 0..100, cur=50).
+        write_win(
+            &mem,
+            slider,
+            CTSWIN_SLIDER_VT,
+            [480, 475, 620, 495],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        mem.write_u32(slider + SLIDER_ORIENT_OFF, 1).unwrap();
+        mem.write_u32(slider + SLIDER_MIN_OFF, 0).unwrap();
+        mem.write_u32(slider + SLIDER_MAX_OFF, 100).unwrap();
+        mem.write_u32(slider + SLIDER_CUR_OFF, 50).unwrap();
+        mem.write_u32(slider + SLIDER_TRACK_START_OFF, 10).unwrap();
+        mem.write_u32(slider + SLIDER_TRACK_END_OFF, 130).unwrap();
+        mem.write_u32(slider + SLIDER_ENABLED_OFF, 1).unwrap();
+
+        let subpanel = 0x2_0d00;
+        let subpanel_sentinel = 0x2_0d80;
+        let save_btn = 0x2_0e00;
+        mem.write_u32(options + CWIN_OPTIONS_SUBPANELS_OFF[1], subpanel)
+            .unwrap();
+        write_win(
+            &mem,
+            save_btn,
+            CTSWIN_BUTTON_VT,
+            [205, 455, 250, 485],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        // Visible subpanel container holding tri_radio and slider (to the right/below save_btn).
+        write_win(
+            &mem,
+            subpanel,
+            0x0067_3b40,
+            [295, 465, 650, 595],
+            CWIN_FLAG_VISIBLE,
+            subpanel_sentinel,
+        );
+        link_children(&mem, subpanel_sentinel, 0x2_1400, &[tri_radio, slider]);
+
+        link_children(
+            &mem,
+            options_sentinel,
+            0x2_1000,
+            &[save_btn, tab_btn, hidden_sub, subpanel],
+        );
+        link_children(&mem, root_sentinel, 0x2_1300, &[options]);
+
+        let nav = scan_active_popup_dialog(&mem);
+        assert_eq!(nav.screen_kind, NavScreenKind::OptionsPanel);
+        assert_eq!(nav.modal_ptr, options);
+        assert_eq!(nav.targets.len(), 6); // save_btn + tab_btn + 3 tri-radio + 1 slider
+        assert_eq!(nav.sliders.len(), 1);
+        assert_eq!(nav.find_role(NavTargetRole::Cancel), Some((235, 520)));
+        assert!(nav.targets.iter().all(|t| t.x != 330)); // hidden_btn skipped
+        // Initial focus must target the first element inside subpanel (tri_low at x=322), NOT save_btn (x=227).
+        assert_eq!(nav.targets[nav.initial_index()].x, 322);
+
+        // Moving slider cur_val or toggling a widget keeps page_key stable (never re-snaps to Save).
+        mem.write_u32(slider + SLIDER_CUR_OFF, 80).unwrap();
+        let nav_moved = scan_active_popup_dialog(&mem);
+        assert_eq!(nav_moved.page_key, nav.page_key);
+
+        // While subpanel is still animating (not yet visible), page_key stays on page 0.
+        write_win(
+            &mem,
+            subpanel,
+            0x0067_3b40,
+            [295, 465, 650, 595],
+            0,
+            subpanel_sentinel,
+        );
+        let nav_animating = scan_active_popup_dialog(&mem);
+
+        // Changing page_id to 0 matches the animating pre-open page_key and clears Cancel.
+        mem.write_u32(options + CWIN_OPTIONS_PAGE_OFF, 0).unwrap();
+        let nav_main = scan_active_popup_dialog(&mem);
+        assert_eq!(nav_animating.page_key, nav_main.page_key);
+        assert_ne!(nav_main.page_key, nav.page_key);
+        assert_eq!(nav_main.find_role(NavTargetRole::Cancel), None);
+
+        // PopupDialog takes priority over OptionsPanel.
+        write_win(
+            &mem,
+            popup,
+            POPUP_DIALOG_VTABLES[0],
+            [250, 200, 550, 400],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        link_children(&mem, root_sentinel, 0x2_1300, &[options, popup]);
+        let nav_popup = scan_active_popup_dialog(&mem);
+        assert_eq!(nav_popup.screen_kind, NavScreenKind::PopupDialog);
     }
 }
