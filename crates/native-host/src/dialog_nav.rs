@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 const G_WIN_MGR_PTR: u32 = 0x006f_e8f4;
 const G_WIN_MGR_MODAL_CUR_OFF: u32 = 0x24;
 const G_WIN_MGR_MODAL_ROOT_OFF: u32 = 0x28;
+const G_WIN_MGR_ROOT_WIN_OFF: u32 = 0x2c;
 
 // `cWinBase` layout offsets verified in Sims.exe (Complete Collection v1.9.1.0).
 const CWIN_SCREEN_RECT_OFF: u32 = 0x0c; // left, top, right, bottom (4 x i32)
@@ -39,7 +40,7 @@ pub const POPUP_DIALOG_VTABLES: &[u32] = &[
     0x0067_41a4, 0x0067_4194, // cTSWinMsgBox
     0x0066_ad20, 0x0066_ab80, // cTSWinDlg
     0x0067_45e8, 0x0067_45b8, // cTSWinGenDlg
-    0x0066_cd10, 0x0066_cd00, // cWinPictureDialog
+    0x0066_cd10, 0x0066_cd00, 0x0066_6ddc, // cWinPictureDialog (incl. Help / Tutorial)
     0x0066_d074, 0x0066_d064, // cWinPictureSplashDialog
     0x0066_d224, 0x0066_d214, // cWinProgressPictureDialog
     0x0066_d3d4, 0x0066_d3c4, // cWinRadioDialogBox
@@ -154,15 +155,63 @@ fn active_popup_dialog_ptr(mem: &SharedGuestMemory) -> Option<u32> {
     } else {
         modal_root
     };
-    if ptr == 0 {
+    if ptr != 0 {
+        if let Ok(vt) = mem.read_u32(ptr) {
+            if is_popup_dialog_vtable(vt) {
+                return Some(ptr);
+            }
+        }
+    }
+
+    // Fallback: scan visible modeless popup dialogs under `gWinMgr + 0x2c` (root window),
+    // such as the in-lot Tutorial / Help System dialog.
+    let root_win = mem
+        .read_u32(win_mgr.wrapping_add(G_WIN_MGR_ROOT_WIN_OFF))
+        .unwrap_or(0);
+    if root_win == 0 {
         return None;
     }
-    let vt = mem.read_u32(ptr).ok()?;
-    if is_popup_dialog_vtable(vt) {
-        Some(ptr)
-    } else {
-        None
+    let mut stack = vec![root_win];
+    let mut visited = Vec::with_capacity(32);
+    let mut found: Option<u32> = None;
+    while let Some(win_ptr) = stack.pop() {
+        if visited.len() >= MAX_WALK_NODES || visited.contains(&win_ptr) {
+            continue;
+        }
+        visited.push(win_ptr);
+
+        if win_ptr != root_win {
+            let flags = mem
+                .read_u32(win_ptr.wrapping_add(CWIN_FLAGS_OFF))
+                .unwrap_or(0);
+            if (flags & CWIN_FLAG_VISIBLE) == 0 {
+                continue;
+            }
+            if let Ok(vt) = mem.read_u32(win_ptr) {
+                if is_popup_dialog_vtable(vt) {
+                    found = Some(win_ptr);
+                }
+            }
+        }
+
+        let sentinel = mem
+            .read_u32(win_ptr.wrapping_add(CWIN_CHILDREN_SENTINEL_OFF))
+            .unwrap_or(0);
+        if sentinel == 0 {
+            continue;
+        }
+        let mut node = mem.read_u32(sentinel).unwrap_or(0);
+        let mut steps = 0usize;
+        while node != 0 && node != sentinel && steps < MAX_WALK_NODES {
+            steps += 1;
+            let child = mem.read_u32(node.wrapping_add(8)).unwrap_or(0);
+            if child != 0 && !visited.contains(&child) {
+                stack.push(child);
+            }
+            node = mem.read_u32(node).unwrap_or(0);
+        }
     }
+    found
 }
 
 fn is_interactive_button(mem: &SharedGuestMemory, child_ptr: u32, dlg_rect: Option<Rect>) -> Option<(i32, i32)> {
@@ -438,5 +487,75 @@ mod tests {
         let shared = DialogNavShared::new(false);
         shared.update(&mem);
         assert_eq!(shared.snapshot(), DialogNavState::default());
+    }
+
+    #[test]
+    fn finds_visible_modeless_popup_dialog_under_root_window() {
+        let mem = setup_mock_mem();
+        let win_mgr = 0x1_0000u32;
+        let root_win = 0x1_0800u32;
+        let root_sentinel = 0x1_0900u32;
+        let root_node = 0x1_0920u32;
+
+        let dlg = 0x1_1000u32;
+        let dlg_sentinel = 0x1_1200u32;
+        let dlg_node1 = 0x1_1220u32;
+        let dlg_node2 = 0x1_1240u32;
+
+        let btn_yes = 0x1_2000u32;
+        let btn_no = 0x1_2200u32;
+        let empty_sent = 0x1_2800u32;
+        write_empty_sentinel(&mem, empty_sent);
+
+        mem.write_u32(G_WIN_MGR_PTR, win_mgr).unwrap();
+        // modal_cur == 0 (in-lot modeless), root_win == 0x10800
+        mem.write_u32(win_mgr + G_WIN_MGR_ROOT_WIN_OFF, root_win)
+            .unwrap();
+        write_win(
+            &mem,
+            root_win,
+            0x0067_3b40,
+            [0, 0, 800, 600],
+            CWIN_FLAG_ACTIVE_MASK,
+            root_sentinel,
+        );
+        mem.write_u32(root_sentinel, root_node).unwrap();
+        mem.write_u32(root_node, root_sentinel).unwrap();
+        mem.write_u32(root_node + 8, dlg).unwrap();
+
+        write_win(
+            &mem,
+            dlg,
+            0x0067_41a4,
+            [180, 180, 620, 380],
+            0x4053,
+            dlg_sentinel,
+        );
+        mem.write_u32(dlg_sentinel, dlg_node1).unwrap();
+        mem.write_u32(dlg_node1, dlg_node2).unwrap();
+        mem.write_u32(dlg_node1 + 8, btn_yes).unwrap();
+        mem.write_u32(dlg_node2, dlg_sentinel).unwrap();
+        mem.write_u32(dlg_node2 + 8, btn_no).unwrap();
+
+        write_win(
+            &mem,
+            btn_yes,
+            CTSWIN_BUTTON_VT,
+            [270, 330, 360, 360],
+            0x4053,
+            empty_sent,
+        );
+        write_win(
+            &mem,
+            btn_no,
+            CTSWIN_BUTTON_VT,
+            [440, 330, 530, 360],
+            0x4053,
+            empty_sent,
+        );
+
+        let nav = scan_active_popup_dialog(&mem);
+        assert_eq!(nav.modal_ptr, dlg);
+        assert_eq!(nav.buttons, vec![(315, 345), (485, 345)]);
     }
 }
