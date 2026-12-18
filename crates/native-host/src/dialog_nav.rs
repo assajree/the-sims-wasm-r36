@@ -29,6 +29,9 @@ const CWIN_BTN_SLOT76: u32 = 0x005e_4f36;
 const CWIN_BUTTON_VT: u32 = 0x0067_3ff4;
 const CTSWIN_BUTTON_VT: u32 = 0x0067_5ccc;
 const CWIN_EDIT_DT_LOT_DESC_VT: u32 = 0x0066_b59c;
+const CTSWIN_TEXT_LIST_VT: u32 = 0x0067_5734;
+const CTSWIN_TEXT_LIST_TOP_OFF: u32 = 0xec;
+const CTSWIN_TEXT_LIST_SEL_OFF: u32 = 0xf8;
 
 /// Maximum child/tree nodes walked per update to guard against transient torn pointers.
 const MAX_WALK_NODES: usize = 512;
@@ -46,6 +49,8 @@ pub const POPUP_DIALOG_VTABLES: &[u32] = &[
     0x0066_b59c,              // cWinEditDTLotDesc
 ];
 
+pub const HELP_DIALOG_VTABLES: &[u32] = &[0x0066_b8f8, 0x0066_b928]; // cWinHelp
+pub const PICTURE_DIALOG_VTABLES: &[u32] = &[0x0066_cd10, 0x0066_cd00, 0x0066_6ddc]; // cWinPictureDialog (incl. Tutorial)
 pub const PICK_FAMILY_VTABLES: &[u32] = &[0x0067_0c70, 0x0067_0c40]; // cWinPickFamily
 pub const DESIGN_FAMILY_VTABLES: &[u32] = &[0x0066_fd08, 0x0066_fcd8]; // cWinDesignFamily
 pub const DESIGN_CHARACTER_VTABLES: &[u32] = &[0x0066_fb24, 0x0066_faf4]; // cWinDesignCharacter
@@ -55,6 +60,7 @@ pub enum NavScreenKind {
     #[default]
     None,
     PopupDialog,
+    HelpDialog,      // cWinPictureDialog with topic list + scrollbar + OK button
     PickFamily,      // cWinPickFamily
     DesignFamily,    // cWinDesignFamily
     DesignCharacter, // cWinDesignCharacter
@@ -72,10 +78,14 @@ impl NavScreenKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTargetRole {
     Generic,
-    TextInput, // Pressing A focuses input and auto-opens OSK
-    Confirm,   // Start shortcut target (Done / Move In)
+    TextInput,      // Pressing A focuses input and auto-opens OSK
+    AddSim,         // Create New Sim button in DesignFamily
+    PersonalityBar, // Centered personality trait bar in DesignCharacter (Right Stick -/+)
+    Confirm,        // Start shortcut target (Done / Move In)
     Cancel,    // B/Cancel shortcut target
-    ListRow,     // Family row in PickFamily (L1/R1 steps up/down)
+    ListRow,     // Family row in PickFamily (L1/R1) or Help topic row in HelpDialog (D-Pad Up/Down)
+    ScrollUp,    // Scrollbar up arrow in HelpDialog
+    ScrollDown,  // Scrollbar down arrow in HelpDialog
     SimPortrait, // Sim portrait inside a PickFamily row (focused after clicking family)
     HeadPrev,    // L1 shortcut in DesignCharacter
     HeadNext,  // R1 shortcut in DesignCharacter
@@ -98,6 +108,8 @@ pub struct DialogNavState {
     pub modal_ptr: u32,
     /// Interactive navigation targets in guest screen space.
     pub targets: Vec<NavTarget>,
+    /// `(center_y, dec_x, inc_x)` bounds for `PersonalityBar` widgets in `DesignCharacter`.
+    pub personality_bounds: Vec<(i32, i32, i32)>,
 }
 
 impl DialogNavState {
@@ -202,7 +214,7 @@ fn read_rect(mem: &SharedGuestMemory, win_ptr: u32) -> Option<Rect> {
 }
 
 fn is_popup_dialog_vtable(vt: u32) -> bool {
-    POPUP_DIALOG_VTABLES.contains(&vt)
+    POPUP_DIALOG_VTABLES.contains(&vt) || HELP_DIALOG_VTABLES.contains(&vt)
 }
 
 fn creation_screen_kind_for_vtable(vt: u32) -> Option<NavScreenKind> {
@@ -471,12 +483,16 @@ fn assign_bottom_confirm_cancel(targets: &mut [NavTarget], confirm_on_left: bool
     }
 }
 
-fn build_targets(kind: NavScreenKind, rects: &[Rect]) -> Vec<NavTarget> {
+fn build_targets(
+    kind: NavScreenKind,
+    rects: &[Rect],
+) -> (Vec<NavTarget>, Vec<(i32, i32, i32)>) {
     let mut targets: Vec<NavTarget> = Vec::with_capacity(rects.len() + 8);
+    let mut personality_bounds = Vec::new();
 
     match kind {
         NavScreenKind::None => {}
-        NavScreenKind::PopupDialog => {
+        NavScreenKind::PopupDialog | NavScreenKind::HelpDialog => {
             for (idx, r) in rects.iter().enumerate() {
                 let (x, y) = r.center();
                 targets.push(NavTarget {
@@ -579,6 +595,15 @@ fn build_targets(kind: NavScreenKind, rects: &[Rect]) -> Vec<NavTarget> {
             // Bottom bar: Done / Confirm (left), Cancel (right).
             assign_bottom_confirm_cancel(&mut targets, true);
 
+            // Topmost button in the right column (x >= 565, 100 <= y < 490) is Add Sim.
+            if let Some(add_sim) = targets
+                .iter_mut()
+                .filter(|t| t.x >= 565 && (100..490).contains(&t.y))
+                .min_by_key(|t| (t.y, t.x))
+            {
+                add_sim.role = NavTargetRole::AddSim;
+            }
+
             if let Some(first_input) = targets
                 .iter_mut()
                 .find(|t| t.role == NavTargetRole::TextInput)
@@ -591,22 +616,22 @@ fn build_targets(kind: NavScreenKind, rects: &[Rect]) -> Vec<NavTarget> {
         NavScreenKind::DesignCharacter => {
             for r in rects {
                 let (x, y) = r.center();
-                // 5 personality bars on the left (x: 200..310, y: 145..310):
-                // emit left (decrease) and right (increase) snap targets per bar.
-                if (195..=340).contains(&x) && (140..=320).contains(&y) && r.width() >= 40 {
-                    let offset = (r.width() / 4).max(12);
-                    targets.push(NavTarget {
-                        x: r.left.saturating_add(offset),
-                        y,
-                        role: NavTargetRole::Generic,
-                        is_initial: false,
-                    });
-                    targets.push(NavTarget {
-                        x: r.right.saturating_sub(offset),
-                        y,
-                        role: NavTargetRole::Generic,
-                        is_initial: false,
-                    });
+                // 5 personality bars on the left (x: 160..360, y: 140..320):
+                // emit a single centered snap target per bar; ignore narrow labels/buttons in that band.
+                if x < 360 && (140..=320).contains(&y) {
+                    if r.width() >= 40 && x >= 160 {
+                        targets.push(NavTarget {
+                            x,
+                            y,
+                            role: NavTargetRole::PersonalityBar,
+                            is_initial: false,
+                        });
+                        personality_bounds.push((
+                            y,
+                            r.left.saturating_add(4),
+                            r.right.saturating_sub(4),
+                        ));
+                    }
                     continue;
                 }
 
@@ -626,18 +651,17 @@ fn build_targets(kind: NavScreenKind, rects: &[Rect]) -> Vec<NavTarget> {
             // Bottom bar: Done / Confirm (left), Cancel (right).
             assign_bottom_confirm_cancel(&mut targets, true);
 
+            // Topmost button in the right column (x >= 565, 100 <= y < 490) is Add Sim.
+            if let Some(add_sim) = targets
+                .iter_mut()
+                .filter(|t| t.x >= 565 && (100..490).contains(&t.y))
+                .min_by_key(|t| (t.y, t.x))
+            {
+                add_sim.role = NavTargetRole::AddSim;
+            }
+
             const DESIGN_CHAR_FALLBACKS: &[(i32, i32, NavTargetRole)] = &[
                 (400, 68, NavTargetRole::TextInput),
-                (235, 155, NavTargetRole::Generic),
-                (285, 155, NavTargetRole::Generic),
-                (235, 184, NavTargetRole::Generic),
-                (285, 184, NavTargetRole::Generic),
-                (235, 213, NavTargetRole::Generic),
-                (285, 213, NavTargetRole::Generic),
-                (235, 242, NavTargetRole::Generic),
-                (285, 242, NavTargetRole::Generic),
-                (235, 271, NavTargetRole::Generic),
-                (285, 271, NavTargetRole::Generic),
                 (460, 155, NavTargetRole::Generic),
                 (525, 155, NavTargetRole::Generic),
                 (435, 238, NavTargetRole::Generic),
@@ -655,6 +679,20 @@ fn build_targets(kind: NavScreenKind, rects: &[Rect]) -> Vec<NavTarget> {
                 (600, 550, NavTargetRole::Cancel),
             ];
             supplement_targets(&mut targets, DESIGN_CHAR_FALLBACKS, 24, 14);
+            for &fy in &[155, 184, 213, 242, 271] {
+                if !targets
+                    .iter()
+                    .any(|t| t.role == NavTargetRole::PersonalityBar && (t.y - fy).abs() <= 14)
+                {
+                    targets.push(NavTarget {
+                        x: 260,
+                        y: fy,
+                        role: NavTargetRole::PersonalityBar,
+                        is_initial: false,
+                    });
+                    personality_bounds.push((fy, 204, 316));
+                }
+            }
 
             // Right Sim preview area (x >= 565, y < 490): identify Head </> and Body </>.
             let mut preview_small: Vec<(usize, i32, i32)> = targets
@@ -715,22 +753,279 @@ fn build_targets(kind: NavScreenKind, rects: &[Rect]) -> Vec<NavTarget> {
         }
     }
 
-    targets
+    (targets, personality_bounds)
+}
+
+fn collect_active_children(
+    mem: &SharedGuestMemory,
+    modal_ptr: u32,
+    dlg_rect: Option<Rect>,
+) -> Vec<(u32, Rect)> {
+    let mut stack = vec![modal_ptr];
+    let mut visited = Vec::with_capacity(64);
+    let mut children = Vec::new();
+
+    while let Some(win_ptr) = stack.pop() {
+        if visited.len() >= MAX_WALK_NODES || visited.contains(&win_ptr) {
+            continue;
+        }
+        visited.push(win_ptr);
+
+        if win_ptr != modal_ptr {
+            let flags = mem
+                .read_u32(win_ptr.wrapping_add(CWIN_FLAGS_OFF))
+                .unwrap_or(0);
+            if (flags & CWIN_FLAG_VISIBLE) != 0 {
+                if let Some(rect) = read_rect(mem, win_ptr) {
+                    let inside = dlg_rect.map_or(true, |dlg| {
+                        rect.left >= dlg.left - 4
+                            && rect.top >= dlg.top - 4
+                            && rect.right <= dlg.right + 4
+                            && rect.bottom <= dlg.bottom + 4
+                    });
+                    if inside {
+                        children.push((win_ptr, rect));
+                    }
+                }
+            }
+        }
+
+        let sentinel = mem
+            .read_u32(win_ptr.wrapping_add(CWIN_CHILDREN_SENTINEL_OFF))
+            .unwrap_or(0);
+        if sentinel == 0 {
+            continue;
+        }
+        let mut node = mem.read_u32(sentinel).unwrap_or(0);
+        let mut steps = 0usize;
+        while node != 0 && node != sentinel && steps < MAX_WALK_NODES {
+            steps += 1;
+            let child = mem.read_u32(node.wrapping_add(8)).unwrap_or(0);
+            if child != 0 && !visited.contains(&child) {
+                stack.push(child);
+            }
+            node = mem.read_u32(node).unwrap_or(0);
+        }
+    }
+    children
+}
+
+fn try_build_help_dialog_targets(
+    mem: &SharedGuestMemory,
+    modal_ptr: u32,
+    dlg: Rect,
+) -> Option<Vec<NavTarget>> {
+    let vt = mem.read_u32(modal_ptr).ok()?;
+    let is_cwin_help = HELP_DIALOG_VTABLES.contains(&vt);
+    if dlg.width() < 400 || dlg.height() < 300 {
+        return None;
+    }
+
+    let children = collect_active_children(mem, modal_ptr, Some(dlg));
+    let dlg_cx = dlg.center().0;
+    let bottom_band_y = dlg.top + (dlg.height() * 70) / 100;
+
+    // Locate `cTSWinTextList` if present so we get exact list bounds and active/selected row.
+    let text_list = children
+        .iter()
+        .find(|&&(ptr, r)| {
+            mem.read_u32(ptr).ok() == Some(CTSWIN_TEXT_LIST_VT)
+                && r.width() >= 100
+                && r.height() >= 150
+        })
+        .copied();
+
+    // Locate the bottom OK ("ตกลง") button.
+    let ok_btn = children
+        .iter()
+        .filter(|&&(ptr, r)| {
+            is_interactive_widget(mem, ptr, Some(dlg)).is_some()
+                && r.width() >= 40
+                && r.height() >= 16
+                && r.center().1 >= bottom_band_y
+        })
+        .min_by_key(|&&(_, r)| (r.center().0 - dlg_cx).abs())
+        .map(|&(_, r)| r)
+        .or_else(|| {
+            (is_cwin_help || text_list.is_some()).then_some(Rect {
+                left: dlg_cx - 45,
+                top: dlg.bottom - 55,
+                right: dlg_cx + 45,
+                bottom: dlg.bottom - 31,
+            })
+        })?;
+
+    // Locate the vertical scrollbar on the left half of the dialog:
+    // either a pair of small Up/Down arrow buttons or a single tall narrow scrollbar widget.
+    let small_left: Vec<Rect> = children
+        .iter()
+        .map(|&(_, r)| r)
+        .filter(|r| {
+            (10..=32).contains(&r.width())
+                && (10..=32).contains(&r.height())
+                && r.center().0 < dlg_cx
+        })
+        .collect();
+
+    let mut best_pair: Option<(Rect, Rect)> = None;
+    let mut best_span = 0i32;
+    for (i, &a) in small_left.iter().enumerate() {
+        for &b in &small_left[i + 1..] {
+            if (a.center().0 - b.center().0).abs() <= 8 {
+                let (top_r, bot_r) = if a.center().1 <= b.center().1 {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                let span = bot_r.center().1 - top_r.center().1;
+                if span >= 150 && span > best_span {
+                    best_span = span;
+                    best_pair = Some((top_r, bot_r));
+                }
+            }
+        }
+    }
+
+    let (scroll_up, scroll_down, sb_left, sb_top, sb_bottom) =
+        if let Some((top_r, bot_r)) = best_pair {
+            (
+                top_r.center(),
+                bot_r.center(),
+                top_r.left.min(bot_r.left),
+                top_r.top,
+                bot_r.bottom,
+            )
+        } else if let Some(sb) = children
+            .iter()
+            .map(|&(_, r)| r)
+            .filter(|r| {
+                (10..=32).contains(&r.width()) && r.height() >= 150 && r.center().0 < dlg_cx
+            })
+            .max_by_key(|r| r.height())
+        {
+            let sx = sb.center().0;
+            (
+                (sx, sb.top + 8),
+                (sx, sb.bottom - 8),
+                sb.left,
+                sb.top,
+                sb.bottom,
+            )
+        } else if let Some((_, list_r)) = text_list {
+            let sx = list_r.right + 10;
+            (
+                (sx, list_r.top + 8),
+                (sx, list_r.bottom - 8),
+                list_r.right + 2,
+                list_r.top,
+                list_r.bottom,
+            )
+        } else if is_cwin_help {
+            let sx = dlg.left + 190;
+            let top = dlg.top + 16;
+            let bottom = dlg.bottom - 74;
+            ((sx, top + 8), (sx, bottom - 8), sx - 8, top, bottom)
+        } else {
+            return None;
+        };
+
+    // Locate the left topic ListBox (or derive it from the dialog & scrollbar bounds).
+    let list_rect = text_list
+        .map(|(_, r)| r)
+        .or_else(|| {
+            children
+                .iter()
+                .map(|&(_, r)| r)
+                .filter(|r| {
+                    r.width() >= 100
+                        && r.height() >= 150
+                        && r.right <= sb_left + 8
+                        && r.left >= dlg.left - 4
+                })
+                .max_by_key(|r| r.width() * r.height())
+        })
+        .unwrap_or(Rect {
+            left: dlg.left + 16,
+            top: sb_top,
+            right: (sb_left - 2).max(dlg.left + 120),
+            bottom: sb_bottom,
+        });
+
+    const HELP_VISIBLE_ROWS: i32 = 12;
+    let initial_row = text_list
+        .and_then(|(ptr, _)| {
+            let top_idx = mem.read_u32(ptr.wrapping_add(CTSWIN_TEXT_LIST_TOP_OFF)).ok()? as i32;
+            let sel_idx = mem.read_u32(ptr.wrapping_add(CTSWIN_TEXT_LIST_SEL_OFF)).ok()? as i32;
+            if sel_idx >= top_idx && (sel_idx - top_idx) < HELP_VISIBLE_ROWS {
+                Some(sel_idx - top_idx)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    let row_x = list_rect.center().0;
+    let list_h = list_rect.height().max(HELP_VISIBLE_ROWS);
+    let mut targets = Vec::with_capacity(HELP_VISIBLE_ROWS as usize + 3);
+    for i in 0..HELP_VISIBLE_ROWS {
+        let y = list_rect.top + ((i * 2 + 1) * list_h) / (HELP_VISIBLE_ROWS * 2);
+        targets.push(NavTarget {
+            x: row_x,
+            y,
+            role: NavTargetRole::ListRow,
+            is_initial: i == initial_row,
+        });
+    }
+    targets.push(NavTarget {
+        x: scroll_up.0,
+        y: scroll_up.1,
+        role: NavTargetRole::ScrollUp,
+        is_initial: false,
+    });
+    targets.push(NavTarget {
+        x: scroll_down.0,
+        y: scroll_down.1,
+        role: NavTargetRole::ScrollDown,
+        is_initial: false,
+    });
+    let (ok_x, ok_y) = ok_btn.center();
+    targets.push(NavTarget {
+        x: ok_x,
+        y: ok_y,
+        role: NavTargetRole::Cancel,
+        is_initial: false,
+    });
+
+    Some(targets)
 }
 
 /// Scan `gWinMgr` for an active dialog or family/CAS modal screen and return its targets.
 pub fn scan_active_popup_dialog(mem: &SharedGuestMemory) -> DialogNavState {
-    let Some((screen_kind, modal_ptr)) = active_nav_screen(mem) else {
+    let Some((mut screen_kind, modal_ptr)) = active_nav_screen(mem) else {
         return DialogNavState::default();
     };
     let dlg_rect = read_rect(mem, modal_ptr);
+    if screen_kind == NavScreenKind::PopupDialog {
+        if let Some(dlg) = dlg_rect {
+            if let Some(help_targets) = try_build_help_dialog_targets(mem, modal_ptr, dlg) {
+                screen_kind = NavScreenKind::HelpDialog;
+                return DialogNavState {
+                    screen_kind,
+                    modal_ptr,
+                    targets: help_targets,
+                    personality_bounds: Vec::new(),
+                };
+            }
+        }
+    }
     let rects = collect_widget_rects(mem, modal_ptr, dlg_rect);
-    let targets = build_targets(screen_kind, &rects);
+    let (targets, personality_bounds) = build_targets(screen_kind, &rects);
 
     DialogNavState {
         screen_kind,
         modal_ptr,
         targets,
+        personality_bounds,
     }
 }
 
@@ -948,7 +1243,7 @@ mod tests {
             &[w1, w2, w3, w4, w5, w6, w7, w8],
         );
         write_win(&mem, w1, CTSWIN_BUTTON_VT, [200, 40, 460, 76], 0x4053, empty_sent); // Name TextInput
-        write_win(&mem, w2, CTSWIN_BUTTON_VT, [200, 150, 310, 174], 0x4053, empty_sent); // Trait bar -> 2 targets
+        write_win(&mem, w2, CTSWIN_BUTTON_VT, [200, 150, 310, 174], 0x4053, empty_sent); // Trait bar -> centered target
         write_win(&mem, w3, CTSWIN_BUTTON_VT, [580, 150, 610, 180], 0x4053, empty_sent); // HeadPrev
         write_win(&mem, w4, CTSWIN_BUTTON_VT, [740, 150, 770, 180], 0x4053, empty_sent); // HeadNext
         write_win(&mem, w5, CTSWIN_BUTTON_VT, [580, 320, 610, 350], 0x4053, empty_sent); // BodyPrev
@@ -959,6 +1254,7 @@ mod tests {
         let nav = scan_active_popup_dialog(&mem);
         assert_eq!(nav.screen_kind, NavScreenKind::DesignCharacter);
         assert_eq!(nav.find_role(NavTargetRole::TextInput), Some((330, 58)));
+        assert_eq!(nav.find_role(NavTargetRole::PersonalityBar), Some((255, 162)));
         assert_eq!(nav.find_role(NavTargetRole::HeadPrev), Some((595, 165)));
         assert_eq!(nav.find_role(NavTargetRole::HeadNext), Some((755, 165)));
         assert_eq!(nav.find_role(NavTargetRole::BodyPrev), Some((595, 335)));
@@ -966,7 +1262,7 @@ mod tests {
         assert_eq!(nav.find_role(NavTargetRole::Confirm), Some((100, 540)));
         assert_eq!(nav.find_role(NavTargetRole::Cancel), Some((700, 540)));
         // Live scanned widgets plus supplemented 800x600 layout targets
-        assert!(nav.targets.len() >= 26);
+        assert!(nav.targets.len() >= 21);
 
         // Top-level neighborhood screen (cWinNeighborhood) must still be ignored.
         write_win(
@@ -1149,5 +1445,158 @@ mod tests {
         let nav = scan_active_popup_dialog(&mem);
         assert_eq!(nav.screen_kind, NavScreenKind::PickFamily);
         assert_eq!(nav.modal_ptr, pick_family);
+    }
+
+    #[test]
+    fn detects_help_dialog_with_scrollbar_and_falls_back_for_normal_picture_dialog() {
+        let mem = setup_mock_mem();
+        let win_mgr = 0x1_0000u32;
+        let root_win = 0x1_0800u32;
+        let root_sentinel = 0x1_0900u32;
+        let dlg = 0x1_1000u32;
+        let dlg_sentinel = 0x1_1200u32;
+        let list_box = 0x1_2000u32;
+        let sb_up = 0x1_2200u32;
+        let sb_down = 0x1_2400u32;
+        let ok_btn = 0x1_2600u32;
+        let empty_sent = 0x1_2800u32;
+        write_empty_sentinel(&mem, empty_sent);
+
+        mem.write_u32(G_WIN_MGR_PTR, win_mgr).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_ROOT_WIN_OFF, root_win)
+            .unwrap();
+        write_win(
+            &mem,
+            root_win,
+            0x0067_3b40,
+            [0, 0, 800, 600],
+            CWIN_FLAG_ACTIVE_MASK,
+            root_sentinel,
+        );
+        link_children(&mem, root_sentinel, 0x1_0920, &[dlg]);
+
+        write_win(
+            &mem,
+            dlg,
+            HELP_DIALOG_VTABLES[0],
+            [109, 112, 685, 500],
+            CWIN_FLAG_ACTIVE_MASK,
+            dlg_sentinel,
+        );
+        link_children(
+            &mem,
+            dlg_sentinel,
+            0x1_1220,
+            &[list_box, sb_up, sb_down, ok_btn],
+        );
+        write_win(
+            &mem,
+            list_box,
+            0x0067_3b40,
+            [125, 128, 289, 426],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        write_win(
+            &mem,
+            sb_up,
+            CTSWIN_BUTTON_VT,
+            [291, 128, 307, 144],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        write_win(
+            &mem,
+            sb_down,
+            CTSWIN_BUTTON_VT,
+            [291, 410, 307, 426],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        write_win(
+            &mem,
+            ok_btn,
+            CTSWIN_BUTTON_VT,
+            [355, 445, 445, 469],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+
+        let nav = scan_active_popup_dialog(&mem);
+        assert_eq!(nav.screen_kind, NavScreenKind::HelpDialog);
+        assert_eq!(nav.modal_ptr, dlg);
+        let list_rows: Vec<&NavTarget> = nav
+            .targets
+            .iter()
+            .filter(|t| t.role == NavTargetRole::ListRow)
+            .collect();
+        assert_eq!(list_rows.len(), 12);
+        assert!(list_rows[0].is_initial);
+        assert_eq!(list_rows[0].x, 207);
+        assert_eq!(nav.find_role(NavTargetRole::ScrollUp), Some((299, 136)));
+        assert_eq!(nav.find_role(NavTargetRole::ScrollDown), Some((299, 418)));
+        assert_eq!(nav.find_role(NavTargetRole::Cancel), Some((400, 457)));
+
+        // Single-widget scrollbar variant (no separate arrow buttons) also works.
+        let sb_single = 0x1_2a00u32;
+        link_children(&mem, dlg_sentinel, 0x1_1220, &[sb_single, ok_btn]);
+        write_win(
+            &mem,
+            sb_single,
+            0x0067_3b40,
+            [291, 128, 307, 426],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        let nav_single = scan_active_popup_dialog(&mem);
+        assert_eq!(nav_single.screen_kind, NavScreenKind::HelpDialog);
+        assert_eq!(
+            nav_single.find_role(NavTargetRole::ScrollUp),
+            Some((299, 136))
+        );
+        assert_eq!(
+            nav_single.find_role(NavTargetRole::ScrollDown),
+            Some((299, 418))
+        );
+
+        // cTSWinGenDlg wrapping cTSWinTextList with active row (top=2, sel=7 -> row 5).
+        write_win(
+            &mem,
+            dlg,
+            0x0067_45e8,
+            [109, 112, 685, 500],
+            CWIN_FLAG_ACTIVE_MASK,
+            dlg_sentinel,
+        );
+        write_win(
+            &mem,
+            list_box,
+            CTSWIN_TEXT_LIST_VT,
+            [125, 128, 289, 426],
+            CWIN_FLAG_ACTIVE_MASK,
+            empty_sent,
+        );
+        mem.write_u32(list_box + CTSWIN_TEXT_LIST_TOP_OFF, 2)
+            .unwrap();
+        mem.write_u32(list_box + CTSWIN_TEXT_LIST_SEL_OFF, 7)
+            .unwrap();
+        link_children(&mem, dlg_sentinel, 0x1_1220, &[list_box, ok_btn]);
+        let nav_active = scan_active_popup_dialog(&mem);
+        assert_eq!(nav_active.screen_kind, NavScreenKind::HelpDialog);
+        assert_eq!(nav_active.initial_index(), 5);
+
+        // Regular cWinPictureDialog with only an OK button stays PopupDialog.
+        write_win(
+            &mem,
+            dlg,
+            PICTURE_DIALOG_VTABLES[2],
+            [109, 112, 685, 500],
+            CWIN_FLAG_ACTIVE_MASK,
+            dlg_sentinel,
+        );
+        link_children(&mem, dlg_sentinel, 0x1_1220, &[ok_btn]);
+        let nav_plain = scan_active_popup_dialog(&mem);
+        assert_eq!(nav_plain.screen_kind, NavScreenKind::PopupDialog);
+        assert_eq!(nav_plain.targets.len(), 1);
     }
 }

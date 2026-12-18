@@ -356,6 +356,13 @@ impl OskState {
         self.mark_dirty();
     }
 
+    pub fn set_top_docked(&mut self, top: bool) {
+        if self.top_docked != top {
+            self.top_docked = top;
+            self.mark_dirty();
+        }
+    }
+
     /// Horizontal center of a key in grid units, preserving column alignment across rows
     /// with different key widths (matching NFSU2 `vkbd::keyCenter`).
     fn key_center(rows: &[&[OskKey]], row: usize, col: usize) -> f32 {

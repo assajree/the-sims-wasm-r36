@@ -273,6 +273,8 @@ pub struct SdlInputState {
     smooth_pan: Arc<SmoothPanState>,
     dialog_nav: Arc<DialogNavShared>,
     dialog_tracker: DialogNavTracker,
+    help_scroll_dir: i32,
+    help_scroll_timer: f32,
     pan_left: bool,
     pan_right: bool,
     pan_up: bool,
@@ -316,15 +318,45 @@ pub struct SdlInputState {
     pub show_fps: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogStepAction {
+    None,
+    MoveOnly,
+    MoveAndClick { x: i32, y: i32 },
+    ScrollAndClick {
+        scroll_x: i32,
+        scroll_y: i32,
+        click_x: i32,
+        click_y: i32,
+    },
+}
+
 #[derive(Debug, Default)]
 struct DialogNavTracker {
     active_ptr: u32,
     active_btn_idx: usize,
     saved_cursor_pos: Option<(f32, f32)>,
     sim_focus_row_y: Option<i32>,
+    help_user_interacted: bool,
+    help_initial_idx: usize,
 }
 
 impl DialogNavTracker {
+    fn snap_to_idx(
+        &mut self,
+        snap: &DialogNavState,
+        idx: usize,
+        cursor_x: &mut f32,
+        cursor_y: &mut f32,
+        max_x: f32,
+        max_y: f32,
+    ) {
+        self.active_btn_idx = idx;
+        let target = &snap.targets[idx];
+        *cursor_x = (target.x as f32).clamp(0.0, max_x);
+        *cursor_y = (target.y as f32).clamp(0.0, max_y);
+    }
+
     fn sync_dialog(
         &mut self,
         snap: &DialogNavState,
@@ -347,17 +379,32 @@ impl DialogNavTracker {
                 }
                 self.active_ptr = snap.modal_ptr;
                 self.sim_focus_row_y = None;
+                self.help_user_interacted = false;
                 let init_idx = snap.initial_index();
+                self.help_initial_idx = init_idx;
                 self.active_btn_idx = init_idx;
                 let target = &snap.targets[init_idx];
                 *cursor_x = (target.x as f32).clamp(0.0, max_x);
                 *cursor_y = (target.y as f32).clamp(0.0, max_y);
                 return true;
+            } else if snap.modal_ptr == self.active_ptr
+                && snap.screen_kind == NavScreenKind::HelpDialog
+                && !self.help_user_interacted
+                && !snap.targets.is_empty()
+            {
+                let init_idx = snap.initial_index();
+                if init_idx != self.help_initial_idx {
+                    self.help_initial_idx = init_idx;
+                    self.snap_to_idx(snap, init_idx, cursor_x, cursor_y, max_x, max_y);
+                    return true;
+                }
             }
         } else if self.active_ptr != 0 {
             self.active_ptr = 0;
             self.active_btn_idx = 0;
             self.sim_focus_row_y = None;
+            self.help_user_interacted = false;
+            self.help_initial_idx = 0;
             let saved = self.saved_cursor_pos.take();
             if restore_cursor {
                 if let Some((sx, sy)) = saved {
@@ -368,6 +415,91 @@ impl DialogNavTracker {
             }
         }
         false
+    }
+
+    fn step_dir_action(
+        &mut self,
+        snap: &DialogNavState,
+        dx: i32,
+        dy: i32,
+        cursor_x: &mut f32,
+        cursor_y: &mut f32,
+        guest_w: f32,
+        guest_h: f32,
+    ) -> DialogStepAction {
+        if snap.modal_ptr == 0 || snap.targets.is_empty() {
+            return DialogStepAction::None;
+        }
+        let max_x = (guest_w - 1.0).max(0.0);
+        let max_y = (guest_h - 1.0).max(0.0);
+
+        if snap.screen_kind == NavScreenKind::HelpDialog {
+            if dx != 0 || dy == 0 {
+                return DialogStepAction::None;
+            }
+            let row_indices: Vec<usize> = snap
+                .targets
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.role == NavTargetRole::ListRow)
+                .map(|(i, _)| i)
+                .collect();
+            if row_indices.is_empty() {
+                return DialogStepAction::None;
+            }
+            let cur_pos = row_indices
+                .iter()
+                .position(|&idx| idx == self.active_btn_idx)
+                .unwrap_or(0);
+            if dy < 0 {
+                self.help_user_interacted = true;
+                if cur_pos > 0 {
+                    let next_idx = row_indices[cur_pos - 1];
+                    self.snap_to_idx(snap, next_idx, cursor_x, cursor_y, max_x, max_y);
+                    let t = &snap.targets[next_idx];
+                    return DialogStepAction::MoveAndClick { x: t.x, y: t.y };
+                }
+                let top_idx = row_indices[0];
+                self.snap_to_idx(snap, top_idx, cursor_x, cursor_y, max_x, max_y);
+                let t = &snap.targets[top_idx];
+                if let Some((sx, sy)) = snap.find_role(NavTargetRole::ScrollUp) {
+                    return DialogStepAction::ScrollAndClick {
+                        scroll_x: sx,
+                        scroll_y: sy,
+                        click_x: t.x,
+                        click_y: t.y,
+                    };
+                }
+                return DialogStepAction::MoveAndClick { x: t.x, y: t.y };
+            } else {
+                self.help_user_interacted = true;
+                if cur_pos + 1 < row_indices.len() {
+                    let next_idx = row_indices[cur_pos + 1];
+                    self.snap_to_idx(snap, next_idx, cursor_x, cursor_y, max_x, max_y);
+                    let t = &snap.targets[next_idx];
+                    return DialogStepAction::MoveAndClick { x: t.x, y: t.y };
+                }
+                let bot_idx = row_indices[row_indices.len() - 1];
+                self.snap_to_idx(snap, bot_idx, cursor_x, cursor_y, max_x, max_y);
+                let t = &snap.targets[bot_idx];
+                if let Some((sx, sy)) = snap.find_role(NavTargetRole::ScrollDown) {
+                    return DialogStepAction::ScrollAndClick {
+                        scroll_x: sx,
+                        scroll_y: sy,
+                        click_x: t.x,
+                        click_y: t.y,
+                    };
+                }
+                return DialogStepAction::MoveAndClick { x: t.x, y: t.y };
+            }
+        }
+
+        let moved = self.step_dir(snap, dx, dy, cursor_x, cursor_y, guest_w, guest_h);
+        if moved {
+            DialogStepAction::MoveOnly
+        } else {
+            DialogStepAction::None
+        }
     }
 
     fn step_dir(
@@ -792,6 +924,8 @@ impl SdlInputState {
             smooth_pan,
             dialog_nav,
             dialog_tracker: DialogNavTracker::default(),
+            help_scroll_dir: 0,
+            help_scroll_timer: 0.0,
             pan_left: false,
             pan_right: false,
             pan_up: false,
@@ -916,6 +1050,115 @@ impl SdlInputState {
                 buttons: self.mouse_buttons,
             },
         ));
+    }
+
+    /// Schedule a synthetic left click at `(x, y)` after `delay_secs`.
+    fn schedule_delayed_click(&mut self, x: i32, y: i32, delay_secs: f32) {
+        let max_x = (self.guest_w as i32 - 1).max(0);
+        let max_y = (self.guest_h as i32 - 1).max(0);
+        let cx = x.clamp(0, max_x);
+        let cy = y.clamp(0, max_y);
+        self.pending_keys.push((
+            delay_secs,
+            InputEvent::Mouse {
+                x: cx,
+                y: cy,
+                buttons: 0,
+            },
+        ));
+        self.pending_keys.push((
+            delay_secs + 0.01,
+            InputEvent::Mouse {
+                x: cx,
+                y: cy,
+                buttons: 1,
+            },
+        ));
+        self.pending_keys.push((
+            delay_secs + 0.06,
+            InputEvent::Mouse {
+                x: cx,
+                y: cy,
+                buttons: 0,
+            },
+        ));
+        self.pending_keys.push((
+            delay_secs + 0.07,
+            InputEvent::Mouse {
+                x: self.cursor_x as i32,
+                y: self.cursor_y as i32,
+                buttons: self.mouse_buttons,
+            },
+        ));
+    }
+
+    /// Auto-repeat stick deflection along a single axis (deadzone `0.35`, initial fire + `0.15s` repeat).
+    fn step_repeat_stick(
+        axis: f32,
+        dt_secs: f32,
+        prev_dir: &mut i32,
+        timer: &mut f32,
+    ) -> Option<i32> {
+        let dir = if axis < -0.35 {
+            -1
+        } else if axis > 0.35 {
+            1
+        } else {
+            0
+        };
+        if dir == 0 {
+            *prev_dir = 0;
+            *timer = 0.0;
+            return None;
+        }
+        if dir != *prev_dir {
+            *prev_dir = dir;
+            *timer = 0.25;
+            return Some(dir);
+        }
+        *timer -= dt_secs;
+        if *timer <= 0.0 {
+            *timer = 0.14;
+            return Some(dir);
+        }
+        None
+    }
+
+    /// Dispatch a D-Pad directional step for `dialog_nav` and return `true` if `mouse_dirty`
+    /// should be set (synthetic-click actions restore the cursor after their click completes).
+    fn dispatch_dialog_dpad(
+        &mut self,
+        dialog_snap: &DialogNavState,
+        dx: i32,
+        dy: i32,
+        queue: &InputQueue,
+    ) -> bool {
+        match self.dialog_tracker.step_dir_action(
+            dialog_snap,
+            dx,
+            dy,
+            &mut self.cursor_x,
+            &mut self.cursor_y,
+            self.guest_w,
+            self.guest_h,
+        ) {
+            DialogStepAction::None => false,
+            DialogStepAction::MoveOnly => true,
+            DialogStepAction::MoveAndClick { x, y } => {
+                self.trigger_synthetic_click(x, y, queue);
+                false
+            }
+            DialogStepAction::ScrollAndClick {
+                scroll_x,
+                scroll_y,
+                click_x,
+                click_y,
+            } => {
+                self.trigger_synthetic_click(scroll_x, scroll_y, queue);
+                self.schedule_delayed_click(click_x, click_y, 0.07);
+                false
+            }
+        }
     }
 
     /// Toggle On-Screen Keyboard visibility, releasing any held game mouse/pan state on open.
@@ -1448,18 +1691,10 @@ impl SdlInputState {
                                     let was = (prev & bit) != 0;
                                     let now = (val & bit) != 0;
                                     if dialog_dpad_active {
-                                        if !was && now {
-                                            if self.dialog_tracker.step_dir(
-                                                &dialog_snap,
-                                                dx,
-                                                dy,
-                                                &mut self.cursor_x,
-                                                &mut self.cursor_y,
-                                                self.guest_w,
-                                                self.guest_h,
-                                            ) {
-                                                mouse_dirty = true;
-                                            }
+                                        if !was && now
+                                            && self.dispatch_dialog_dpad(&dialog_snap, dx, dy, queue)
+                                        {
+                                            mouse_dirty = true;
                                         }
                                         continue;
                                     }
@@ -1519,6 +1754,9 @@ impl SdlInputState {
                         } else {
                             let creation_active = self.dialog_nav.is_enabled()
                                 && dialog_snap.screen_kind.is_creation_screen();
+                            let cancel_role_active = creation_active
+                                || (self.dialog_nav.is_enabled()
+                                    && dialog_snap.screen_kind == NavScreenKind::HelpDialog);
                             let ok_btn = if self.ok_is_b { 0 } else { 1 };
                             match btn {
                                 // GO-Super Gamepad: b0=B, b1=A (Left/Right Click follows OS OK/Cancel setting)
@@ -1564,7 +1802,7 @@ impl SdlInputState {
                                                 mouse_dirty = false;
                                             }
                                         }
-                                    } else if creation_active {
+                                    } else if cancel_role_active {
                                         if down && (self.mouse_buttons & 1) == 0 {
                                             if let Some((cx, cy)) =
                                                 dialog_snap.find_role(NavTargetRole::Cancel)
@@ -1690,15 +1928,7 @@ impl SdlInputState {
                                         && !dialog_snap.targets.is_empty()
                                     {
                                         if down
-                                            && self.dialog_tracker.step_dir(
-                                                &dialog_snap,
-                                                dx,
-                                                dy,
-                                                &mut self.cursor_x,
-                                                &mut self.cursor_y,
-                                                self.guest_w,
-                                                self.guest_h,
-                                            )
+                                            && self.dispatch_dialog_dpad(&dialog_snap, dx, dy, queue)
                                         {
                                             mouse_dirty = true;
                                         }
@@ -1806,45 +2036,74 @@ impl SdlInputState {
             return quit;
         }
 
-        // Right Stick Camera Pan:
-        // - In `smooth` mode inside a Lot: advance continuous 60 Hz target_cam in `SmoothPanState`
-        //   and release any held classic arrow keys.
-        // - In `classic` mode OR outside a Lot (automatic fallback): emit 20 Hz arrow-key repeats.
-        let (pan_rx, pan_ry) = apply_pan_axis_invert(self.stick_rx, self.stick_ry, self.pan_invert);
-        let use_classic_pan = self.smooth_pan.update_stick(pan_rx, pan_ry, dt_secs);
-        if use_classic_pan {
-            Self::set_pan_key(queue, &mut self.pan_left, pan_rx < -0.30, VK_LEFT);
-            Self::set_pan_key(queue, &mut self.pan_right, pan_rx > 0.30, VK_RIGHT);
-            Self::set_pan_key(queue, &mut self.pan_up, pan_ry < -0.30, VK_UP);
-            Self::set_pan_key(queue, &mut self.pan_down, pan_ry > 0.30, VK_DOWN);
-            if self.pan_left || self.pan_right || self.pan_up || self.pan_down {
-                self.pan_repeat_accum += dt_secs;
-                if self.pan_repeat_accum >= 0.05 {
-                    self.pan_repeat_accum %= 0.05;
-                    for (active, vk) in [
-                        (self.pan_left, VK_LEFT),
-                        (self.pan_right, VK_RIGHT),
-                        (self.pan_up, VK_UP),
-                        (self.pan_down, VK_DOWN),
-                    ] {
-                        if active {
-                            queue.push(InputEvent::Key {
-                                vk,
-                                down: true,
-                                repeat: true,
-                            });
-                        }
-                    }
+        // Right Stick in HelpDialog: scroll topic list Up/Down and suppress camera pan.
+        if self.dialog_nav.is_enabled()
+            && dialog_snap.screen_kind == NavScreenKind::HelpDialog
+        {
+            if let Some(dir) = Self::step_repeat_stick(
+                self.stick_ry,
+                dt_secs,
+                &mut self.help_scroll_dir,
+                &mut self.help_scroll_timer,
+            ) {
+                let role = if dir < 0 {
+                    NavTargetRole::ScrollUp
+                } else {
+                    NavTargetRole::ScrollDown
+                };
+                if let Some((sx, sy)) = dialog_snap.find_role(role) {
+                    self.trigger_synthetic_click(sx, sy, queue);
                 }
-            } else {
-                self.pan_repeat_accum = 0.0;
             }
-        } else {
             Self::set_pan_key(queue, &mut self.pan_left, false, VK_LEFT);
             Self::set_pan_key(queue, &mut self.pan_right, false, VK_RIGHT);
             Self::set_pan_key(queue, &mut self.pan_up, false, VK_UP);
             Self::set_pan_key(queue, &mut self.pan_down, false, VK_DOWN);
             self.pan_repeat_accum = 0.0;
+        } else {
+            self.help_scroll_dir = 0;
+            self.help_scroll_timer = 0.0;
+
+            // Right Stick Camera Pan:
+            // - In `smooth` mode inside a Lot: advance continuous 60 Hz target_cam in `SmoothPanState`
+            //   and release any held classic arrow keys.
+            // - In `classic` mode OR outside a Lot (automatic fallback): emit 20 Hz arrow-key repeats.
+            let (pan_rx, pan_ry) = apply_pan_axis_invert(self.stick_rx, self.stick_ry, self.pan_invert);
+            let use_classic_pan = self.smooth_pan.update_stick(pan_rx, pan_ry, dt_secs);
+            if use_classic_pan {
+                Self::set_pan_key(queue, &mut self.pan_left, pan_rx < -0.30, VK_LEFT);
+                Self::set_pan_key(queue, &mut self.pan_right, pan_rx > 0.30, VK_RIGHT);
+                Self::set_pan_key(queue, &mut self.pan_up, pan_ry < -0.30, VK_UP);
+                Self::set_pan_key(queue, &mut self.pan_down, pan_ry > 0.30, VK_DOWN);
+                if self.pan_left || self.pan_right || self.pan_up || self.pan_down {
+                    self.pan_repeat_accum += dt_secs;
+                    if self.pan_repeat_accum >= 0.05 {
+                        self.pan_repeat_accum %= 0.05;
+                        for (active, vk) in [
+                            (self.pan_left, VK_LEFT),
+                            (self.pan_right, VK_RIGHT),
+                            (self.pan_up, VK_UP),
+                            (self.pan_down, VK_DOWN),
+                        ] {
+                            if active {
+                                queue.push(InputEvent::Key {
+                                    vk,
+                                    down: true,
+                                    repeat: true,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    self.pan_repeat_accum = 0.0;
+                }
+            } else {
+                Self::set_pan_key(queue, &mut self.pan_left, false, VK_LEFT);
+                Self::set_pan_key(queue, &mut self.pan_right, false, VK_RIGHT);
+                Self::set_pan_key(queue, &mut self.pan_up, false, VK_UP);
+                Self::set_pan_key(queue, &mut self.pan_down, false, VK_DOWN);
+                self.pan_repeat_accum = 0.0;
+            }
         }
 
         // Non-linear acceleration curve for Left Stick virtual mouse cursor:
@@ -2117,6 +2376,7 @@ mod tests {
                 NavTarget { x: 450, y: 400, role: NavTargetRole::Generic, is_initial: false },
                 NavTarget { x: 550, y: 400, role: NavTargetRole::Generic, is_initial: false },
             ],
+            personality_bounds: Vec::new(),
         };
 
         // Opening dialog saves (123, 456) and snaps to button 0.
@@ -2160,6 +2420,7 @@ mod tests {
                 NavTarget { x: 300, y: 300, role: NavTargetRole::Generic, is_initial: false },
                 NavTarget { x: 700, y: 520, role: NavTargetRole::Cancel, is_initial: false },
             ],
+            personality_bounds: Vec::new(),
         };
 
         // Open with restore_cursor = false: snaps to (100, 100) without saving (50, 60).
@@ -2201,6 +2462,7 @@ mod tests {
                 NavTarget { x: 380, y: 200, role: NavTargetRole::ListRow, is_initial: false },
                 NavTarget { x: 90, y: 540, role: NavTargetRole::Cancel, is_initial: false },
             ],
+            personality_bounds: Vec::new(),
         };
         assert!(tracker.sync_dialog(&pick_family, true, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (380.0, 120.0));
@@ -2219,6 +2481,7 @@ mod tests {
                 NavTarget { x: 315, y: 345, role: NavTargetRole::Generic, is_initial: true },
                 NavTarget { x: 485, y: 345, role: NavTargetRole::Generic, is_initial: false },
             ],
+            personality_bounds: Vec::new(),
         };
         assert!(tracker.sync_dialog(&popup, true, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (315.0, 345.0));
@@ -2245,6 +2508,7 @@ mod tests {
                 NavTarget { x: 223, y: 108, role: NavTargetRole::SimPortrait, is_initial: false },
                 NavTarget { x: 388, y: 162, role: NavTargetRole::ListRow, is_initial: false },
             ],
+            personality_bounds: Vec::new(),
         };
         assert!(tracker.sync_dialog(&pick_family, false, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (388.0, 96.0));
@@ -2275,6 +2539,7 @@ mod tests {
                 NavTarget { x: 388, y: 426, role: NavTargetRole::ListRow, is_initial: false },
                 NavTarget { x: 200, y: 550, role: NavTargetRole::Cancel, is_initial: false },
             ],
+            personality_bounds: Vec::new(),
         };
         assert!(tracker.step_dir(&pick_family_with_back, 0, 1, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (388.0, 162.0));
@@ -2284,5 +2549,89 @@ mod tests {
         assert_eq!((cx, cy), (388.0, 426.0));
         assert!(!tracker.step_dir(&pick_family_with_back, -1, 0, &mut cx, &mut cy, 800.0, 600.0));
         assert_eq!((cx, cy), (388.0, 426.0));
+    }
+
+    #[test]
+    fn dialog_nav_tracker_help_dialog_auto_clicks_and_scrolls_edges() {
+        use crate::dialog_nav::NavTarget;
+        let mut tracker = DialogNavTracker::default();
+        let mut cx = 500.0f32;
+        let mut cy = 300.0f32;
+        let help = DialogNavState {
+            screen_kind: NavScreenKind::HelpDialog,
+            modal_ptr: 0x4_1000,
+            targets: vec![
+                NavTarget { x: 207, y: 140, role: NavTargetRole::ListRow, is_initial: true },
+                NavTarget { x: 207, y: 165, role: NavTargetRole::ListRow, is_initial: false },
+                NavTarget { x: 207, y: 414, role: NavTargetRole::ListRow, is_initial: false },
+                NavTarget { x: 299, y: 136, role: NavTargetRole::ScrollUp, is_initial: false },
+                NavTarget { x: 299, y: 418, role: NavTargetRole::ScrollDown, is_initial: false },
+                NavTarget { x: 400, y: 457, role: NavTargetRole::Cancel, is_initial: false },
+            ],
+            ..DialogNavState::default()
+        };
+
+        // Opening HelpDialog saves cursor and snaps to Row 0.
+        assert!(tracker.sync_dialog(&help, true, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (207.0, 140.0));
+
+        // Delayed selection update (e.g. game selects Row 2 after open) re-snaps before user input.
+        let mut help_late_sel = help.clone();
+        help_late_sel.targets[0].is_initial = false;
+        help_late_sel.targets[2].is_initial = true;
+        assert!(tracker.sync_dialog(&help_late_sel, true, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (207.0, 414.0));
+
+        // Reset back to Row 0 for step tests below.
+        assert!(tracker.sync_dialog(&help, true, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (207.0, 140.0));
+
+        // D-Pad Left/Right is a no-op.
+        assert_eq!(
+            tracker.step_dir_action(&help, -1, 0, &mut cx, &mut cy, 800.0, 600.0),
+            DialogStepAction::None
+        );
+        assert_eq!(
+            tracker.step_dir_action(&help, 1, 0, &mut cx, &mut cy, 800.0, 600.0),
+            DialogStepAction::None
+        );
+
+        // D-Pad Up at Row 0 triggers ScrollUp + click Row 0.
+        assert_eq!(
+            tracker.step_dir_action(&help, 0, -1, &mut cx, &mut cy, 800.0, 600.0),
+            DialogStepAction::ScrollAndClick {
+                scroll_x: 299,
+                scroll_y: 136,
+                click_x: 207,
+                click_y: 140,
+            }
+        );
+
+        // D-Pad Down moves to Row 1 and auto-clicks it.
+        assert_eq!(
+            tracker.step_dir_action(&help, 0, 1, &mut cx, &mut cy, 800.0, 600.0),
+            DialogStepAction::MoveAndClick { x: 207, y: 165 }
+        );
+        assert_eq!((cx, cy), (207.0, 165.0));
+
+        // D-Pad Down to last row, then Down again triggers ScrollDown + click last row.
+        assert_eq!(
+            tracker.step_dir_action(&help, 0, 1, &mut cx, &mut cy, 800.0, 600.0),
+            DialogStepAction::MoveAndClick { x: 207, y: 414 }
+        );
+        assert_eq!(
+            tracker.step_dir_action(&help, 0, 1, &mut cx, &mut cy, 800.0, 600.0),
+            DialogStepAction::ScrollAndClick {
+                scroll_x: 299,
+                scroll_y: 418,
+                click_x: 207,
+                click_y: 414,
+            }
+        );
+
+        // Closing HelpDialog restores original cursor position.
+        let closed = DialogNavState::default();
+        assert!(tracker.sync_dialog(&closed, true, &mut cx, &mut cy, 800.0, 600.0));
+        assert_eq!((cx, cy), (500.0, 300.0));
     }
 }

@@ -145,7 +145,7 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 | `SIMS_GPU_SMOOTH_PAN` | `0` | Opt-in True Curved-HUD 60 FPS GPU Smooth Pan (`0` = off, `1` = on) |
 | `SIMS_PAN_LOD` | `auto` | Dynamic Pan LOD during heavy Lot panning (`auto` = engage when pan frame > 50 ms & restore on stop, `off` = disabled) |
 | `SIMS_ISO_CULL` | `1` | Isometric top-cull & empty-tile fast-skip (`1` = enabled, `0` = disabled via `--no-iso-cull`) |
-| `SIMS_AUTO_DIALOG_MOUSE` | `0` | Opt-in popup dialog auto-mouse (`0` = off, `1` = auto-snap cursor to first button, D-Pad Left/Right to select, restore cursor on close) |
+| `SIMS_AUTO_DIALOG_MOUSE` | `1` | Dialog & creation-screen auto-mouse (`1` = on by default, `0` = off; auto-snap & D-Pad navigation on popups, Help dialog with Right Analog scroll + `B` close, and Family/Sim creation screens) |
 
 ---
 

@@ -66,7 +66,7 @@ Disassembly at `VA 0x4f4858..0x4f4898`:
 ### 1.6 `gWinMgr` & `cWinBase` Dialog / Button Layout (`Sims.exe` v1.9.1.0)
 * `gWinMgr` (`0x006f_e8f4`): `+0x24` = `modal_cur`, `+0x28` = `modal_root`, `+0x2c` = `root_win` (parent of modeless popups & HUD).
 * `cWinBase`: `+0x0c..+0x1c` = `screen_rect` (`left, top, right, bottom` i32), `+0x38` = children doubly-linked list sentinel (`next=[node+0x00]`, `child=[node+0x08]`), `+0x9c` = `flags` (`0x01`=visible, `0x02`=enabled; e.g. `0x4053` on active buttons — bit `0x80` is NOT required).
-* Buttons & Help Dialog: `cTSWinButton` (`0x0067_5ccc`) and `cWinButton` (`0x0067_3ff4`) share `slot 76` (`0x005e_4f36`), while `cTSWinButton` overrides `slot 57` (`0x005e_435e` != `cWinBase` `0x005d_d76b`, leaving `slot 75` passthrough). The in-lot Help/Tutorial dialog uses `cWinPictureDialog` variant vtable `0x0066_6ddc` (shares init `0x0052_3606` with `0x0066_cd10`).
+* Buttons, Tutorial & Help Dialog: `cTSWinButton` (`0x0067_5ccc`) and `cWinButton` (`0x0067_3ff4`) share `slot 76` (`0x005e_4f36`), while `cTSWinButton` overrides `slot 57` (`0x005e_435e` != `cWinBase` `0x005d_d76b`, leaving `slot 75` passthrough). The in-lot Tutorial popup uses `cWinPictureDialog` variant `0x0066_6ddc` (shares init `0x0052_3606` with `0x0066_cd10`), whereas the Help System dialog uses `cWinHelp` (`0x0066_b928`, `0x0066_b8f8`) or a `cTSWinGenDlg`/`cTSWinDlg` wrapper containing `cTSWinTextList` (`0x0067_5734`; `+0xec`=`top_index`, `+0xf0`=`row_height`, `+0xf4`=`sub_pixel_offset`, `+0xf8`=`selected_index`, initialized to `-1` and populated asynchronously after open) and `cTSWinScrollbar` (`0x0067_5aac`, `0x0067_5ac8`).
 
 ---
 
@@ -236,3 +236,16 @@ All 3 prebuilt Phase 0 files are staged in `build_cache/` (`sims_guest.wasm`, `s
   * `op=28` `IsoSpriteZBlitWhole` (6/f): `1.267 -> 0.701 ms/f` (**`+44.6%` faster**).
   * Warmboot Neighborhood 1 (`--profile-boot`): `63.48` vs `63.73 FPS`, peak `RSS = 212.8–212.9 MiB` (`<= 450 MiB`).
 * **Decision (`NO-GO`)**: Archived on `origin/exp/parallel-iso` (not merged into `r36h-port`). Because `op=43/44` (51% of native kernel time) regresses on DDR3L bandwidth, enabling only the winning ops (`op=41 + op=28/29`, `4.01 ms/f` in `r36h_m22_wasm2c_profile.log`) saves only `~1.36 ms/f` (`~9.6%` of native kernels / ~`+0.38 FPS`), below the `>= 15%` Go threshold and not worth 3-core spin power/heat. If revisited later, cherry-pick only `op=28/29` + `op=41` (excluding `op=43/44`) and validate on a dense live Lot.
+
+---
+
+## 10. Empirical UI Layout & Input Findings (`cWinDesignFamily` / `cWinDesignCharacter`)
+
+* **`cWinDesignFamily` (`800×600` Create-A-Family)**:
+  * Up to 8 Sim portraits are arranged in a **4×2 grid** (top row `1–4`, bottom row `5–8`), not a 1D list — grouping Sim targets by `y` (`<= 35 px` row tolerance) sorted by `x` keeps D-Pad Left/Right horizontal within a row and Up/Down stepping between rows.
+  * Family Name `TextInput` sits at `y < 100`, 3 right-column action buttons sit at `x >= 565` (topmost = `AddSim` at `y ≈ 155`), and `Done` (left) / `Cancel` (right) sit at `y >= 490`.
+* **`cWinDesignCharacter` (`800×600` Create/Edit-A-Sim)**:
+  * The 5 personality meters (`y: 140..320`, `x < 360`) have live guest X centers that differ from `260` (plus narrow `< 40 px` label/button widgets to their left). Clicking near actual widget bounds (`r.left + 4` / `r.right - 4`) is required to reach the full `0..10` range (fixed `±42 px` offsets cap at `8/10`).
+  * The Bio `TextInput` (`360 <= y < 490`, `x ≈ 400`) has a larger horizontal offset from `PersonalityBar` (`x ≈ 260`) than `Done`/`Confirm` (`x ≈ 200, y ≈ 550`), so generic 2D cone scoring skips Bio unless explicit vertical routing is applied.
+* **OSK Docking vs. Text Fields (`640×480` virtual)**:
+  * The `600×234` OSK panel docks cleanly at bottom (`y = 236..470`) for top-half fields (`y < 100`, Family/Sim Name) and at top (`y = 10..244`) for bottom-half fields (Bio `y ≈ 445`), selected automatically via `cursor_y >= guest_h * 0.5`.

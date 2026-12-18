@@ -207,7 +207,7 @@ struct Args {
     no_iso_cull: bool,
 
     /// Auto-snap mouse cursor to dialog/family/CAS buttons and navigate with D-Pad (`1`/`true` or `0`/`false`).
-    #[arg(long, default_value = "0")]
+    #[arg(long, default_value = "1")]
     auto_dialog_mouse: String,
 
     /// Restore previous mouse cursor position when closing a dialog/screen (`1`/`true` or `0`/`false`).
@@ -631,7 +631,7 @@ fn main() -> Result<()> {
 
     let auto_dialog_mouse = parse_bool_flag(
         &args.auto_dialog_mouse,
-        false,
+        true,
     );
     let dialog_mouse_restore = parse_bool_flag(
         &args.dialog_mouse_restore,
