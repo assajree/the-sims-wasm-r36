@@ -145,6 +145,7 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 | `SIMS_GPU_SMOOTH_PAN` | `0` | Opt-in True Curved-HUD 60 FPS GPU Smooth Pan (`0` = off, `1` = on) |
 | `SIMS_PAN_LOD` | `auto` | Dynamic Pan LOD during heavy Lot panning (`auto` = engage when pan frame > 50 ms & restore on stop, `off` = disabled) |
 | `SIMS_ISO_CULL` | `1` | Isometric top-cull & empty-tile fast-skip (`1` = enabled, `0` = disabled via `--no-iso-cull`) |
+| `SIMS_AUTO_DIALOG_MOUSE` | `0` | Opt-in popup dialog auto-mouse (`0` = off, `1` = auto-snap cursor to first button, D-Pad Left/Right to select, restore cursor on close) |
 
 ---
 
@@ -157,7 +158,7 @@ You can configure everything directly on the R36H via **Sims_Config** in the **P
 | **Left Analog Stick** | Move virtual mouse cursor (non-linear acceleration curve) |
 | **Right Analog Stick** | Camera pan (`Up` / `Down` / `Left` / `Right`) |
 | **D-Pad Up / Down** | Camera Zoom In / Out (`+` / `-`) |
-| **D-Pad Left / Right** | Rotate Camera Left / Right (`,` / `.`) |
+| **D-Pad Left / Right** | Rotate Camera Left / Right (`,` / `.`) *(or select popup dialog buttons when `SIMS_AUTO_DIALOG_MOUSE="1"`)* |
 | **OK (`A` or `B`, OS auto)** | Left Mouse Click (hold to drag) |
 | **Back (opposite of OK)** | Right Mouse Click / Cancel |
 | **X** (`b2`) | Toggle Build Mode (`F3` ↔ `F1` Live) |

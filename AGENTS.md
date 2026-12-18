@@ -111,6 +111,7 @@ This document is the authoritative operational and development reference for AI 
 │           ├── files.rs                <- Lazy POSIX FileReader + isolated save overlay + 1080p filter
 │           ├── display.rs              <- Headless PNG dump + SDL2 KMSDRM GLES2 800x600->640x480 + Zoom
 │           ├── audio.rs                <- SDL2/ALSA audio callback driving runtime audio::mixer
+│           ├── dialog_nav.rs           <- Popup dialog button discovery for SIMS_AUTO_DIALOG_MOUSE
 │           └── input.rs                <- Gamepad -> Virtual Mouse + R36H hotkeys
 ├── ports/                              <- R36H PortMaster launcher & packaging files
 ├── docker/                             <- Cross-compilation Dockerfiles / build scripts
