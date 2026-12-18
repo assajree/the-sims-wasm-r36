@@ -121,6 +121,7 @@ pub struct ThreadSnapshot {
 struct SnapshotHeader {
     version: u32,
     lang: String,
+    gfx_signature: String,
     entry: u32,
     func_count: u32,
     blocks_crc32: u32,
@@ -316,6 +317,7 @@ pub fn save_warm_snapshot(
     path: &Path,
     save_dir: &Path,
     lang: &str,
+    gfx_signature: &str,
     entry: u32,
     func_count: u32,
     blocks_crc32: u32,
@@ -341,6 +343,7 @@ pub fn save_warm_snapshot(
     let header = SnapshotHeader {
         version: SNAP_VERSION,
         lang: lang.to_string(),
+        gfx_signature: gfx_signature.to_string(),
         entry,
         func_count,
         blocks_crc32,
@@ -444,6 +447,7 @@ pub fn try_load_warm_snapshot(
     path: &Path,
     save_dir: &Path,
     lang: &str,
+    gfx_signature: &str,
     entry: u32,
     func_count: u32,
     blocks_crc32: u32,
@@ -477,13 +481,14 @@ pub fn try_load_warm_snapshot(
         journal_is_compatible(save_dir, header.save_journal_len, header.save_journal_crc32, 8_192);
     if header.version != SNAP_VERSION
         || header.lang != lang
+        || header.gfx_signature != gfx_signature
         || header.entry != entry
         || header.func_count != func_count
         || header.blocks_crc32 != blocks_crc32
         || !journal_compatible
     {
         println!(
-            "[snapshot] stale snapshot {} (ver={}/{}, blocks={:#x}/{:#x}, lang={}/{}, journal={}B:{:#x}/{}B:{:#x}) — falling back to cold boot",
+            "[snapshot] stale snapshot {} (ver={}/{}, blocks={:#x}/{:#x}, lang={}/{}, gfx={}/{}, journal={}B:{:#x}/{}B:{:#x}) — falling back to cold boot",
             path.display(),
             header.version,
             SNAP_VERSION,
@@ -491,6 +496,8 @@ pub fn try_load_warm_snapshot(
             blocks_crc32,
             header.lang,
             lang,
+            header.gfx_signature,
+            gfx_signature,
             header.save_journal_len,
             header.save_journal_crc32,
             cur_jlen,
@@ -683,6 +690,7 @@ mod tests {
             &snap_path,
             &dir,
             "USEnglish",
+            "0,0,0,med,low,0",
             0x0063_8274,
             25530,
             0x1234_abcd,
@@ -700,6 +708,7 @@ mod tests {
             &snap_path,
             &dir,
             "USEnglish",
+            "0,0,0,med,low,0",
             0x0063_8274,
             25530,
             0xdead_0000,
@@ -709,6 +718,22 @@ mod tests {
         )
         .unwrap();
         assert!(stale.is_none());
+
+        // 1b. Mismatched gfx_signature cleanly invalidates snapshot -> Ok(None).
+        let stale_gfx = try_load_warm_snapshot(
+            &snap_path,
+            &dir,
+            "USEnglish",
+            "1,0,0,med,low,0",
+            0x0063_8274,
+            25530,
+            0x1234_abcd,
+            &shared_mem,
+            &mut process,
+            &mut kernel,
+        )
+        .unwrap();
+        assert!(stale_gfx.is_none());
 
         // 2. Matching blocks_crc32 restores normal RAM AND zeroes IDX_CACHE_ADDR!
         let mem2 = SharedGuestMemory::new(32 * 1024 * 1024).unwrap();
@@ -724,6 +749,7 @@ mod tests {
             &snap_path,
             &dir,
             "USEnglish",
+            "0,0,0,med,low,0",
             0x0063_8274,
             25530,
             0x1234_abcd,
@@ -812,6 +838,7 @@ mod tests {
             &snap_path,
             &dir,
             "Thai",
+            "0,0,0,med,low,0",
             0x0063_8274,
             25530,
             0xabcd_1234,
@@ -844,6 +871,7 @@ mod tests {
             &snap_path,
             &dir,
             "Thai",
+            "0,0,0,med,low,0",
             0x0063_8274,
             25530,
             0xabcd_1234,

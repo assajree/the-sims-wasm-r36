@@ -182,6 +182,14 @@ SIMS_ISO_CULL="1"
 SIMS_BACKEND="auto"
 SIMS_AUTO_DIALOG_MOUSE="1"
 SIMS_DIALOG_MOUSE_RESTORE="0"
+SIMS_EXIT_SNAP_FORCE="pick_family,create_family,create_sim"
+SIMS_EXIT_SNAP_OTHER="off"
+SIMS_GFX_SHADOWS="0"
+SIMS_GFX_LIGHTING="0"
+SIMS_GFX_TRANS_UI="0"
+SIMS_GFX_TERRAIN="med"
+SIMS_GFX_CHAR="low"
+SIMS_GFX_PIP="0"
 
 CTRL_PRESET="R36H_Default"
 BTN_X="floor_toggle"
@@ -230,6 +238,14 @@ SIMS_ISO_CULL="${SIMS_ISO_CULL}"
 SIMS_BACKEND="${SIMS_BACKEND}"
 SIMS_AUTO_DIALOG_MOUSE="${SIMS_AUTO_DIALOG_MOUSE}"
 SIMS_DIALOG_MOUSE_RESTORE="${SIMS_DIALOG_MOUSE_RESTORE}"
+SIMS_EXIT_SNAP_FORCE="${SIMS_EXIT_SNAP_FORCE}"
+SIMS_EXIT_SNAP_OTHER="${SIMS_EXIT_SNAP_OTHER}"
+SIMS_GFX_SHADOWS="${SIMS_GFX_SHADOWS}"
+SIMS_GFX_LIGHTING="${SIMS_GFX_LIGHTING}"
+SIMS_GFX_TRANS_UI="${SIMS_GFX_TRANS_UI}"
+SIMS_GFX_TERRAIN="${SIMS_GFX_TERRAIN}"
+SIMS_GFX_CHAR="${SIMS_GFX_CHAR}"
+SIMS_GFX_PIP="${SIMS_GFX_PIP}"
 EOF
 }
 
@@ -468,6 +484,99 @@ menu_remap() {
     done
 }
 
+menu_graphics() {
+    local last_opt="SHADOWS"
+    while true; do
+        local sh_lbl="OFF"
+        [ "$SIMS_GFX_SHADOWS" = "1" ] && sh_lbl="ON"
+        local lt_lbl="OFF"
+        [ "$SIMS_GFX_LIGHTING" = "1" ] && lt_lbl="ON"
+        local tr_lbl="OFF"
+        [ "$SIMS_GFX_TRANS_UI" = "1" ] && tr_lbl="ON"
+        local pip_lbl="OFF"
+        [ "$SIMS_GFX_PIP" = "1" ] && pip_lbl="ON"
+        if ! run_menu "Graphic Options & PiP" "\nConfigure in-game graphics (rebuilds warmboot.snap on change):" "$last_opt" \
+            "SHADOWS" "Shadows           : $sh_lbl" \
+            "LIGHT"   "Lighting          : $lt_lbl" \
+            "TRANS"   "UI Transparency   : $tr_lbl" \
+            "TERRAIN" "Terrain Detail    : $SIMS_GFX_TERRAIN" \
+            "CHAR"    "Character Detail  : $SIMS_GFX_CHAR" \
+            "PIP"     "Live PiP          : $pip_lbl" \
+            "RESET"   "Reset Graphic Options to Default"; then
+            return
+        fi
+        last_opt="$PICK"
+        case "$last_opt" in
+            SHADOWS)
+                if run_menu "Shadows" "\nToggle object & Sim shadows:" "$SIMS_GFX_SHADOWS" \
+                    "0" "OFF (Default - faster)" \
+                    "1" "ON"; then
+                    SIMS_GFX_SHADOWS="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_GFX_SHADOWS set to $SIMS_GFX_SHADOWS."
+                fi
+                ;;
+            LIGHT)
+                if run_menu "Lighting" "\nToggle dynamic room/object lighting:" "$SIMS_GFX_LIGHTING" \
+                    "0" "OFF (Default - faster)" \
+                    "1" "ON"; then
+                    SIMS_GFX_LIGHTING="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_GFX_LIGHTING set to $SIMS_GFX_LIGHTING."
+                fi
+                ;;
+            TRANS)
+                if run_menu "UI Transparency" "\nToggle semi-transparent control panel:" "$SIMS_GFX_TRANS_UI" \
+                    "0" "OFF (Default - opaque)" \
+                    "1" "ON (Transparent UI)"; then
+                    SIMS_GFX_TRANS_UI="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_GFX_TRANS_UI set to $SIMS_GFX_TRANS_UI."
+                fi
+                ;;
+            TERRAIN)
+                if run_menu "Terrain Detail" "\nSelect terrain detail level:" "$SIMS_GFX_TERRAIN" \
+                    "low"  "Low" \
+                    "med"  "Medium (Default)" \
+                    "high" "High"; then
+                    SIMS_GFX_TERRAIN="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_GFX_TERRAIN set to $SIMS_GFX_TERRAIN."
+                fi
+                ;;
+            CHAR)
+                if run_menu "Character Detail" "\nSelect Sim character detail level:" "$SIMS_GFX_CHAR" \
+                    "low"  "Low (Default - fastest)" \
+                    "med"  "Medium" \
+                    "high" "High"; then
+                    SIMS_GFX_CHAR="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_GFX_CHAR set to $SIMS_GFX_CHAR."
+                fi
+                ;;
+            PIP)
+                if run_menu "Live Picture-in-Picture (PiP)" "\nToggle Live PiP window in game:" "$SIMS_GFX_PIP" \
+                    "0" "OFF (Default)" \
+                    "1" "ON"; then
+                    SIMS_GFX_PIP="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_GFX_PIP set to $SIMS_GFX_PIP."
+                fi
+                ;;
+            RESET)
+                SIMS_GFX_SHADOWS="0"
+                SIMS_GFX_LIGHTING="0"
+                SIMS_GFX_TRANS_UI="0"
+                SIMS_GFX_TERRAIN="med"
+                SIMS_GFX_CHAR="low"
+                SIMS_GFX_PIP="0"
+                save_sims_cfg
+                show_msg "Reset Complete" "  Graphic Options & PiP reset to defaults."
+                ;;
+        esac
+    done
+}
+
 menu_settings() {
     local last_opt="LANG"
     while true; do
@@ -479,12 +588,16 @@ menu_settings() {
         [ "$SIMS_AUTO_DIALOG_MOUSE" = "1" ] && dialog_mouse_label="ON"
         local dialog_restore_label="OFF"
         [ "$SIMS_DIALOG_MOUSE_RESTORE" = "1" ] && dialog_restore_label="ON"
+        local exit_snap_label="OFF"
+        case "${SIMS_EXIT_SNAP_OTHER,,}" in 1|on|true|yes) exit_snap_label="ON" ;; esac
         if ! run_menu "Game Settings (sims.cfg)" "\nSelect a setting to modify:" "$last_opt" \
             "LANG"    "Language          : $SIMS_LANG" \
+            "GFX"     "Graphic Options   : Terr=$SIMS_GFX_TERRAIN Char=$SIMS_GFX_CHAR PiP=$SIMS_GFX_PIP" \
             "SWAPAB"  "A/B Click Mapping : $SIMS_SWAP_AB" \
             "SPEED"   "Cursor Speed      : $SIMS_CURSOR_SPEED px/s" \
             "DIALOG"  "Auto Dialog Mouse : $dialog_mouse_label" \
             "DLGRST"  "Dialog Mouse Rest : $dialog_restore_label" \
+            "EXITSNAP" "Auto-Save on Exit : $exit_snap_label (Other Screens)" \
             "FPS"     "Show FPS Overlay  : $fps_label" \
             "FPSCAP"  "FPS Cap           : ${SIMS_FPS_CAP} FPS" \
             "FPSMODE" "FPS Cap Mode      : $fps_mode_label" \
@@ -496,6 +609,9 @@ menu_settings() {
         fi
         last_opt="$PICK"
         case "$last_opt" in
+            GFX)
+                menu_graphics
+                ;;
             LANG)
                 if run_menu "Game Language" "\nSelect game language:" "$SIMS_LANG" \
                     "Thai"      "Thai (Native CP874 + NotoLoopedThai)" \
@@ -615,6 +731,17 @@ menu_settings() {
                     show_msg "Saved" "  SIMS_COLD_BOOT_MODE set to $SIMS_COLD_BOOT_MODE."
                 fi
                 ;;
+            EXITSNAP)
+                local cur_exit_snap="off"
+                case "${SIMS_EXIT_SNAP_OTHER,,}" in 1|on|true|yes) cur_exit_snap="on" ;; esac
+                if run_menu "Auto-Save on Exit (Other Screens)" "\nSave warmboot.snap before exiting on all other screens (Family/CAS always force-saved):" "$cur_exit_snap" \
+                    "off" "OFF (Default — only forced screens save on exit)" \
+                    "on"  "ON (Auto-save snapshot before exit on all screens)"; then
+                    SIMS_EXIT_SNAP_OTHER="$PICK"
+                    save_sims_cfg
+                    show_msg "Saved" "  SIMS_EXIT_SNAP_OTHER set to $SIMS_EXIT_SNAP_OTHER."
+                fi
+                ;;
         esac
     done
 }
@@ -672,6 +799,14 @@ SIMS_SLOW_MOUSE_SPEED="224"
                 SIMS_BACKEND="auto"
                 SIMS_AUTO_DIALOG_MOUSE="1"
                 SIMS_DIALOG_MOUSE_RESTORE="0"
+                SIMS_EXIT_SNAP_FORCE="pick_family,create_family,create_sim"
+                SIMS_EXIT_SNAP_OTHER="off"
+                SIMS_GFX_SHADOWS="0"
+                SIMS_GFX_LIGHTING="0"
+                SIMS_GFX_TRANS_UI="0"
+                SIMS_GFX_TERRAIN="med"
+                SIMS_GFX_CHAR="low"
+                SIMS_GFX_PIP="0"
                 save_sims_cfg
                 show_msg "Reset Complete" "  sims.cfg reset to defaults."
                 ;;

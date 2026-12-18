@@ -14,6 +14,7 @@ mod cursor;
 mod dialog_nav;
 mod display;
 mod files;
+mod gfx_options;
 mod host_memory;
 mod input;
 mod kernels;
@@ -33,6 +34,9 @@ use crate::cursor::CursorState;
 use crate::dialog_nav::DialogNavShared;
 use crate::display::{run_headless_loop, CursorOverlay, FrameMailbox, SdlGlesDisplay};
 use crate::files::{mount_game_dir, SaveStorage};
+use crate::gfx_options::{
+    persist_gfx_options_in_cfg, read_from_guest_memory, DetailLevel, GfxOptions,
+};
 use crate::host_memory::{current_rss_mib, HostMemory, SharedGuestMemory, SharedMemoryCreator};
 use crate::input::{InputQueue, SdlInputState};
 use crate::linker::{
@@ -42,8 +46,8 @@ use crate::linker::{
 };
 use crate::profiler::BootProfiler;
 use crate::scheduler::{
-    run_main_thread, run_resumed_main_thread, ColdBootMode, GuestBackend, SharedHost,
-    SnapshotConfig, SNAP_OSD_ERR, SNAP_OSD_OK, SNAP_OSD_SAVING,
+    run_main_thread, run_resumed_main_thread, ColdBootMode, ExitSnapConfig, GuestBackend,
+    SharedHost, SnapshotConfig, SNAP_OSD_ERR, SNAP_OSD_OK, SNAP_OSD_SAVING,
 };
 use crate::wasm2c_backend::Wasm2cGuestLib;
 use crate::sdl2_ffi::{SdlLib, SDL_INIT_AUDIO, SDL_INIT_EVENTS, SDL_INIT_JOYSTICK, SDL_INIT_VIDEO};
@@ -237,6 +241,38 @@ struct Args {
     /// Disable host-side C overrides (`overrides/src/*.c`) when running a `wasm2c` `.so` guest.
     #[arg(long, default_value_t = false)]
     no_c_overrides: bool,
+
+    /// Comma-separated screens that always force a warm-start snapshot before exiting (`pick_family,create_family,create_sim`).
+    #[arg(long, default_value = "pick_family,create_family,create_sim")]
+    exit_snap_force: String,
+
+    /// Auto-save warm-start snapshot before exiting on all other post-boot screens (`1`/`true`/`on` or `0`/`false`/`off`).
+    #[arg(long, default_value = "0")]
+    exit_snap_other: String,
+
+    /// In-game Shadows (`1`/`on` or `0`/`off`, default `0`).
+    #[arg(long, default_value = "0")]
+    gfx_shadows: String,
+
+    /// In-game Lighting (`1`/`on` or `0`/`off`, default `0`).
+    #[arg(long, default_value = "0")]
+    gfx_lighting: String,
+
+    /// In-game UI Transparency (`1`/`on` or `0`/`off`, default `0`).
+    #[arg(long, default_value = "0")]
+    gfx_trans_ui: String,
+
+    /// In-game Terrain Detail (`low`, `med`, or `high`, default `med`).
+    #[arg(long, default_value = "med")]
+    gfx_terrain: String,
+
+    /// In-game Character Detail (`low`, `med`, or `high`, default `low`).
+    #[arg(long, default_value = "low")]
+    gfx_char: String,
+
+    /// In-game Live Picture-in-Picture (`1`/`on` or `0`/`off`, default `0`).
+    #[arg(long, default_value = "0")]
+    gfx_pip: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,10 +535,25 @@ fn main() -> Result<()> {
     }
 
     // 5. Map PE images, command line, TEB, func table, and resolve IAT imports.
+    let gfx_opts = GfxOptions {
+        shadows: GfxOptions::parse_bool_flag(&args.gfx_shadows),
+        lighting: GfxOptions::parse_bool_flag(&args.gfx_lighting),
+        trans_ui: GfxOptions::parse_bool_flag(&args.gfx_trans_ui),
+        terrain: DetailLevel::parse(&args.gfx_terrain),
+        character: DetailLevel::parse_char_default_low(&args.gfx_char),
+        live_pip: GfxOptions::parse_bool_flag(&args.gfx_pip),
+    };
+    let gfx_sig = gfx_opts.signature();
     let command_line = if args.no_thread_init {
-        "C:\\Sims\\Sims.exe -skip_intro -skip_verify -r800x600 -no_thread_init"
+        format!(
+            "C:\\Sims\\Sims.exe -skip_intro -skip_verify -r800x600 -no_thread_init {}",
+            gfx_opts.to_cli_flags()
+        )
     } else {
-        "C:\\Sims\\Sims.exe -skip_intro -skip_verify -r800x600"
+        format!(
+            "C:\\Sims\\Sims.exe -skip_intro -skip_verify -r800x600 {}",
+            gfx_opts.to_cli_flags()
+        )
     };
     map_guest_memory(
         &mut process,
@@ -510,7 +561,7 @@ fn main() -> Result<()> {
         &shared_mem,
         &metadata,
         &plan,
-        command_line,
+        &command_line,
     )?;
     smooth_pan.attach_guest_memory(Arc::clone(&shared_mem));
     let sync_host_flags = || -> Result<()> {
@@ -552,6 +603,7 @@ fn main() -> Result<()> {
         path: p.clone(),
         save_dir: args.save_dir.clone(),
         lang: args.lang.clone(),
+        gfx_signature: gfx_sig.clone(),
         blocks_crc32,
     });
     let mut restored_run: Option<(Arc<ResumeMap>, Vec<crate::snapshot::ThreadSnapshot>)> = None;
@@ -562,6 +614,7 @@ fn main() -> Result<()> {
                 snap_path,
                 &args.save_dir,
                 &args.lang,
+                &gfx_sig,
                 metadata.entry,
                 metadata.func_count,
                 blocks_crc32,
@@ -717,7 +770,7 @@ fn main() -> Result<()> {
         backend,
         metadata,
         prepared_imports,
-        shared_mem,
+        Arc::clone(&shared_mem),
         process,
         kernel,
         storage,
@@ -788,6 +841,11 @@ fn main() -> Result<()> {
         let mut next_present_at: Option<Instant> = None;
         let mut status_clear_at: Option<Instant> = None;
         let mut snap_osd_presents: u8 = 0;
+        let mut pending_exit_after_snap = false;
+        let exit_snap_cfg = ExitSnapConfig::from_args(
+            &args.exit_snap_force,
+            parse_bool_flag(&args.exit_snap_other, false),
+        );
         let mut show_fps = args.show_fps;
         if show_fps {
             disp.set_fps_overlay(Some(&format!("FPS 0.0/{fps_cap}")));
@@ -800,15 +858,34 @@ fn main() -> Result<()> {
 
             let (win_w, win_h) = disp.window_size();
             let mut snap_saving = host.snap_osd_state() == SNAP_OSD_SAVING;
+            if pending_exit_after_snap && !snap_saving {
+                println!(
+                    "[host] exit snapshot finished (osd={}) — exiting",
+                    host.snap_osd_state()
+                );
+                host.request_abort("user quit");
+                break;
+            }
             let user_quit = if snap_saving {
-                input_state.poll_while_saving()
+                let q = input_state.poll_while_saving();
+                // Wait 100% until exit snapshot completes; ignore repeat quit presses.
+                !pending_exit_after_snap && q
             } else {
                 input_state.poll(&input_queue, win_w, win_h, dt)
             };
             if user_quit {
-                println!("[host] quit requested by user");
-                host.request_abort("user quit");
-                break;
+                if host.should_save_on_exit(&exit_snap_cfg) {
+                    if !snap_saving {
+                        let _ = host.request_manual_snapshot();
+                    }
+                    snap_saving = true;
+                    pending_exit_after_snap = true;
+                    println!("[host] exit snapshot requested — waiting for save completion before exit");
+                } else {
+                    println!("[host] quit requested by user");
+                    host.request_abort("user quit");
+                    break;
+                }
             }
             if !snap_saving && input_state.take_manual_snap_request() {
                 if host.request_manual_snapshot() {
@@ -987,6 +1064,28 @@ fn main() -> Result<()> {
     let guest_res = guest_thread
         .join()
         .map_err(|_| anyhow::anyhow!("guest main thread panicked"))?;
+
+    if let Some(cfg_path) = args.sims_cfg.as_deref() {
+        let committed = shared_mem.committed_bytes();
+        if committed >= 0x0070_0000 {
+            let mem_slice = unsafe { std::slice::from_raw_parts(shared_mem.as_ptr(), committed) };
+            if let Some(current_gfx) = read_from_guest_memory(mem_slice, gfx_opts) {
+                if current_gfx != gfx_opts {
+                    match persist_gfx_options_in_cfg(cfg_path, current_gfx) {
+                        Ok(()) => println!(
+                            "[gfx] synced in-game options to {}: {}",
+                            cfg_path.display(),
+                            current_gfx.signature()
+                        ),
+                        Err(e) => eprintln!(
+                            "[gfx] warning: failed to sync options to {}: {e}",
+                            cfg_path.display()
+                        ),
+                    }
+                }
+            }
+        }
+    }
 
     drop(display_opt);
     drop(_audio_dev_opt);

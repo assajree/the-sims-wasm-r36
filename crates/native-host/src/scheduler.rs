@@ -223,6 +223,145 @@ fn is_transient_modal_open(shared_mem: &SharedGuestMemory) -> bool {
     blocked_modal_vtable(shared_mem).is_some()
 }
 
+/// High-level screen categories identified from `gWinMgr` modal vtables for exit-snapshot rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitScreenKind {
+    PickFamily,
+    CreateFamily,
+    CreateSim,
+    PetSelect,
+    Clothing,
+    TransformMe,
+    Neighborhood,
+    InLot,
+    Dialog,
+}
+
+impl ExitScreenKind {
+    pub fn parse(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "pick_family" | "select_family" | "pickfamily" => Some(Self::PickFamily),
+            "create_family" | "createfamily" | "design_family" => Some(Self::CreateFamily),
+            "create_sim" | "createsim" | "cas" | "design_character" => Some(Self::CreateSim),
+            "pet_select" | "petselect" => Some(Self::PetSelect),
+            "clothing" => Some(Self::Clothing),
+            "transform_me" | "transformme" => Some(Self::TransformMe),
+            "neighborhood" | "nbhd" | "town" => Some(Self::Neighborhood),
+            "in_lot" | "inlot" | "lot" => Some(Self::InLot),
+            "dialog" | "msgbox" => Some(Self::Dialog),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PickFamily => "pick_family",
+            Self::CreateFamily => "create_family",
+            Self::CreateSim => "create_sim",
+            Self::PetSelect => "pet_select",
+            Self::Clothing => "clothing",
+            Self::TransformMe => "transform_me",
+            Self::Neighborhood => "neighborhood",
+            Self::InLot => "in_lot",
+            Self::Dialog => "dialog",
+        }
+    }
+}
+
+/// Policy controlling whether exiting the game (`Select + Start` / `SDL_QUIT`) triggers a
+/// `warmboot.snap` capture before shutting down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitSnapConfig {
+    pub force_screens: Vec<ExitScreenKind>,
+    pub save_other: bool,
+}
+
+impl ExitSnapConfig {
+    pub fn from_args(force_raw: &str, save_other: bool) -> Self {
+        let mut force_screens = Vec::new();
+        for raw_tok in force_raw.split(',') {
+            let tok = raw_tok.trim();
+            if tok.is_empty() || tok.eq_ignore_ascii_case("none") {
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("all") || tok == "*" {
+                return Self {
+                    force_screens: Vec::new(),
+                    save_other: true,
+                };
+            }
+            if let Some(kind) = ExitScreenKind::parse(tok) {
+                if !force_screens.contains(&kind) {
+                    force_screens.push(kind);
+                }
+            } else {
+                eprintln!("[snapshot] ignoring unknown --exit-snap-force screen token: {tok}");
+            }
+        }
+        Self {
+            force_screens,
+            save_other,
+        }
+    }
+}
+
+fn classify_modal_vtable(vt: u32) -> Option<ExitScreenKind> {
+    match vt {
+        0 => None,
+        0x0067_0c70 | 0x0067_0c40 => Some(ExitScreenKind::PickFamily),
+        0x0066_fd08 | 0x0066_fcd8 => Some(ExitScreenKind::CreateFamily),
+        0x0066_fb24 | 0x0066_faf4 => Some(ExitScreenKind::CreateSim),
+        0x0066_c990 | 0x0066_c980 => Some(ExitScreenKind::PetSelect),
+        0x0066_a9e0 | 0x0066_a9d0 => Some(ExitScreenKind::Clothing),
+        0x0066_ed40 | 0x0066_ed30 => Some(ExitScreenKind::TransformMe),
+        0x0067_0714
+        | 0x0067_08c4
+        | 0x0066_7060
+        | 0x0067_0064
+        | 0x0067_0fb8
+        | 0x0067_0e10
+        | 0x0067_0564 => Some(ExitScreenKind::Neighborhood),
+        _ => Some(ExitScreenKind::Dialog),
+    }
+}
+
+fn active_exit_screen_kinds(shared_mem: &SharedGuestMemory) -> (Option<ExitScreenKind>, Option<ExitScreenKind>) {
+    let Ok(win_mgr) = shared_mem.read_u32(G_WIN_MGR_PTR) else {
+        return (None, None);
+    };
+    if win_mgr == 0 {
+        return (None, None);
+    }
+    let cur_ptr = shared_mem
+        .read_u32(win_mgr.wrapping_add(G_WIN_MGR_MODAL_CUR_OFF))
+        .unwrap_or(0);
+    let root_ptr = shared_mem
+        .read_u32(win_mgr.wrapping_add(G_WIN_MGR_MODAL_ROOT_OFF))
+        .unwrap_or(0);
+    if cur_ptr == 0 && root_ptr == 0 {
+        return (Some(ExitScreenKind::InLot), None);
+    }
+    let cur_kind = (cur_ptr != 0)
+        .then(|| classify_modal_vtable(shared_mem.read_u32(cur_ptr).unwrap_or(0)))
+        .flatten();
+    let root_kind = (root_ptr != 0)
+        .then(|| classify_modal_vtable(shared_mem.read_u32(root_ptr).unwrap_or(0)))
+        .flatten();
+    (cur_kind, root_kind)
+}
+
+fn exit_snap_matches(shared_mem: &SharedGuestMemory, cfg: &ExitSnapConfig) -> bool {
+    if cfg.save_other {
+        return true;
+    }
+    if cfg.force_screens.is_empty() {
+        return false;
+    }
+    let (cur_kind, root_kind) = active_exit_screen_kinds(shared_mem);
+    cur_kind.is_some_and(|k| cfg.force_screens.contains(&k))
+        || root_kind.is_some_and(|k| cfg.force_screens.contains(&k))
+}
+
 #[derive(Debug)]
 pub struct GuestThreadExit(pub u32);
 
@@ -266,6 +405,7 @@ pub struct SnapshotConfig {
     pub path: PathBuf,
     pub save_dir: PathBuf,
     pub lang: String,
+    pub gfx_signature: String,
     pub blocks_crc32: u32,
 }
 
@@ -452,6 +592,15 @@ impl SharedHost {
         self.snap_osd_state.store(SNAP_OSD_SAVING, Ordering::Release);
         self.manual_snap_requested.store(true, Ordering::Release);
         true
+    }
+
+    /// Returns `true` if exiting the game right now should trigger a `warmboot.snap`
+    /// capture before shutting down, based on `cfg` and the active `gWinMgr` screen.
+    pub fn should_save_on_exit(&self, cfg: &ExitSnapConfig) -> bool {
+        if self.snapshot_cfg.is_none() || !self.loader_finished.load(Ordering::Acquire) {
+            return false;
+        }
+        exit_snap_matches(&self.shared_mem, cfg)
     }
 
     /// Current snapshot OSD state (`SNAP_OSD_IDLE` / `SAVING` / `OK` / `ERR`).
@@ -817,7 +966,16 @@ impl SharedHost {
         drop(st);
         unsafe {
             let core = self.core_mut();
-            if let Err(e) = core.storage.compact_if_large(&mut core.kernel) {
+            let clean_snap = self.snapshot_saved.load(Ordering::Acquire)
+                && !self.dirty_since_snap.load(Ordering::Acquire);
+            if clean_snap {
+                if let Err(e) = core.storage.flush_files(&mut core.kernel) {
+                    eprintln!("[storage] shutdown flush warning: {e}");
+                }
+                if let Err(e) = core.storage.flush_registry(&mut core.kernel) {
+                    eprintln!("[storage] shutdown registry flush warning: {e}");
+                }
+            } else if let Err(e) = core.storage.compact_if_large(&mut core.kernel) {
                 eprintln!("[storage] shutdown flush warning: {e}");
             }
         }
@@ -2625,8 +2783,7 @@ fn finish_call<C: GuestThreadCtx>(
                 }
                 unsafe {
                     let core = host.core_mut();
-                    let _ = core.storage.flush_files(&mut core.kernel);
-                    let _ = core.storage.flush_registry(&mut core.kernel);
+                    let _ = core.storage.compact_if_large(&mut core.kernel);
                     let _ = core.kernel.sync_graphics_surfaces(&core.process);
                     core.kernel.sync_cs_from_guest(&core.process);
                     let mono_ms = host.monotonic_ms_locked();
@@ -2638,6 +2795,7 @@ fn finish_call<C: GuestThreadCtx>(
                         &cfg.path,
                         &cfg.save_dir,
                         &cfg.lang,
+                        &cfg.gfx_signature,
                         host.metadata.entry,
                         host.metadata.func_count,
                         cfg.blocks_crc32,
@@ -3425,5 +3583,61 @@ mod frame_pacer_tests {
             assert_eq!(thread_slice_ms(1, true, mode), SLICE_MS);
             assert_eq!(thread_slice_ms(2, true, mode), POST_BOOT_BG_SLICE_MS);
         }
+    }
+
+    #[test]
+    fn exit_snap_config_and_screen_matching() {
+        let cfg = ExitSnapConfig::from_args("pick_family, create_family, create_sim", false);
+        assert_eq!(
+            cfg.force_screens,
+            vec![
+                ExitScreenKind::PickFamily,
+                ExitScreenKind::CreateFamily,
+                ExitScreenKind::CreateSim,
+            ]
+        );
+        assert!(!cfg.save_other);
+
+        let mem = SharedGuestMemory::new(2).expect("alloc guest mem");
+        let win_mgr = 0x0010_0000u32;
+        let obj_cur = 0x0010_1000u32;
+        let obj_root = 0x0010_2000u32;
+        mem.write_u32(G_WIN_MGR_PTR, win_mgr).unwrap();
+
+        // 1. In-Lot (modal_cur == 0, modal_root == 0) -> NOT forced when save_other=false.
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_CUR_OFF, 0).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_ROOT_OFF, 0).unwrap();
+        assert!(!exit_snap_matches(&mem, &cfg));
+
+        // 2. Neighborhood -> NOT forced when save_other=false.
+        mem.write_u32(obj_cur, 0x0067_0714).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_CUR_OFF, obj_cur).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_ROOT_OFF, obj_cur).unwrap();
+        assert!(!exit_snap_matches(&mem, &cfg));
+
+        // 3. PickFamily / CreateFamily / CreateSim -> FORCED.
+        for vt in [0x0067_0c70u32, 0x0066_fd08, 0x0066_fb24] {
+            mem.write_u32(obj_cur, vt).unwrap();
+            assert!(exit_snap_matches(&mem, &cfg), "expected match for vt={vt:#x}");
+        }
+
+        // 4. Confirmation dialog on top of CreateFamily (`modal_cur`=MsgBox, `modal_root`=CreateFamily) -> FORCED.
+        mem.write_u32(obj_cur, 0x0067_41a4).unwrap(); // cTSWinMsgBox
+        mem.write_u32(obj_root, 0x0066_fcd8).unwrap(); // cWinDesignFamily
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_CUR_OFF, obj_cur).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_ROOT_OFF, obj_root).unwrap();
+        assert!(exit_snap_matches(&mem, &cfg));
+
+        // 5. save_other=true matches Neighborhood and In-Lot too.
+        let cfg_all = ExitSnapConfig::from_args("pick_family", true);
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_CUR_OFF, 0).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_ROOT_OFF, 0).unwrap();
+        assert!(exit_snap_matches(&mem, &cfg_all));
+
+        // 6. "none" with save_other=false disables all exit saves.
+        let cfg_none = ExitSnapConfig::from_args("none", false);
+        mem.write_u32(obj_cur, 0x0067_0c70).unwrap();
+        mem.write_u32(win_mgr + G_WIN_MGR_MODAL_CUR_OFF, obj_cur).unwrap();
+        assert!(!exit_snap_matches(&mem, &cfg_none));
     }
 }

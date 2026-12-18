@@ -79,6 +79,14 @@ SIMS_ISO_CULL="1"
 SIMS_BACKEND="auto"
 SIMS_AUTO_DIALOG_MOUSE="1"
 SIMS_DIALOG_MOUSE_RESTORE="0"
+SIMS_EXIT_SNAP_FORCE="pick_family,create_family,create_sim"
+SIMS_EXIT_SNAP_OTHER="off"
+SIMS_GFX_SHADOWS="0"
+SIMS_GFX_LIGHTING="0"
+SIMS_GFX_TRANS_UI="0"
+SIMS_GFX_TERRAIN="med"
+SIMS_GFX_CHAR="low"
+SIMS_GFX_PIP="0"
 if [ -f "$GAMEDIR/sims.cfg" ]; then
     # shellcheck disable=SC1091
     source "$GAMEDIR/sims.cfg"
@@ -151,6 +159,14 @@ echo "Launching The Sims 1 (R36H Native ARM64, guest=$(basename "$GUEST_BIN"))..
     --cold-boot-mode "$SIMS_COLD_BOOT_MODE" \
     --auto-dialog-mouse "$SIMS_AUTO_DIALOG_MOUSE" \
     --dialog-mouse-restore "$SIMS_DIALOG_MOUSE_RESTORE" \
+    --exit-snap-force "$SIMS_EXIT_SNAP_FORCE" \
+    --exit-snap-other "$SIMS_EXIT_SNAP_OTHER" \
+    --gfx-shadows "$SIMS_GFX_SHADOWS" \
+    --gfx-lighting "$SIMS_GFX_LIGHTING" \
+    --gfx-trans-ui "$SIMS_GFX_TRANS_UI" \
+    --gfx-terrain "$SIMS_GFX_TERRAIN" \
+    --gfx-char "$SIMS_GFX_CHAR" \
+    --gfx-pip "$SIMS_GFX_PIP" \
     --controls-cfg "$GAMEDIR/controls.cfg" \
     --sims-cfg "$GAMEDIR/sims.cfg" \
     "${EXTRA_ARGS[@]}" \

@@ -6,9 +6,11 @@ Entries are written in plain, player-friendly English for use in release notes.
 ## [Unreleased]
 
 ### Added
+- Configurable in-game Graphic Options (`SIMS_GFX_SHADOWS="0"`, `SIMS_GFX_LIGHTING="0"`, `SIMS_GFX_TRANS_UI="0"`, `SIMS_GFX_TERRAIN="med"`, `SIMS_GFX_CHAR="low"`) and Live Picture-in-Picture toggle (`SIMS_GFX_PIP="0"`) in `sims.cfg`, `sims.sh`, `Sims_Config.sh`, and `sims-native-host`, with automatic `warmboot.snap` rebuild on config change and in-game option sync back to `sims.cfg` on exit.
 - Opt-in popup dialog auto-mouse (`SIMS_AUTO_DIALOG_MOUSE="0"` default in `sims.cfg`, `--auto-dialog-mouse`, and `Auto Dialog Mouse` toggle in `Sims_Config.sh`) that snaps the cursor to the first button when a popup dialog opens, cycles buttons with D-Pad Left/Right (clamping at the first/last button), and restores the previous cursor position when the dialog closes.
 - Thai Kedmanee 13-column layout in the On-Screen Keyboard (`osk.rs`) with `NotoLoopedThai-Regular.ttf` keycap rendering, `CP874` `WM_CHAR` injection, `Select` / `TH/EN` language toggle, and a Dark Blue The Sims 1 visual theme.
 - Built-in sharded `wasm2c` + C-override patcher (`wasm2c_builder.rs`) inside `sims-builder` (`--backend auto|wasm2c|cwasm|both`), enabling Windows Drag & Drop and Linux single-command `sims_guest.aarch64.so` builds with a portable `toolchain/` kit (no Docker or Python required).
+- Automatic warm-start snapshot (`warmboot.snap`) on exit (`Select + Start` / `SDL_QUIT`) when on Select-A-Family, Create-A-Family, or Create-A-Sim screens (`SIMS_EXIT_SNAP_FORCE="pick_family,create_family,create_sim"`), plus opt-in `SIMS_EXIT_SNAP_OTHER="off"` (`--exit-snap-other` and `Sims_Config.sh`) to auto-save before exiting on all other post-boot screens.
 
 ### Improved
 - Extended `SIMS_AUTO_DIALOG_MOUSE` to support Select-A-Family (`cWinPickFamily`), Create-A-Family (`cWinDesignFamily`), and Create-A-Sim (`cWinDesignCharacter`) with 2D D-Pad navigation, auto-OSK on text boxes, and screen shortcuts (`B`/`Start`/`L1`/`R1`/`L2`/`R2`), plus `SIMS_DIALOG_MOUSE_RESTORE="0"` default (`--dialog-mouse-restore`, `Sims_Config.sh`) to toggle cursor restoration on close.
