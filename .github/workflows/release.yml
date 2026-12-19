@@ -112,26 +112,27 @@ jobs:
                /roms/ports/sims/sims.cfg
                /roms/ports/sims/fonts/NotoLoopedThai-*.ttf
 
-          2. On your PC (Windows or Linux), run the matching sims-builder binary from this
-             Release against your own legal copy of The Sims: Complete Collection (v1.9.1.0):
+          2. On your PC (Windows or Linux), extract the portable wasm2c builder from this
+             Release (keep the toolchain/ folder next to sims-builder) and convert your
+             own DRM-free copy of The Sims: Complete Collection (v1.9.1.0):
                Windows: Drag & drop your "The Sims" folder onto sims-builder-win-x86_64.exe
-                        (or run: sims-builder-win-x86_64.exe "C:\Path\To\The Sims" .\out)
+                        (outputs to sims_r36h_out\)
                Linux:   ./sims-builder-linux-x86_64 "/path/to/The Sims" ./out
 
-          3. Supply the compiled guest files in /roms/ports/sims/:
-               - Option A (Recommended, Docker): sims_guest.aarch64.so + sims_guest.meta.json + sims_guest.blocks.bin
-               - Option B (No Docker, sims-builder): sims_guest.aarch64.cwasm + sims_guest.meta.json + sims_guest.blocks.bin
-             (SIMS_BACKEND="auto" automatically prefers .so if present, else falls back to .cwasm)
+          3. Copy the 3 generated files into /roms/ports/sims/:
+               sims_guest.aarch64.so
+               sims_guest.meta.json
+               sims_guest.blocks.bin
 
           4. Copy your original The Sims: Complete Collection game files into:
                /roms/ports/sims/gamedata/
              (Sims.exe, gimex.dll, ijl10.dll, GameData/, UIGraphics/, Music/, SoundData/,
               ExpansionPack*/, UserData*/)
 
-          5. Launch "sims" from playfe!
-             First launch cold-boots (~3-4 min) and automatically saves a Warm-Start Snapshot.
-             Subsequent launches boot in ~4.5 seconds (with optional 30s Nostalgic Splash;
-             press Start to skip anytime, or edit SIMS_SPLASH_SECONDS in sims.cfg).
+          5. Launch "sims" from the Ports menu!
+             First launch takes ~4 minutes and automatically saves a fast-resume snapshot.
+             Subsequent launches restore in ~3-4.5 seconds (10s splash screen by default;
+             press Start to skip anytime, or set SIMS_SPLASH_SECONDS="0" in sims.cfg).
           EOF
 
           mkdir -p out-r36h
@@ -242,7 +243,6 @@ jobs:
         with:
           name: builder-linux
           path: |
-            out-linux/sims-builder-linux-x86_64
             out-linux/sims-wasm2c-builder-linux-x86_64.tar.gz
 
   build-builder-windows:
@@ -329,7 +329,6 @@ jobs:
         with:
           name: builder-windows
           path: |
-            out-win/sims-builder-win-x86_64.exe
             out-win/sims-wasm2c-builder-win-x86_64.zip
 
   publish-release:
@@ -376,18 +375,17 @@ jobs:
           ' CHANGELOG.md)"
 
           cat > release_notes.md <<EOF
-          # The Sims 1: Complete Collection — R36H / R36S Native ARM64 Port (${TAG})
+          # The Sims 1: Complete Collection — R36H / R36S Port (${TAG})
 
-          Native ARM64 AOT port for RK3326 handheld consoles (**R36H / R36S** running **playOS / dArkOS / ArkOS**), built on top of [NickStarlight/the-sims-wasm](https://github.com/NickStarlight/the-sims-wasm) (WTFPL).
+          Play *The Sims 1: The Complete Collection (v1.9.1.0)* natively on your **R36H / R36S** handheld (dArkOS / ArkOS / PlayOS), built on top of [NickStarlight/the-sims-wasm](https://github.com/NickStarlight/the-sims-wasm) (WTFPL).
 
           ## What's Included
-          * **\`sims-r36h-${TAG}.zip\`** — Ready-to-extract \`/roms/ports/\` package (\`sims.sh\`, \`Sims_Config.sh\`, \`images/{sims,Sims_Config}-thumb.png\`, \`sims/sims-r36h.aarch64\`, \`sims/sims.cfg\`, OFL \`NotoLoopedThai\` fonts, and \`README_INSTALL.txt\`).
-          * **\`sims-wasm2c-builder-win-x86_64.zip\`** *(Recommended for Windows)* — Portable Drag & Drop kit (\`sims-builder-win-x86_64.exe\` + bundled \`toolchain/\`) that compiles your legal *The Sims: Complete Collection (v1.9.1.0)* directly into **\`sims_guest.aarch64.so\`** (with 11 C/NEON overrides), \`sims_guest.meta.json\`, and \`sims_guest.blocks.bin\` — no Docker or Python required!
-          * **\`sims-wasm2c-builder-linux-x86_64.tar.gz\`** *(Recommended for Linux)* — Portable \`wasm2c\` builder kit for Linux x86_64.
-          * **\`sims-builder-win-x86_64.exe\` / \`sims-builder-linux-x86_64\`** — Standalone Wasmtime \`.cwasm\` fallback builders.
-          * **\`SHA256SUMS.txt\`** — Checksums for all release assets.
+          * **\`sims-r36h-${TAG}.zip\`** — Ready-to-extract \`/roms/ports/\` package (launcher, settings menu, cover art, Thai fonts, and install guide).
+          * **\`sims-wasm2c-builder-win-x86_64.zip\`** *(Windows)* — Portable Drag & Drop \`wasm2c\` builder kit. No Docker or Python required.
+          * **\`sims-wasm2c-builder-linux-x86_64.tar.gz\`** *(Linux)* — Portable \`wasm2c\` builder kit for Linux x86_64.
+          * **\`SHA256SUMS.txt\`** — Checksums for all release files.
 
-          > **Legal Notice:** No EA game binaries, DLLs, assets, or precompiled \`.cwasm\` files are distributed in this release. You must supply your own legal copy of *The Sims 1: The Complete Collection (v1.9.1.0)* and compile it locally using \`sims-builder\`.
+          > **Requirements:** You must own a **DRM-free** copy of *The Sims 1: The Complete Collection (v1.9.1.0)* (*Legacy Collection* on Steam and SafeDisc-encrypted executables are not supported). No game binaries or assets are included in this release.
           EOF
 
           if [ -n "$CHANGELOG_SECTION" ]; then
@@ -402,11 +400,11 @@ jobs:
 
           ## Quick Start
           1. Extract \`sims-r36h-${TAG}.zip\` into \`/roms/ports/\` on your R36H/R36S SD card.
-          2. Run \`sims-builder\` on your PC against your *The Sims: Complete Collection* folder:
-             * **Windows:** Extract \`sims-wasm2c-builder-win-x86_64.zip\` and drag & drop your \`The Sims\` folder onto \`sims-builder-win-x86_64.exe\`
-             * **Linux:** Extract \`sims-wasm2c-builder-linux-x86_64.tar.gz\` and run \`./sims-builder-linux-x86_64 "/path/to/The Sims" ./out\`
+          2. Extract the \`wasm2c\` builder for your PC (keep the \`toolchain/\` folder next to \`sims-builder\`) and convert your *The Sims: Complete Collection* folder:
+             * **Windows:** Drag & drop your \`The Sims\` folder onto \`sims-builder-win-x86_64.exe\`
+             * **Linux:** Run \`./sims-builder-linux-x86_64 "/path/to/The Sims" ./out\`
           3. Copy the 3 generated files (\`sims_guest.aarch64.so\`, \`sims_guest.meta.json\`, \`sims_guest.blocks.bin\`) into \`/roms/ports/sims/\`.
-          4. Copy your original game data into \`/roms/ports/sims/gamedata/\` and launch **sims** from \`playfe\`.
+          4. Copy your original game files into \`/roms/ports/sims/gamedata/\` and launch **sims** from the **Ports** menu.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -415,6 +413,6 @@ jobs:
           else
             gh release create "$TAG" dist/* \
               $PRERELEASE_FLAG \
-              --title "The Sims 1 R36H/R36S Native ARM64 Port ${TAG}" \
+              --title "The Sims 1 R36H/R36S Port ${TAG}" \
               --notes-file release_notes.md
           fi
